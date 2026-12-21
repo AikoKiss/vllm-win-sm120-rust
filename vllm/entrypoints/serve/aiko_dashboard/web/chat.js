@@ -225,7 +225,11 @@ function chatMessages(msgs, on) {
     const m = msgs[i];
     if (m.role === "user") {
       allowedToolIds = null;
-      out.push({ role: "user", content: m.content });
+      if (out.length && out[out.length - 1].role === "user") {
+        out[out.length - 1] = { role: "user", content: `${out[out.length - 1].content}\n${m.content}` };
+      } else {
+        out.push({ role: "user", content: m.content });
+      }
     } else if (m.role === "assistant") {
       const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
       const got = new Set(); for (let j = i + 1; j < msgs.length && msgs[j].role === "tool"; j++) got.add(msgs[j].tool_call_id);
@@ -234,8 +238,11 @@ function chatMessages(msgs, on) {
         allowedToolIds = new Set(calls.map(c => c.id));
       } else {
         allowedToolIds = null;
-        if (calls.length && !m.content) continue;
-        out.push({ role: "assistant", content: m.content || "" });
+        if (m.error || !m.content || !String(m.content).trim()) {
+          if (m.error && out.length && out[out.length - 1].role === "user") out.pop();
+          continue;
+        }
+        out.push({ role: "assistant", content: m.content });
       }
     } else if (m.role === "tool") {
       if (on && allowedToolIds && allowedToolIds.has(m.tool_call_id)) {
