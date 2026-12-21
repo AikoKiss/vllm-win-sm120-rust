@@ -172,8 +172,8 @@ impl TekkenTokenizer {
             }
             return;
         }
-        // `parts` stores boundaries of current byte segments: piece[parts[i]..parts[i+1]].
-        let mut parts: Vec<usize> = (0..=piece.len()).collect();
+        // `parts` stores boundaries of current byte segments on the stack for typical pieces.
+        let mut parts: smallvec::SmallVec<[usize; 64]> = (0..=piece.len()).collect();
         loop {
             let mut min_rank = u32::MAX;
             let mut min_idx = usize::MAX;

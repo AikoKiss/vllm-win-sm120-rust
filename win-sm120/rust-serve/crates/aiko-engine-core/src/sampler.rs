@@ -79,14 +79,35 @@ pub fn sample_logits_f32(
 ) -> SampleOutput {
     debug_assert!(!logits.is_empty());
 
-    // Single pass: find max logit (for greedy fast path and numerical stability).
+    // 8-way unrolled max scan (auto-vectorizes cleanly with AVX-512 / AVX2).
+    let mut best_vals = [f32::NEG_INFINITY; 8];
+    let mut best_idxs = [0u32; 8];
+    let (chunks, rem) = logits.as_chunks::<8>();
+    let mut base = 0u32;
+    for ch in chunks {
+        for lane in 0..8 {
+            let v = ch[lane];
+            if v > best_vals[lane] {
+                best_vals[lane] = v;
+                best_idxs[lane] = base + lane as u32;
+            }
+        }
+        base += 8;
+    }
     let mut max_logit = f32::NEG_INFINITY;
     let mut argmax: u32 = 0;
-    for (i, &v) in logits.iter().enumerate() {
-        let vf = if v.is_nan() { f32::NEG_INFINITY } else { v };
-        if vf > max_logit {
-            max_logit = vf;
-            argmax = i as u32;
+    for lane in 0..8 {
+        if best_vals[lane] > max_logit || (best_vals[lane] == max_logit && best_idxs[lane] < argmax)
+        {
+            max_logit = best_vals[lane];
+            argmax = best_idxs[lane];
+        }
+    }
+    for (i, &v) in rem.iter().enumerate() {
+        let idx = base + i as u32;
+        if v > max_logit {
+            max_logit = v;
+            argmax = idx;
         }
     }
 
@@ -153,14 +174,20 @@ pub fn sample_logits_f32(
             continue;
         }
         let scaled = (v - max_logit) * inv_temp;
-        // Skip exp() for clearly negligible tails when only sampling & not collecting logprobs.
-        if top_logprobs_k == 0 && scaled < -24.0 && scaled < min_p_logit_cutoff {
-            continue;
-        }
-        let e = (scaled as f64).exp();
-        full_sum_exp += e;
-        if scaled >= min_p_logit_cutoff {
-            scratch.push((e as f32, i as u32));
+        if top_logprobs_k == 0 {
+            // Exact min_p pruning: logits below cutoff cannot be sampled, so skip exp().
+            if scaled < min_p_logit_cutoff {
+                continue;
+            }
+            let e = scaled.exp();
+            full_sum_exp += e as f64;
+            scratch.push((e, i as u32));
+        } else {
+            let e = (scaled as f64).exp();
+            full_sum_exp += e;
+            if scaled >= min_p_logit_cutoff {
+                scratch.push((e as f32, i as u32));
+            }
         }
     }
 

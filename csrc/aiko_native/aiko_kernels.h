@@ -83,8 +83,8 @@ AIKO_API int32_t aiko_gemv_mxfp8(
     int32_t M, int32_t N, int32_t K, float clamp_scale, uint64_t stream);
 
 AIKO_API int32_t aiko_bf16_c12_gemv(
-    void* out_bf16, const void* x_bf16, const uint8_t* w_c12,
-    int32_t M, int32_t N, int32_t K, int32_t persist_l2, uint64_t stream);
+    void* out, const void* x_bf16, const uint8_t* w_c12,
+    int32_t M, int32_t N, int32_t K, int32_t out_fp32, int32_t persist_l2, uint64_t stream);
 
 /* ---- Embeddings, Wide Residual & Norms ---- */
 AIKO_API int32_t aiko_embed_repeat_wide(
@@ -204,6 +204,27 @@ AIKO_API int32_t aiko_residual_add_two_rms_norm(
     void* out_bf16, const void* res_bf16, const void* routed_bf16,
     const void* shared_bf16, const void* w_bf16,
     int32_t M, int32_t dim, float eps, uint64_t stream);
+
+/* Fast CUDA-graph-safe causal MQA decode reading pos directly from device memory */
+AIKO_API int32_t aiko_sparse_mqa_fp8_decode_causal_devpos(
+    void* out_bf16, const void* q_bf16, const uint8_t* kv_528b,
+    const int32_t* dev_pos, int32_t H, float sm_scale, uint64_t stream);
+
+/* Lossless GPU-side min_p candidate filter for vocab logits (2,064 B compact output) */
+#define AIKO_SAMPLE_FILTER_MAX 256
+typedef struct {
+  float max_logit;
+  int32_t argmax;
+  int32_t count;
+  int32_t overflow;
+  int32_t ids[AIKO_SAMPLE_FILTER_MAX];
+  float logits[AIKO_SAMPLE_FILTER_MAX];
+} AikoSampleFilterOut;
+
+AIKO_API int32_t aiko_sample_filter_f32(
+    AikoSampleFilterOut* out_struct, float* ws_max, int32_t* ws_idx,
+    const float* logits, int32_t V, float inv_temp, float min_p_logit_cutoff,
+    uint64_t stream);
 
 AIKO_API int32_t aiko_argmax_f32(
     int32_t* out_idx, const float* logits, int32_t M, int32_t V, uint64_t stream);

@@ -5,7 +5,7 @@
 //! `vllm/entrypoints/serve/aiko_dashboard/state.py`.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
@@ -145,69 +145,103 @@ pub struct ParsedSseDelta {
     pub has_usage: bool,
 }
 
-/// Fast `serde_json` parser for OpenAI and Anthropic SSE `data: {...}` lines.
+#[derive(Deserialize)]
+struct SseUsageDetails {
+    cached_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct SseUsage {
+    prompt_tokens: Option<u64>,
+    input_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    prompt_tokens_details: Option<SseUsageDetails>,
+    cache_read_input_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct SseChoiceDelta<'a> {
+    #[serde(borrow)]
+    content: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    reasoning_content: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    reasoning: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct SseChoice<'a> {
+    #[serde(borrow)]
+    delta: Option<SseChoiceDelta<'a>>,
+}
+
+#[derive(Deserialize)]
+struct SseAnthropicDelta<'a> {
+    #[serde(borrow)]
+    thinking: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    text: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct SseFrame<'a> {
+    #[serde(rename = "type", borrow)]
+    event_type: Option<Cow<'a, str>>,
+    usage: Option<SseUsage>,
+    #[serde(borrow)]
+    choices: Option<Vec<SseChoice<'a>>>,
+    #[serde(borrow)]
+    delta: Option<SseAnthropicDelta<'a>>,
+}
+
+/// Zero-DOM typed `serde_json` parser for OpenAI and Anthropic SSE `data: {...}` lines.
 /// Returns `None` for non-data, empty, `[DONE]`, or invalid JSON lines.
 pub fn parse_sse_data_line(line: &str) -> Option<ParsedSseDelta> {
     let payload = line.strip_prefix("data:")?.trim();
     if payload.is_empty() || payload == "[DONE]" {
         return None;
     }
-    let obj: Value = serde_json::from_str(payload).ok()?;
-    let map = obj.as_object()?;
+    let frame: SseFrame<'_> = serde_json::from_str(payload).ok()?;
 
     let mut out = ParsedSseDelta::default();
-    if let Some(usage) = map.get("usage").and_then(Value::as_object) {
+    if let Some(usage) = frame.usage {
         out.has_usage = true;
-        out.prompt_tokens = usage
-            .get("prompt_tokens")
-            .or_else(|| usage.get("input_tokens"))
-            .and_then(Value::as_u64);
-        out.completion_tokens = usage
-            .get("completion_tokens")
-            .or_else(|| usage.get("output_tokens"))
-            .and_then(Value::as_u64);
+        out.prompt_tokens = usage.prompt_tokens.or(usage.input_tokens);
+        out.completion_tokens = usage.completion_tokens.or(usage.output_tokens);
         out.cached_tokens = usage
-            .get("prompt_tokens_details")
-            .and_then(Value::as_object)
-            .and_then(|d| d.get("cached_tokens"))
-            .or_else(|| usage.get("cache_read_input_tokens"))
-            .and_then(Value::as_u64);
+            .prompt_tokens_details
+            .and_then(|d| d.cached_tokens)
+            .or(usage.cache_read_input_tokens);
     }
 
-    if let Some(delta) = map
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(Value::as_object)
-        .and_then(|c0| c0.get("delta"))
-        .and_then(Value::as_object)
+    if let Some(delta) = frame
+        .choices
+        .and_then(|mut arr| arr.drain(..).next())
+        .and_then(|c| c.delta)
     {
-        if let Some(s) = delta.get("content").and_then(Value::as_str) {
+        if let Some(s) = delta.content {
             if !s.is_empty() {
-                out.content = Some(s.to_string());
+                out.content = Some(s.into_owned());
             }
         }
-        if let Some(s) = delta
-            .get("reasoning_content")
-            .or_else(|| delta.get("reasoning"))
-            .and_then(Value::as_str)
-        {
+        if let Some(s) = delta.reasoning_content.or(delta.reasoning) {
             if !s.is_empty() {
-                out.reasoning = Some(s.to_string());
+                out.reasoning = Some(s.into_owned());
             }
         }
     }
 
     // Anthropic SSE delta support
-    if map.get("type").and_then(Value::as_str) == Some("content_block_delta") {
-        if let Some(delta) = map.get("delta").and_then(Value::as_object) {
-            if let Some(thinking) = delta.get("thinking").and_then(Value::as_str) {
+    if frame.event_type.as_deref() == Some("content_block_delta") {
+        if let Some(delta) = frame.delta {
+            if let Some(thinking) = delta.thinking {
                 if !thinking.is_empty() {
-                    out.reasoning = Some(thinking.to_string());
+                    out.reasoning = Some(thinking.into_owned());
                 }
-            } else if let Some(text) = delta.get("text").and_then(Value::as_str) {
+            } else if let Some(text) = delta.text {
                 if !text.is_empty() {
-                    out.content = Some(text.to_string());
+                    out.content = Some(text.into_owned());
                 }
             }
         }

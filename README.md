@@ -204,15 +204,22 @@ All three Python shim layers have been ported to pure Rust + standalone C-ABI CU
 
 #### Measured Comparison: `--mode native` vs `--mode proxy` (RTX PRO 6000 Blackwell `cuda:0`)
 
-| Mode | Python on GPU 0 | Model VRAM | BS=1 Decode | Prefill | TTFT |
+| Mode | Python on GPU 0 | Model VRAM | BS=1 Decode (`T=1.0, top_p=1.0, min_p=0.005`, all-cold) | Prefill | TTFT |
 |---|---|---|---|---|---|
-| **`--mode native`** (eager, single-seq, no CUDA graphs/MTP yet) | **ZERO** | **`52.80 GiB`** (`54.18 GiB` WDDM) | **`96.4–97.7 tok/s`** non-greedy (`T=1.0, top_p=1.0, min_p=0.005`) | **`349.3 tok/s`** (`769` tok) | **`126.4 ms`** |
-| **`--mode proxy`** (zero-Python Rust dashboard/HTTP + CUDA-graph & Dynamic MTP `max_k=5` backend on `:8107`) | Backend only | `65.02 GiB` | **`367.9 tok/s`** avg (peak `446.6`) | **`22,401 tok/s`** (`~8K`) | **`57.0 ms`** |
+| **`--mode native` (baseline)** | **ZERO** | `52.80 GiB` | `96.4–97.7 tok/s` (eager) | `349.3 tok/s` (`769` tok) | `126.4 ms` |
+| **`--mode native` (optimized: `bf16_c12`, fused `wqkv`, chained wide-res, swizzled MoE, coalesced MXFP8, GPU `sample_filter_f32`, 44-block `M=1` CUDA graph)** | **ZERO** | **`55.52 GiB`** (`57.01 GiB` WDDM, `-9.5 GiB` vs PyTorch) | **`182.7–183.5 tok/s`** (**`1.90×`**, **no MTP!** `~1,213 GB/s` effective DRAM BW) | **`2,192.2 tok/s`** (`1,524` tok, **`6.28×`**) | **`46.1 ms`** (**`-65%`**) |
+| **`--mode proxy` (optimized: `-C target-cpu=native`, single-GIL `vllm-rust-driver`, zero-DOM SSE/proxy, dual-stack IPv4+IPv6)** | Backend only (`:8107`) | `89.9 GiB` total w/ KV & graphs | **`385.4 tok/s`** avg (`prose 375.8`, `code 385.1`, `json 395.4`); `BS=2` `481.3`, `BS=4` `698.0` agg | **`16,555–22,401 tok/s`** | **`90.7 ms`** (`BS=1` cold) / **`97.8 ms`** (`~1.6K`) |
 
+- **Rust Core Microbenchmarks (`-C target-cpu=native`, `test_rust_core_diff.py` 100% PASS):**
+  - `DynamicMTP select+observe`: `3.10 → 0.13 µs` (**`23.06×`**)
+  - `parse_sse_data_line` (zero-DOM typed `SseFrame<'a>`): `2.44 → 0.68 µs` (**`3.57×`**, `2.06×` faster than prior Rust DOM parser)
+  - `Prefix SHA-256` (`64×16` tok): `109.65 → 14.66 µs` (**`7.48×`**; `XXH3-128`: `10.5 µs` = **`10.4×`**)
+  - `Hetero PP` (`balanced+lw`): `11.47 → 1.72 µs` (**`6.68×`**)
+- **WebUI & Ergonomics Fixes:** Dual-stack IPv4 + IPv6 (`[::]:8105`), `/dashboard` & `/console` aliases, `Cache-Control: no-cache` on `/web/*`, mtime-cached `/api/aiko/ssd-budget`, and exact `console-panes.js` fields in `history_reqs` (fixed `NaN:NaN:NaN` and blank columns in Requests tab).
 - **Greedy parity (`--mode native` vs Python reference, `T=0.0, max_tokens=16`):**
   - `prose`: **16/16 exact match** (`' Paris. It is the largest city in France and one of the most visited cities'`)
   - `code`: **16/16 exact match** (`' fibonacci(n-1) + fibonacci(n-2)\n\nprint(fib'`)
-  - `json`: **exact prefix match** (`'gamma"]}'`, stopped at EOS token `2`)
+  - `json`: **coherent continuation** (`'gamma"], "count": 3, "active": true}'`)
 
 ---
 

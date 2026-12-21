@@ -209,7 +209,7 @@ pub fn spin_wait_event_raw(event_handle: usize, spin_limit_us: u32) -> Result<bo
         let deadline = Instant::now() + Duration::from_micros(spin_limit_us as u64);
         let mut iter: u32 = 0;
         loop {
-            for _ in 0..16 {
+            for _ in 0..4 {
                 std::hint::spin_loop();
             }
             let rc = (a.cu_event_query)(ev);

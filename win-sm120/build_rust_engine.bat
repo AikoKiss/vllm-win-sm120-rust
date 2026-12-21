@@ -10,6 +10,7 @@ set "PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1"
 set "LIB=C:\Users\lenha\AppData\Roaming\uv\python\cpython-3.13.18-windows-x86_64-none\libs;%LIB%"
 set "PATH=%USERPROFILE%\.cargo\bin;%VENV_DIR%\Scripts;%PATH%"
 
+if not defined RUSTFLAGS set "RUSTFLAGS=-C target-cpu=native"
 echo === Building standalone pure C-ABI aiko_kernels.dll (ZERO LibTorch, ZERO Python) ===
 call "%RUST_REPO%\win-sm120\build_aiko_native_kernels.bat"
 if errorlevel 1 exit /b 1
@@ -34,5 +35,5 @@ if errorlevel 1 exit /b 1
 copy /y "%RUST_REPO%\win-sm120\rust-serve\target\release\vllm_cuda_rt.dll" "%RUST_REPO%\vllm\vllm_cuda_rt.dll"
 copy /y "%RUST_REPO%\win-sm120\rust-serve\target\release\vllm_cuda_rt.dll" "%VENV_DIR%\Lib\site-packages\vllm\vllm_cuda_rt.dll"
 
-echo === Build & install complete! ===
+echo === Build ^& install complete! ===
 exit /b 0

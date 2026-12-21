@@ -335,7 +335,10 @@ async fn handle_request(
 
     // Native Rust Aiko Dashboard routes (ZERO Python shim!)
     if method == Method::GET {
-        if path == "/" || path == "/api-monitor" {
+        if matches!(
+            path.as_str(),
+            "/" | "/api-monitor" | "/dashboard" | "/console"
+        ) {
             if let Some((bytes, mime)) = state
                 .dash
                 .safe_static_file(&state.dash.web_dir, "index.html")
@@ -349,7 +352,7 @@ async fn handle_request(
         }
         if let Some(rel) = path.strip_prefix("/web/") {
             if let Some((bytes, mime)) = state.dash.safe_static_file(&state.dash.web_dir, rel) {
-                return Ok(full_bytes(StatusCode::OK, bytes, mime, None));
+                return Ok(full_bytes(StatusCode::OK, bytes, mime, Some("no-cache")));
             }
             return Ok(full_json(
                 StatusCode::NOT_FOUND,
@@ -776,10 +779,25 @@ async fn handle_request(
     parts.uri = uri;
     parts.headers.remove(hyper::header::HOST);
 
+    #[derive(serde::Deserialize)]
+    struct ReqMeta<'a> {
+        #[serde(borrow)]
+        model: Option<std::borrow::Cow<'a, str>>,
+        stream: Option<bool>,
+    }
+
     let (tap_req_id, upstream_body): (Option<String>, RespBody) = if is_inference {
         let bytes = incoming_body.collect().await?.to_bytes();
-        let req_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-        let rid = state.dash.begin_request(&path, &req_json);
+        let meta: ReqMeta<'_> = serde_json::from_slice(&bytes).unwrap_or(ReqMeta {
+            model: None,
+            stream: None,
+        });
+        let rid = state.dash.begin_request_meta(
+            &path,
+            meta.model.as_deref(),
+            meta.stream.unwrap_or(false),
+            bytes.len(),
+        );
         let b = Full::new(bytes).map_err(|never| match never {}).boxed();
         (Some(rid), b)
     } else {
@@ -1130,6 +1148,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         wddm.non_local_usage_bytes as f64 / gib,
         wddm.gpu_va_bits,
     );
+
+    // Companion IPv6 listener when bound to 0.0.0.0 so http://localhost:PORT works on Windows too.
+    if cfg.host == "0.0.0.0" {
+        let v6_addr_str = format!("[::]:{}", cfg.port);
+        if let Ok(v6_addr) = v6_addr_str.parse::<SocketAddr>() {
+            if let Ok(v6_listener) = TcpListener::bind(v6_addr).await {
+                let st_v6 = Arc::clone(&state);
+                eprintln!("[vllm-rust-serve] Also listening on http://{}", v6_addr);
+                tokio::spawn(async move {
+                    loop {
+                        let Ok((stream, _)) = v6_listener.accept().await else {
+                            continue;
+                        };
+                        let _ = stream.set_nodelay(true);
+                        let io = TokioIo::new(stream);
+                        let st = Arc::clone(&st_v6);
+                        tokio::spawn(async move {
+                            let svc = service_fn(move |req| handle_request(req, Arc::clone(&st)));
+                            if let Err(err) = http1::Builder::new()
+                                .keep_alive(true)
+                                .pipeline_flush(true)
+                                .writev(true)
+                                .serve_connection(io, svc)
+                                .await
+                            {
+                                let msg = err.to_string();
+                                if !msg.contains("connection closed") && !msg.contains("aborted") {
+                                    eprintln!("[vllm-rust-serve] v6 connection error: {msg}");
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    }
 
     loop {
         let (stream, _) = listener.accept().await?;

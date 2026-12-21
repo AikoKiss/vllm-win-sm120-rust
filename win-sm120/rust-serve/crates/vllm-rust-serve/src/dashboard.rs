@@ -131,6 +131,11 @@ pub struct ActiveReqHandle {
     pub sse_buf: String,
 }
 
+struct SsdReportCache {
+    mtime: Option<SystemTime>,
+    cached: Value,
+}
+
 struct DashboardInner {
     totals: Totals,
     live_reqs: HashMap<String, ActiveReqHandle>,
@@ -140,6 +145,7 @@ struct DashboardInner {
     best_prefill_tok_s: Option<f64>,
     bench_metrics: BenchMetrics,
     last_dyn_k: Option<i64>,
+    ssd_cache: Option<SsdReportCache>,
 }
 
 pub struct AikoDashboard {
@@ -212,6 +218,7 @@ impl AikoDashboard {
                 best_prefill_tok_s: None,
                 bench_metrics: BenchMetrics::default(),
                 last_dyn_k: None,
+                ssd_cache: None,
             }),
             next_req_id: AtomicU64::new(1),
             state_tx,
@@ -271,18 +278,17 @@ impl AikoDashboard {
             .unwrap_or_default()
     }
 
-    pub fn begin_request(&self, path: &str, req_json: &Value) -> String {
+    /// Zero-DOM request tracker for the hot proxy/native inference path.
+    pub fn begin_request_meta(
+        &self,
+        path: &str,
+        model: Option<&str>,
+        stream: bool,
+        raw_bytes_len: usize,
+    ) -> String {
         let id = format!("req-{}", self.next_req_id.fetch_add(1, Ordering::Relaxed));
-        let model = req_json
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.model_name)
-            .to_string();
-        let stream = req_json
-            .get("stream")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let prompt_est = (req_json.to_string().len() / 4).max(1) as u64;
+        let model_name = model.unwrap_or(&self.model_name).to_string();
+        let prompt_est = (raw_bytes_len / 4).max(1) as u64;
         if let Ok(mut g) = self.inner.lock() {
             g.live_reqs.insert(
                 id.clone(),
@@ -291,7 +297,7 @@ impl AikoDashboard {
                     started: Instant::now(),
                     first_token_at: None,
                     path: path.to_string(),
-                    model,
+                    model: model_name,
                     stream,
                     prompt_tokens_est: prompt_est,
                     output_tokens_est: 0,
@@ -305,6 +311,20 @@ impl AikoDashboard {
         id
     }
 
+    pub fn begin_request(&self, path: &str, req_json: &Value) -> String {
+        let model = req_json.get("model").and_then(|v| v.as_str());
+        let stream = req_json
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let approx = req_json
+            .get("messages")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len() * 64)
+            .unwrap_or(128);
+        self.begin_request_meta(path, model, stream, approx)
+    }
+
     pub fn feed_sse_chunk(&self, req_id: &str, chunk: &[u8]) {
         let text = String::from_utf8_lossy(chunk);
         let Ok(mut g) = self.inner.lock() else {
@@ -314,40 +334,47 @@ impl AikoDashboard {
             return;
         };
         r.sse_buf.push_str(&text);
-        while let Some(nl) = r.sse_buf.find('\n') {
-            let line = r.sse_buf[..nl].trim_end_matches('\r').to_string();
-            r.sse_buf.drain(..=nl);
-            if !line.is_empty() {
-                if let Some(parsed) = parse_sse_data_line(&line) {
-                    let has_tok = parsed.content.as_deref().is_some_and(|s| !s.is_empty())
-                        || parsed.reasoning.as_deref().is_some_and(|s| !s.is_empty());
-                    if has_tok && r.first_token_at.is_none() {
-                        r.first_token_at = Some(Instant::now());
-                    }
-                    if has_tok {
-                        r.output_tokens_est += 1;
-                    }
-                    if let Some(c) = parsed.content {
-                        if r.preview.len() < 400 {
-                            r.preview.push_str(&c);
-                        }
-                    }
-                    if let Some(rs) = parsed.reasoning {
-                        if r.reasoning_preview.len() < 400 {
-                            r.reasoning_preview.push_str(&rs);
-                        }
-                    }
-                    if let Some(pt) = parsed.prompt_tokens {
-                        r.prompt_tokens_est = pt;
-                    }
-                    if let Some(ct) = parsed.completion_tokens {
-                        r.output_tokens_est = ct;
-                    }
-                    if let Some(cc) = parsed.cached_tokens {
-                        r.cached_tokens = cc;
+        let mut start = 0usize;
+        let buf_bytes = r.sse_buf.as_bytes();
+        while let Some(rel) = buf_bytes[start..].iter().position(|&b| b == b'\n') {
+            let nl = start + rel;
+            let line = r.sse_buf[start..nl].trim_end_matches('\r');
+            start = nl + 1;
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(parsed) = parse_sse_data_line(line) {
+                let has_tok = parsed.content.as_deref().is_some_and(|s| !s.is_empty())
+                    || parsed.reasoning.as_deref().is_some_and(|s| !s.is_empty());
+                if has_tok && r.first_token_at.is_none() {
+                    r.first_token_at = Some(Instant::now());
+                }
+                if has_tok {
+                    r.output_tokens_est += 1;
+                }
+                if let Some(c) = parsed.content {
+                    if r.preview.len() < 400 {
+                        r.preview.push_str(&c);
                     }
                 }
+                if let Some(rs) = parsed.reasoning {
+                    if r.reasoning_preview.len() < 400 {
+                        r.reasoning_preview.push_str(&rs);
+                    }
+                }
+                if let Some(pt) = parsed.prompt_tokens {
+                    r.prompt_tokens_est = pt;
+                }
+                if let Some(ct) = parsed.completion_tokens {
+                    r.output_tokens_est = ct;
+                }
+                if let Some(cc) = parsed.cached_tokens {
+                    r.cached_tokens = cc;
+                }
             }
+        }
+        if start > 0 {
+            r.sse_buf.drain(..start);
         }
     }
 
@@ -391,11 +418,22 @@ impl AikoDashboard {
             }
         }
 
+        let finish_reason = if status >= 400 || error.is_some() {
+            "error"
+        } else {
+            "stop"
+        };
+        let started_unix = unix_secs_f64() - elapsed_ms / 1000.0;
+        let ttft_s = ttft_ms.map(|t| (t / 1000.0 * 1000.0).round() / 1000.0);
+        let dur_s = (elapsed_ms / 1000.0 * 1000.0).round() / 1000.0;
+        let tok_s_r = (tok_s * 10.0).round() / 10.0;
+        let prefill_r = prefill_s.map(|ps| (ps * 10.0).round() / 10.0);
+
         let rec = LiveReqState {
             id: r.id.clone(),
             path: r.path.clone(),
             method: "POST".into(),
-            started_at: unix_secs_f64() - elapsed_ms / 1000.0,
+            started_at: started_unix,
             ttft_ms: ttft_ms.map(|t| (t * 10.0).round() / 10.0),
             output_tokens_est: r.output_tokens_est,
             prompt_tokens_est: r.prompt_tokens_est,
@@ -404,7 +442,7 @@ impl AikoDashboard {
             stream: r.stream,
             status: Some(status),
             elapsed_ms: (elapsed_ms * 10.0).round() / 10.0,
-            tok_s: (tok_s * 10.0).round() / 10.0,
+            tok_s: tok_s_r,
             preview: r.preview,
             reasoning_preview: r.reasoning_preview,
             error,
@@ -418,12 +456,20 @@ impl AikoDashboard {
             g.history_reqs.pop_front();
         }
         g.history_reqs.push_back(json!({
+            "time": started_unix,
             "id": r.id,
-            "prompt": r.prompt_tokens_est,
-            "reused": r.cached_tokens,
-            "written": r.output_tokens_est,
+            "model": r.model,
+            "slot": 0,
+            "path": r.path,
+            "prompt_tokens": r.prompt_tokens_est,
+            "cached_tokens": r.cached_tokens,
+            "prefill_tok_s": prefill_r,
+            "ttft_s": ttft_s,
             "ttft_ms": ttft_ms.map(|t| (t * 10.0).round() / 10.0),
-            "tok_s": (tok_s * 10.0).round() / 10.0,
+            "output_tokens": r.output_tokens_est,
+            "decode_tok_s": tok_s_r,
+            "duration_s": dur_s,
+            "finish": finish_reason,
             "status": status,
         }));
     }
@@ -687,7 +733,7 @@ impl AikoDashboard {
     }
 
     pub fn ssd_budget_json(&self) -> Value {
-        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
         if let Some(p) = &self.ssd_report_path {
             candidates.push(p.clone());
         }
@@ -699,8 +745,22 @@ impl AikoDashboard {
         candidates.push(PathBuf::from("win-sm120/ssd_expert_limit_report.json"));
         for p in candidates {
             if p.is_file() {
+                let mtime = fs::metadata(&p).and_then(|m| m.modified()).ok();
+                if let Ok(g) = self.inner.lock() {
+                    if let Some(ref c) = g.ssd_cache {
+                        if c.mtime.is_some() && c.mtime == mtime {
+                            return c.cached.clone();
+                        }
+                    }
+                }
                 if let Ok(raw) = fs::read_to_string(&p) {
                     if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        if let Ok(mut g) = self.inner.lock() {
+                            g.ssd_cache = Some(SsdReportCache {
+                                mtime,
+                                cached: val.clone(),
+                            });
+                        }
                         return val;
                     }
                 }

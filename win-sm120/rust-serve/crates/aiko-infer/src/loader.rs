@@ -21,13 +21,14 @@ pub struct MxFp8Linear {
 }
 
 pub struct GdpLayerWeights {
-    pub wq: GpuBuf,
-    pub wk: GpuBuf,
-    pub wv: GpuBuf,
+    pub wqkv: GpuBuf,
+    pub wqkv_c12: Option<GpuBuf>,
     pub wo_gate: GpuBuf,
+    pub wo_gate_c12: Option<GpuBuf>,
     pub w_beta: GpuBuf,
     pub w_decay: GpuBuf,
     pub wo: GpuBuf,
+    pub wo_c12: Option<GpuBuf>,
     pub conv_w: GpuBuf, // stacked [qkv_dim, 4] BF16
     pub a_log_f32: GpuBuf,
     pub dt_bias_f32: GpuBuf,
@@ -52,12 +53,15 @@ pub struct MoeFfnWeights {
     pub gate_bf16: GpuBuf,
     pub router_biases_f32: GpuBuf,
     pub down_proj: GpuBuf,
+    pub down_proj_c12: Option<GpuBuf>,
     pub routed_norm: GpuBuf,
     pub up_proj: GpuBuf,
+    pub up_proj_c12: Option<GpuBuf>,
     pub experts_w1_fp4: GpuBuf,
     pub experts_w1_sf: GpuBuf,
     pub experts_w2_fp4: GpuBuf,
     pub experts_w2_sf: GpuBuf,
+    pub experts_sf_swizzled: bool,
     pub shared_w1: MxFp8Linear,
     pub shared_w2: MxFp8Linear,
 }
@@ -83,7 +87,8 @@ pub struct BlockWeights {
 pub struct LoadedWeights {
     pub cfg: ModelConfig,
     pub tok_embeddings: GpuBuf,
-    pub output_weight: GpuBuf,
+    pub output_weight: Option<GpuBuf>,
+    pub output_c12: Option<GpuBuf>,
     pub final_norm: GpuBuf,
     pub readout_logit_f32: GpuBuf,
     pub blocks: Vec<BlockWeights>,
@@ -234,6 +239,37 @@ fn load_mxfp8_linear(
     })
 }
 
+fn try_encode_bf16_c12(
+    drv: &CudaDriver,
+    k: &AikoKernels,
+    stream: CuStream,
+    w: &GpuBuf,
+    n: usize,
+    kk: usize,
+    total_vram: &mut u64,
+) -> Result<Option<GpuBuf>, String> {
+    if !(n * kk).is_multiple_of(256) {
+        return Ok(None);
+    }
+    let blocks = (n * kk) / 256;
+    let c12 = drv.alloc(blocks * 400)?;
+    let fail = drv.alloc(4)?;
+    drv.memset_zero(fail.ptr, 4, stream)?;
+    let rc = unsafe { (k.bf16_c12_encode)(c12.ptr, fail.ptr, w.ptr, n as i32, kk as i32, stream) };
+    if rc != 0 {
+        return Ok(None);
+    }
+    let mut flag = [0u8; 4];
+    drv.dtoh(&mut flag, fail.ptr, stream)?;
+    drv.sync_stream(stream)?;
+    if i32::from_le_bytes(flag) == 0 {
+        *total_vram += c12.bytes as u64;
+        Ok(Some(c12))
+    } else {
+        Ok(None)
+    }
+}
+
 fn load_wide_conn(
     drv: &CudaDriver,
     k: &AikoKernels,
@@ -298,7 +334,7 @@ pub fn load_model_weights(
         "tok_embeddings.weight",
         &mut total_vram,
     )?;
-    let output_weight = upload_raw(
+    let output_raw = upload_raw(
         &drv,
         stream,
         &shards,
@@ -306,6 +342,25 @@ pub fn load_model_weights(
         "output.weight",
         &mut total_vram,
     )?;
+    let output_c12 = try_encode_bf16_c12(
+        &drv,
+        &k,
+        stream,
+        &output_raw,
+        cfg.vocab_size,
+        cfg.dim,
+        &mut total_vram,
+    )?;
+    let output_weight = if output_c12.is_some() {
+        total_vram -= output_raw.bytes as u64;
+        drop(output_raw);
+        eprintln!(
+            "[aiko-infer]   output.weight losslessly compressed with bf16_c12 (freeing raw BF16)"
+        );
+        None
+    } else {
+        Some(output_raw)
+    };
     let final_norm = upload_raw(&drv, stream, &shards, &idx, "norm.weight", &mut total_vram)?;
     let readout_logit_f32 = upload_bf16_as_f32(
         &drv,
@@ -359,39 +414,60 @@ pub fn load_model_weights(
                 drv.htod(conv_w.ptr + qc.len() as u64, kc, stream)?;
                 drv.htod(conv_w.ptr + (qc.len() + kc.len()) as u64, vc, stream)?;
                 total_vram += conv_w.bytes as u64;
+                let (b_wq, s_wq) =
+                    shards.tensor_bytes(&idx, &format!("{lp}.attention.wq.weight"))?;
+                let (b_wk, s_wk) =
+                    shards.tensor_bytes(&idx, &format!("{lp}.attention.wk.weight"))?;
+                let (b_wv, s_wv) =
+                    shards.tensor_bytes(&idx, &format!("{lp}.attention.wv.weight"))?;
+                let qkv_n = s_wq[0] + s_wk[0] + s_wv[0];
+                let qkv_k = s_wq[1];
+                let wqkv = drv.alloc(b_wq.len() + b_wk.len() + b_wv.len())?;
+                drv.htod(wqkv.ptr, b_wq, stream)?;
+                drv.htod(wqkv.ptr + b_wq.len() as u64, b_wk, stream)?;
+                drv.htod(wqkv.ptr + (b_wq.len() + b_wk.len()) as u64, b_wv, stream)?;
+                total_vram += wqkv.bytes as u64;
+                let wqkv_c12 =
+                    try_encode_bf16_c12(&drv, &k, stream, &wqkv, qkv_n, qkv_k, &mut total_vram)?;
+                let wo_gate = upload_raw(
+                    &drv,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.attention.wo_gate.weight"),
+                    &mut total_vram,
+                )?;
+                let wo_gate_c12 = try_encode_bf16_c12(
+                    &drv,
+                    &k,
+                    stream,
+                    &wo_gate,
+                    cfg.gdp.n_v_heads * cfg.gdp.v_head_dim,
+                    cfg.dim,
+                    &mut total_vram,
+                )?;
+                let wo = upload_raw(
+                    &drv,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.attention.wo.weight"),
+                    &mut total_vram,
+                )?;
+                let wo_c12 = try_encode_bf16_c12(
+                    &drv,
+                    &k,
+                    stream,
+                    &wo,
+                    cfg.dim,
+                    cfg.gdp.n_v_heads * cfg.gdp.v_head_dim,
+                    &mut total_vram,
+                )?;
                 let gw = GdpLayerWeights {
-                    wq: upload_raw(
-                        &drv,
-                        stream,
-                        &shards,
-                        &idx,
-                        &format!("{lp}.attention.wq.weight"),
-                        &mut total_vram,
-                    )?,
-                    wk: upload_raw(
-                        &drv,
-                        stream,
-                        &shards,
-                        &idx,
-                        &format!("{lp}.attention.wk.weight"),
-                        &mut total_vram,
-                    )?,
-                    wv: upload_raw(
-                        &drv,
-                        stream,
-                        &shards,
-                        &idx,
-                        &format!("{lp}.attention.wv.weight"),
-                        &mut total_vram,
-                    )?,
-                    wo_gate: upload_raw(
-                        &drv,
-                        stream,
-                        &shards,
-                        &idx,
-                        &format!("{lp}.attention.wo_gate.weight"),
-                        &mut total_vram,
-                    )?,
+                    wqkv,
+                    wqkv_c12,
+                    wo_gate,
+                    wo_gate_c12,
                     w_beta: upload_raw(
                         &drv,
                         stream,
@@ -408,14 +484,8 @@ pub fn load_model_weights(
                         &format!("{lp}.attention.w_decay.weight"),
                         &mut total_vram,
                     )?,
-                    wo: upload_raw(
-                        &drv,
-                        stream,
-                        &shards,
-                        &idx,
-                        &format!("{lp}.attention.wo.weight"),
-                        &mut total_vram,
-                    )?,
+                    wo,
+                    wo_c12,
                     conv_w,
                     a_log_f32: upload_bf16_as_f32(
                         &drv,
@@ -567,9 +637,9 @@ pub fn load_model_weights(
                     &mut total_vram,
                 )?;
                 let ew1 = drv.alloc(e_cnt * w1_eb)?;
-                let ew1_sf = drv.alloc(e_cnt * w1_sfb)?;
+                let ew1_sf_raw = drv.alloc(e_cnt * w1_sfb)?;
                 let ew2 = drv.alloc(e_cnt * w2_eb)?;
-                let ew2_sf = drv.alloc(e_cnt * w2_sfb)?;
+                let ew2_sf_raw = drv.alloc(e_cnt * w2_sfb)?;
                 for e in 0..e_cnt {
                     let (b1, _) =
                         shards.tensor_bytes(&idx, &format!("{lp}.experts.{e}.w1.weight"))?;
@@ -580,12 +650,73 @@ pub fn load_model_weights(
                     let (s2, _) =
                         shards.tensor_bytes(&idx, &format!("{lp}.experts.{e}.w2.weight_scale"))?;
                     drv.htod(ew1.ptr + (e * w1_eb) as u64, b1, stream)?;
-                    drv.htod(ew1_sf.ptr + (e * w1_sfb) as u64, s1, stream)?;
+                    drv.htod(ew1_sf_raw.ptr + (e * w1_sfb) as u64, s1, stream)?;
                     drv.htod(ew2.ptr + (e * w2_eb) as u64, b2, stream)?;
-                    drv.htod(ew2_sf.ptr + (e * w2_sfb) as u64, s2, stream)?;
+                    drv.htod(ew2_sf_raw.ptr + (e * w2_sfb) as u64, s2, stream)?;
                 }
                 drv.sync_stream(stream)?;
+
+                let k_blk1 = e_l / 32;
+                let k_pad1 = k_blk1.div_ceil(4) * 4;
+                let n_pad1 = e_h.div_ceil(128) * 128;
+                let ew1_sf = drv.alloc(e_cnt * n_pad1 * k_pad1)?;
+                k.check("mxfp4_swizzle_w1", unsafe {
+                    (k.mxfp4_swizzle_scales)(
+                        ew1_sf.ptr,
+                        ew1_sf_raw.ptr,
+                        e_cnt as i32,
+                        e_h as i32,
+                        k_blk1 as i32,
+                        stream,
+                    )
+                })?;
+
+                let n_blk2 = e_h / 32;
+                let n_pad2 = n_blk2.div_ceil(4) * 4;
+                let k_pad2 = e_l.div_ceil(128) * 128;
+                let ew2_sf = drv.alloc(e_cnt * k_pad2 * n_pad2)?;
+                k.check("mxfp4_swizzle_w2", unsafe {
+                    (k.mxfp4_swizzle_scales)(
+                        ew2_sf.ptr,
+                        ew2_sf_raw.ptr,
+                        e_cnt as i32,
+                        e_l as i32,
+                        n_blk2 as i32,
+                        stream,
+                    )
+                })?;
+                drv.sync_stream(stream)?;
+                drop(ew1_sf_raw);
+                drop(ew2_sf_raw);
                 total_vram += (ew1.bytes + ew1_sf.bytes + ew2.bytes + ew2_sf.bytes) as u64;
+
+                let down_proj = upload_raw(
+                    &drv,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.routed_expert_down_proj.weight"),
+                    &mut total_vram,
+                )?;
+                let down_proj_c12 = try_encode_bf16_c12(
+                    &drv,
+                    &k,
+                    stream,
+                    &down_proj,
+                    e_l,
+                    cfg.dim,
+                    &mut total_vram,
+                )?;
+                let up_proj = upload_raw(
+                    &drv,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.routed_expert_up_proj.weight"),
+                    &mut total_vram,
+                )?;
+                let up_proj_c12 =
+                    try_encode_bf16_c12(&drv, &k, stream, &up_proj, cfg.dim, e_l, &mut total_vram)?;
 
                 let mw = MoeFfnWeights {
                     shortcut_read_logit_f32: upload_bf16_as_f32(
@@ -621,14 +752,8 @@ pub fn load_model_weights(
                         &format!("{lp}.router_biases"),
                         &mut total_vram,
                     )?,
-                    down_proj: upload_raw(
-                        &drv,
-                        stream,
-                        &shards,
-                        &idx,
-                        &format!("{lp}.routed_expert_down_proj.weight"),
-                        &mut total_vram,
-                    )?,
+                    down_proj,
+                    down_proj_c12,
                     routed_norm: upload_raw(
                         &drv,
                         stream,
@@ -637,18 +762,13 @@ pub fn load_model_weights(
                         &format!("{lp}.routed_expert_norm.weight"),
                         &mut total_vram,
                     )?,
-                    up_proj: upload_raw(
-                        &drv,
-                        stream,
-                        &shards,
-                        &idx,
-                        &format!("{lp}.routed_expert_up_proj.weight"),
-                        &mut total_vram,
-                    )?,
+                    up_proj,
+                    up_proj_c12,
                     experts_w1_fp4: ew1,
                     experts_w1_sf: ew1_sf,
                     experts_w2_fp4: ew2,
                     experts_w2_sf: ew2_sf,
+                    experts_sf_swizzled: true,
                     shared_w1: load_mxfp8_linear(
                         &drv,
                         &k,
@@ -699,6 +819,7 @@ pub fn load_model_weights(
             cfg,
             tok_embeddings,
             output_weight,
+            output_c12,
             final_norm,
             readout_logit_f32,
             blocks,

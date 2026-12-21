@@ -7,17 +7,37 @@ use std::path::Path;
 pub type CuDevicePtr = u64;
 pub type CuStream = u64;
 
+const CUDA_SUCCESS: i32 = 0;
+const CUDA_ERROR_NOT_READY: i32 = 600;
+const CU_EVENT_DISABLE_TIMING: u32 = 0x02;
+const CU_MEMHOSTALLOC_DEFAULT: u32 = 0x00;
+const CU_STREAM_CAPTURE_MODE_GLOBAL: i32 = 0;
+
 #[allow(non_snake_case)]
 pub struct CudaDriver {
     _lib: Library,
     cu_mem_alloc: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> i32,
     cu_mem_free: unsafe extern "C" fn(CuDevicePtr) -> i32,
+    cu_mem_host_alloc: unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> i32,
+    cu_mem_free_host: unsafe extern "C" fn(*mut c_void) -> i32,
     cu_memcpy_htod_async: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, CuStream) -> i32,
     cu_memcpy_dtoh_async: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize, CuStream) -> i32,
     cu_memcpy_dtod_async: unsafe extern "C" fn(CuDevicePtr, CuDevicePtr, usize, CuStream) -> i32,
     cu_memset_d8_async: unsafe extern "C" fn(CuDevicePtr, u8, usize, CuStream) -> i32,
     cu_stream_create: unsafe extern "C" fn(*mut CuStream, u32) -> i32,
     cu_stream_synchronize: unsafe extern "C" fn(CuStream) -> i32,
+    cu_event_create: unsafe extern "C" fn(*mut *mut c_void, u32) -> i32,
+    cu_event_destroy_v2: unsafe extern "C" fn(*mut c_void) -> i32,
+    cu_event_record: unsafe extern "C" fn(*mut c_void, CuStream) -> i32,
+    cu_event_query: unsafe extern "C" fn(*mut c_void) -> i32,
+    cu_event_synchronize: unsafe extern "C" fn(*mut c_void) -> i32,
+    cu_stream_begin_capture: unsafe extern "C" fn(CuStream, i32) -> i32,
+    cu_stream_end_capture: unsafe extern "C" fn(CuStream, *mut *mut c_void) -> i32,
+    cu_graph_instantiate_with_flags:
+        unsafe extern "C" fn(*mut *mut c_void, *mut c_void, u64) -> i32,
+    cu_graph_launch: unsafe extern "C" fn(*mut c_void, CuStream) -> i32,
+    cu_graph_exec_destroy: unsafe extern "C" fn(*mut c_void) -> i32,
+    cu_graph_destroy: unsafe extern "C" fn(*mut c_void) -> i32,
     cu_device_primary_ctx_retain: unsafe extern "C" fn(*mut *mut c_void, i32) -> i32,
     cu_ctx_set_current: unsafe extern "C" fn(*mut c_void) -> i32,
     ctx: *mut c_void,
@@ -40,6 +60,8 @@ impl CudaDriver {
             let mut drv = Self {
                 cu_mem_alloc: *lib.get(b"cuMemAlloc_v2\0").map_err(|e| e.to_string())?,
                 cu_mem_free: *lib.get(b"cuMemFree_v2\0").map_err(|e| e.to_string())?,
+                cu_mem_host_alloc: *lib.get(b"cuMemHostAlloc\0").map_err(|e| e.to_string())?,
+                cu_mem_free_host: *lib.get(b"cuMemFreeHost\0").map_err(|e| e.to_string())?,
                 cu_memcpy_htod_async: *lib
                     .get(b"cuMemcpyHtoDAsync_v2\0")
                     .map_err(|e| e.to_string())?,
@@ -54,6 +76,27 @@ impl CudaDriver {
                 cu_stream_synchronize: *lib
                     .get(b"cuStreamSynchronize\0")
                     .map_err(|e| e.to_string())?,
+                cu_event_create: *lib.get(b"cuEventCreate\0").map_err(|e| e.to_string())?,
+                cu_event_destroy_v2: *lib.get(b"cuEventDestroy_v2\0").map_err(|e| e.to_string())?,
+                cu_event_record: *lib.get(b"cuEventRecord\0").map_err(|e| e.to_string())?,
+                cu_event_query: *lib.get(b"cuEventQuery\0").map_err(|e| e.to_string())?,
+                cu_event_synchronize: *lib
+                    .get(b"cuEventSynchronize\0")
+                    .map_err(|e| e.to_string())?,
+                cu_stream_begin_capture: *lib
+                    .get(b"cuStreamBeginCapture_v2\0")
+                    .map_err(|e| e.to_string())?,
+                cu_stream_end_capture: *lib
+                    .get(b"cuStreamEndCapture\0")
+                    .map_err(|e| e.to_string())?,
+                cu_graph_instantiate_with_flags: *lib
+                    .get(b"cuGraphInstantiateWithFlags\0")
+                    .map_err(|e| e.to_string())?,
+                cu_graph_launch: *lib.get(b"cuGraphLaunch\0").map_err(|e| e.to_string())?,
+                cu_graph_exec_destroy: *lib
+                    .get(b"cuGraphExecDestroy\0")
+                    .map_err(|e| e.to_string())?,
+                cu_graph_destroy: *lib.get(b"cuGraphDestroy\0").map_err(|e| e.to_string())?,
                 cu_device_primary_ctx_retain: *lib
                     .get(b"cuDevicePrimaryCtxRetain\0")
                     .map_err(|e| e.to_string())?,
@@ -173,6 +216,213 @@ impl CudaDriver {
         }
         Ok(())
     }
+
+    pub fn alloc_pinned(&self, bytes: usize) -> Result<PinnedBuf, String> {
+        let size = bytes.max(64);
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.cu_mem_host_alloc)(&mut ptr, size, CU_MEMHOSTALLOC_DEFAULT) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuMemHostAlloc({size} B) failed: {rc}"));
+        }
+        Ok(PinnedBuf {
+            ptr: ptr.cast::<u8>(),
+            bytes: size,
+            free_fn: self.cu_mem_free_host,
+        })
+    }
+
+    pub fn create_event(&self) -> Result<CuEvent, String> {
+        let mut ev: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.cu_event_create)(&mut ev, CU_EVENT_DISABLE_TIMING) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuEventCreate failed: {rc}"));
+        }
+        Ok(CuEvent {
+            handle: ev,
+            destroy_fn: self.cu_event_destroy_v2,
+            record_fn: self.cu_event_record,
+            query_fn: self.cu_event_query,
+            sync_fn: self.cu_event_synchronize,
+        })
+    }
+
+    pub fn begin_capture(&self, stream: CuStream) -> Result<(), String> {
+        let rc = unsafe { (self.cu_stream_begin_capture)(stream, CU_STREAM_CAPTURE_MODE_GLOBAL) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuStreamBeginCapture_v2 failed: {rc}"));
+        }
+        Ok(())
+    }
+
+    pub fn end_capture_instantiate(&self, stream: CuStream) -> Result<CudaGraphExec, String> {
+        let mut graph: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.cu_stream_end_capture)(stream, &mut graph) };
+        if rc != CUDA_SUCCESS || graph.is_null() {
+            return Err(format!("cuStreamEndCapture failed: {rc}"));
+        }
+        let mut exec: *mut c_void = std::ptr::null_mut();
+        let irc = unsafe { (self.cu_graph_instantiate_with_flags)(&mut exec, graph, 0) };
+        unsafe {
+            let _ = (self.cu_graph_destroy)(graph);
+        }
+        if irc != CUDA_SUCCESS || exec.is_null() {
+            return Err(format!("cuGraphInstantiateWithFlags failed: {irc}"));
+        }
+        Ok(CudaGraphExec {
+            exec,
+            launch_fn: self.cu_graph_launch,
+            destroy_fn: self.cu_graph_exec_destroy,
+        })
+    }
+}
+
+/// RAII pinned host staging buffer (`cuMemHostAlloc` / `cuMemFreeHost`).
+pub struct PinnedBuf {
+    pub ptr: *mut u8,
+    pub bytes: usize,
+    free_fn: unsafe extern "C" fn(*mut c_void) -> i32,
+}
+
+unsafe impl Send for PinnedBuf {}
+unsafe impl Sync for PinnedBuf {}
+
+impl PinnedBuf {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.bytes) }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.bytes) }
+    }
+}
+
+impl Drop for PinnedBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = (self.free_fn)(self.ptr.cast());
+            }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// RAII timing-disabled CUDA event with `ParkMode::Spin` wait.
+pub struct CuEvent {
+    handle: *mut c_void,
+    destroy_fn: unsafe extern "C" fn(*mut c_void) -> i32,
+    record_fn: unsafe extern "C" fn(*mut c_void, CuStream) -> i32,
+    query_fn: unsafe extern "C" fn(*mut c_void) -> i32,
+    sync_fn: unsafe extern "C" fn(*mut c_void) -> i32,
+}
+
+unsafe impl Send for CuEvent {}
+unsafe impl Sync for CuEvent {}
+
+impl CuEvent {
+    #[inline]
+    pub fn record(&self, stream: CuStream) -> Result<(), String> {
+        let rc = unsafe { (self.record_fn)(self.handle, stream) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuEventRecord failed: {rc}"));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn spin_wait(&self, spin_limit_us: u32) -> Result<(), String> {
+        unsafe {
+            let rc = (self.query_fn)(self.handle);
+            if rc == CUDA_SUCCESS {
+                return Ok(());
+            }
+            if rc != CUDA_ERROR_NOT_READY {
+                return Err(format!("cuEventQuery failed: {rc}"));
+            }
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_micros(spin_limit_us as u64);
+            let mut iter: u32 = 0;
+            loop {
+                for _ in 0..4 {
+                    std::hint::spin_loop();
+                }
+                let rc = (self.query_fn)(self.handle);
+                if rc == CUDA_SUCCESS {
+                    return Ok(());
+                }
+                if rc != CUDA_ERROR_NOT_READY {
+                    return Err(format!("cuEventQuery failed: {rc}"));
+                }
+                iter = iter.wrapping_add(1);
+                if (iter & 31) == 0 && std::time::Instant::now() >= deadline {
+                    let src = (self.sync_fn)(self.handle);
+                    return if src == CUDA_SUCCESS {
+                        Ok(())
+                    } else {
+                        Err(format!("cuEventSynchronize failed: {src}"))
+                    };
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CuEvent {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = (self.destroy_fn)(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// RAII instantiated CUDA graph (`CUgraphExec`).
+pub struct CudaGraphExec {
+    exec: *mut c_void,
+    launch_fn: unsafe extern "C" fn(*mut c_void, CuStream) -> i32,
+    destroy_fn: unsafe extern "C" fn(*mut c_void) -> i32,
+}
+
+unsafe impl Send for CudaGraphExec {}
+unsafe impl Sync for CudaGraphExec {}
+
+impl CudaGraphExec {
+    #[inline]
+    pub fn launch(&self, stream: CuStream) -> Result<(), String> {
+        let rc = unsafe { (self.launch_fn)(self.exec, stream) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuGraphLaunch failed: {rc}"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CudaGraphExec {
+    fn drop(&mut self) {
+        if !self.exec.is_null() {
+            unsafe {
+                let _ = (self.destroy_fn)(self.exec);
+            }
+            self.exec = std::ptr::null_mut();
+        }
+    }
+}
+
+pub const AIKO_SAMPLE_FILTER_MAX: usize = 256;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AikoSampleFilterOut {
+    pub max_logit: f32,
+    pub argmax: i32,
+    pub count: i32,
+    pub overflow: i32,
+    pub ids: [i32; AIKO_SAMPLE_FILTER_MAX],
+    pub logits: [f32; AIKO_SAMPLE_FILTER_MAX],
 }
 
 /// RAII device memory buffer freed automatically via `cuMemFree_v2`.
@@ -213,6 +463,9 @@ pub struct AikoKernels {
         unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, u64) -> i32,
     pub bf16_to_f32: unsafe extern "C" fn(u64, u64, i64, u64) -> i32,
     pub mxfp4_swizzle_scales: unsafe extern "C" fn(u64, u64, i32, i32, i32, u64) -> i32,
+    pub bf16_c12_encode: unsafe extern "C" fn(u64, u64, u64, i32, i32, u64) -> i32,
+    pub bf16_c12_gemv: unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, i32, i32, u64) -> i32,
+    pub l2_persist_set_limit: unsafe extern "C" fn(i32, i64) -> i32,
     pub gemv_bf16: unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, i32, i32, u64) -> i32,
     pub gemv_mxfp8: unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, f32, u64) -> i32,
     pub embed_repeat_wide: unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32,
@@ -325,6 +578,9 @@ pub struct AikoKernels {
     ) -> i32,
     pub sparse_mqa_fp8_prefill_causal:
         unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, f32, u64) -> i32,
+    pub sparse_mqa_fp8_decode_causal_devpos:
+        unsafe extern "C" fn(u64, u64, u64, u64, i32, f32, u64) -> i32,
+    pub sample_filter_f32: unsafe extern "C" fn(u64, u64, u64, u64, i32, f32, f32, u64) -> i32,
     pub sigmoid_bias_topk:
         unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, f32, i32, u64) -> i32,
     pub mxfp4_w4a16_moe_clamped_relu2: unsafe extern "C" fn(
@@ -382,6 +638,15 @@ impl AikoKernels {
                 mxfp4_swizzle_scales: *lib
                     .get(b"aiko_mxfp4_swizzle_scales\0")
                     .map_err(|e| e.to_string())?,
+                bf16_c12_encode: *lib
+                    .get(b"aiko_bf16_c12_encode\0")
+                    .map_err(|e| e.to_string())?,
+                bf16_c12_gemv: *lib
+                    .get(b"aiko_bf16_c12_gemv\0")
+                    .map_err(|e| e.to_string())?,
+                l2_persist_set_limit: *lib
+                    .get(b"aiko_l2_persist_set_limit\0")
+                    .map_err(|e| e.to_string())?,
                 gemv_bf16: *lib.get(b"aiko_gemv_bf16\0").map_err(|e| e.to_string())?,
                 gemv_mxfp8: *lib.get(b"aiko_gemv_mxfp8\0").map_err(|e| e.to_string())?,
                 embed_repeat_wide: *lib
@@ -421,6 +686,12 @@ impl AikoKernels {
                     .map_err(|e| e.to_string())?,
                 sparse_mqa_fp8_prefill_causal: *lib
                     .get(b"aiko_sparse_mqa_fp8_prefill_causal\0")
+                    .map_err(|e| e.to_string())?,
+                sparse_mqa_fp8_decode_causal_devpos: *lib
+                    .get(b"aiko_sparse_mqa_fp8_decode_causal_devpos\0")
+                    .map_err(|e| e.to_string())?,
+                sample_filter_f32: *lib
+                    .get(b"aiko_sample_filter_f32\0")
                     .map_err(|e| e.to_string())?,
                 sigmoid_bias_topk: *lib
                     .get(b"aiko_sigmoid_bias_topk\0")

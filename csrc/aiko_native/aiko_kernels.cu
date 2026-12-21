@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 #include "../core/pdl.cuh"
 
@@ -139,6 +140,50 @@ static cublasLtHandle_t g_lt = nullptr;
 static int32_t g_device = 0;
 static int32_t g_last_err = 0;
 static char g_last_err_str[256] = "ok";
+
+struct LtAlgoCacheEntry {
+  int32_t valid;
+  int32_t kind;  // 0 = bf16, 1 = mxfp8
+  int32_t M, N, K;
+  int32_t out_fp32;
+  uint64_t ws_bytes;
+  cublasLtMatmulAlgo_t algo;
+};
+static constexpr int kLtAlgoCacheCap = 128;
+static LtAlgoCacheEntry g_lt_cache[kLtAlgoCacheCap] = {};
+static int g_lt_cache_next = 0;
+static std::mutex g_lt_cache_mu;
+
+static bool lt_cache_lookup(int32_t kind, int32_t M, int32_t N, int32_t K,
+                            int32_t out_fp32, uint64_t ws_bytes,
+                            cublasLtMatmulAlgo_t* out_algo) {
+  std::lock_guard<std::mutex> lk(g_lt_cache_mu);
+  for (int i = 0; i < kLtAlgoCacheCap; ++i) {
+    const auto& e = g_lt_cache[i];
+    if (e.valid && e.kind == kind && e.M == M && e.N == N && e.K == K &&
+        e.out_fp32 == out_fp32 && e.ws_bytes == ws_bytes) {
+      *out_algo = e.algo;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void lt_cache_store(int32_t kind, int32_t M, int32_t N, int32_t K,
+                           int32_t out_fp32, uint64_t ws_bytes,
+                           const cublasLtMatmulAlgo_t& algo) {
+  std::lock_guard<std::mutex> lk(g_lt_cache_mu);
+  auto& e = g_lt_cache[g_lt_cache_next];
+  g_lt_cache_next = (g_lt_cache_next + 1) & (kLtAlgoCacheCap - 1);
+  e.valid = 1;
+  e.kind = kind;
+  e.M = M;
+  e.N = N;
+  e.K = K;
+  e.out_fp32 = out_fp32;
+  e.ws_bytes = ws_bytes;
+  e.algo = algo;
+}
 
 static inline int32_t set_err(int32_t code, const char* msg) {
   g_last_err = code;
@@ -346,7 +391,7 @@ __global__ void sparse_mqa_fp8_prefill_causal_kernel(
   int32_t h = blockIdx.y;
   if (tok >= num_tokens || h >= H) return;
   int32_t max_pos = q_positions[tok];
-  if (max_pos >= seq_kv) max_pos = seq_kv - 1;
+  if (seq_kv > 0 && max_pos >= seq_kv) max_pos = seq_kv - 1;
   const __nv_bfloat16* qr = q + (static_cast<int64_t>(tok) * H + h) * 256;
   int32_t tid = threadIdx.x;  // 0..255 (1 dim per thread)
   float qv = __bfloat162float(qr[tid]);
@@ -383,6 +428,146 @@ __global__ void sparse_mqa_fp8_prefill_causal_kernel(
   }
   __nv_bfloat16* orow = out + (static_cast<int64_t>(tok) * H + h) * 256;
   orow[tid] = __float2bfloat16(l > 0.0f ? acc / l : 0.0f);
+}
+
+/* Fast CUDA-graph-safe causal FP8 MQA decode (D=256, 528B KV row, 1 CTA per head).
+ * Reads current token position from device memory `dev_pos[0]`, uses 16B uint4 loads
+ * and fast base-2 online softmax. */
+__global__ void __launch_bounds__(256)
+sparse_mqa_fp8_decode_causal_devpos_kernel(
+    __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ q,
+    const uint8_t* __restrict__ kv_528b, const int32_t* __restrict__ dev_pos,
+    int32_t H, float sm_scale_log2) {
+  const int32_t h = blockIdx.x;
+  if (h >= H) return;
+  const int32_t max_pos = dev_pos[0];
+  const int32_t tid = threadIdx.x;  // 0..255
+  const int32_t wp = tid >> 5;      // 0..7
+  const int32_t ln = tid & 31;
+  const int32_t g = tid >> 7;       // 0 or 1
+  const float qv = __bfloat162float(q[static_cast<int64_t>(h) * 256 + tid]) * sm_scale_log2;
+
+  float m = -INFINITY;
+  float l = 0.0f;
+  float acc = 0.0f;
+  __shared__ float s_dot[8];
+  for (int32_t kv_i = 0; kv_i <= max_pos; ++kv_i) {
+    const uint8_t* row = kv_528b + static_cast<int64_t>(kv_i) * 528;
+    const float* sc = reinterpret_cast<const float*>(row + 512);
+    __nv_fp8_e4m3 fk, fv;
+    *reinterpret_cast<uint8_t*>(&fk) = __ldg(row + tid);
+    *reinterpret_cast<uint8_t*>(&fv) = __ldg(row + 256 + tid);
+    const float kv = static_cast<float>(fk) * __ldg(sc + g);
+    const float vv = static_cast<float>(fv) * __ldg(sc + 2 + g);
+    float prod = qv * kv;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) prod += __shfl_xor_sync(0xffffffffu, prod, off);
+    if (ln == 0) s_dot[wp] = prod;
+    __syncthreads();
+    float score = s_dot[0] + s_dot[1] + s_dot[2] + s_dot[3] +
+                  s_dot[4] + s_dot[5] + s_dot[6] + s_dot[7];
+    float m_new = fmaxf(m, score);
+    float alpha = exp2f(m - m_new);
+    float p = exp2f(score - m_new);
+    acc = fmaf(acc, alpha, p * vv);
+    l = fmaf(l, alpha, p);
+    m = m_new;
+    __syncthreads();
+  }
+  out[static_cast<int64_t>(h) * 256 + tid] = __float2bfloat16(l > 0.0f ? (acc / l) : 0.0f);
+}
+
+/* 2-pass lossless GPU min_p filter for V=262,144 FP32 logits. */
+__global__ void __launch_bounds__(256)
+sample_filter_pass1_max_kernel(
+    float* __restrict__ block_max, int32_t* __restrict__ block_idx,
+    const float* __restrict__ logits, int32_t V) {
+  float best = -INFINITY;
+  int32_t bi = 0;
+  for (int32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < V;
+       i += gridDim.x * blockDim.x) {
+    float v = logits[i];
+    if (v > best) { best = v; bi = i; }
+  }
+  __shared__ float sb[8];
+  __shared__ int32_t si[8];
+  int wp = threadIdx.x >> 5, ln = threadIdx.x & 31;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    float ov = __shfl_xor_sync(0xffffffffu, best, off);
+    int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+    if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+  }
+  if (ln == 0) { sb[wp] = best; si[wp] = bi; }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float fb = sb[0];
+    int32_t fi = si[0];
+    for (int i = 1; i < 8; ++i) {
+      if (sb[i] > fb || (sb[i] == fb && si[i] < fi)) { fb = sb[i]; fi = si[i]; }
+    }
+    block_max[blockIdx.x] = fb;
+    block_idx[blockIdx.x] = fi;
+  }
+}
+
+__global__ void __launch_bounds__(256)
+sample_filter_reduce_reset_kernel(
+    AikoSampleFilterOut* __restrict__ out,
+    const float* __restrict__ block_max, const int32_t* __restrict__ block_idx,
+    int32_t num_blocks) {
+  float best = -INFINITY;
+  int32_t bi = 0;
+  for (int32_t i = threadIdx.x; i < num_blocks; i += blockDim.x) {
+    float v = block_max[i];
+    int32_t idx = block_idx[i];
+    if (v > best || (v == best && idx < bi)) { best = v; bi = idx; }
+  }
+  __shared__ float sb[8];
+  __shared__ int32_t si[8];
+  int wp = threadIdx.x >> 5, ln = threadIdx.x & 31;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    float ov = __shfl_xor_sync(0xffffffffu, best, off);
+    int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+    if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+  }
+  if (ln == 0) { sb[wp] = best; si[wp] = bi; }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float fb = sb[0];
+    int32_t fi = si[0];
+    for (int i = 1; i < 8; ++i) {
+      if (sb[i] > fb || (sb[i] == fb && si[i] < fi)) { fb = sb[i]; fi = si[i]; }
+    }
+    out->max_logit = fb;
+    out->argmax = fi;
+    out->count = 0;
+    out->overflow = 0;
+  }
+}
+
+__global__ void __launch_bounds__(256)
+sample_filter_pass2_collect_kernel(
+    AikoSampleFilterOut* __restrict__ out,
+    const float* __restrict__ logits, int32_t V,
+    float inv_temp, float min_p_cutoff) {
+  const float max_l = out->max_logit;
+  for (int32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < V;
+       i += gridDim.x * blockDim.x) {
+    float v = logits[i];
+    if (!isfinite(v)) continue;
+    float scaled = (v - max_l) * inv_temp;
+    if (scaled >= min_p_cutoff) {
+      int32_t pos = atomicAdd(&out->count, 1);
+      if (pos < AIKO_SAMPLE_FILTER_MAX) {
+        out->ids[pos] = i;
+        out->logits[pos] = v;
+      } else {
+        out->overflow = 1;
+      }
+    }
+  }
 }
 
 __global__ void argmax_f32_kernel(
@@ -496,21 +681,29 @@ AIKO_API int32_t aiko_gemm_bf16(
   cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_16BF, K, M, K);
   cublasLtMatrixLayoutCreate(&c_desc, ctype, N, M, N);
 
-  cublasLtMatmulPreferenceCreate(&pref);
-  size_t ws = 0;
-  cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
-  cublasLtMatmulHeuristicResult_t res{};
-  int returned = 0;
-  rc = check_lt(cublasLtMatmulAlgoGetHeuristic(g_lt, op, a_desc, b_desc, c_desc, c_desc, pref, 1, &res, &returned),
-                "bf16 heuristic");
-  if (!rc && returned > 0) {
+  cublasLtMatmulAlgo_t algo{};
+  rc = 0;
+  if (!lt_cache_lookup(0, M, N, K, out_fp32, 0, &algo)) {
+    cublasLtMatmulPreferenceCreate(&pref);
+    size_t ws = 0;
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+    cublasLtMatmulHeuristicResult_t res{};
+    int returned = 0;
+    rc = check_lt(cublasLtMatmulAlgoGetHeuristic(g_lt, op, a_desc, b_desc, c_desc, c_desc, pref, 1, &res, &returned),
+                  "bf16 heuristic");
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (!rc && returned > 0) {
+      algo = res.algo;
+      lt_cache_store(0, M, N, K, out_fp32, 0, algo);
+    } else if (!rc) {
+      rc = set_err(-2, "cublasLt returned 0 BF16 algos");
+    }
+  }
+  if (!rc) {
     float alpha = 1.0f, beta = 0.0f;
     rc = check_lt(cublasLtMatmul(g_lt, op, &alpha, b_nk, a_desc, a, b_desc, &beta, out, c_desc, out, c_desc,
-                                 &res.algo, nullptr, 0, st), "bf16 matmul");
-  } else if (!rc) {
-    rc = set_err(-2, "cublasLt returned 0 BF16 algos");
+                                 &algo, nullptr, 0, st), "bf16 matmul");
   }
-  cublasLtMatmulPreferenceDestroy(pref);
   cublasLtMatrixLayoutDestroy(c_desc);
   cublasLtMatrixLayoutDestroy(b_desc);
   cublasLtMatrixLayoutDestroy(a_desc);
@@ -547,22 +740,29 @@ AIKO_API int32_t aiko_gemm_mxfp8(
   cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_8F_E4M3, K, M, K);
   cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_16BF, N, M, N);
 
-  cublasLtMatmulPreferenceCreate(&pref);
   size_t ws = static_cast<size_t>(workspace_bytes);
-  cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
-  cublasLtMatmulHeuristicResult_t res{};
-  int returned = 0;
-  rc = check_lt(cublasLtMatmulAlgoGetHeuristic(g_lt, op, a_desc, b_desc, c_desc, c_desc, pref, 1, &res, &returned),
-                "mxfp8 heuristic");
-  if (!rc && returned > 0) {
+  cublasLtMatmulAlgo_t algo{};
+  if (!lt_cache_lookup(1, M, N, K, 0, workspace_bytes, &algo)) {
+    cublasLtMatmulPreferenceCreate(&pref);
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+    cublasLtMatmulHeuristicResult_t res{};
+    int returned = 0;
+    rc = check_lt(cublasLtMatmulAlgoGetHeuristic(g_lt, op, a_desc, b_desc, c_desc, c_desc, pref, 1, &res, &returned),
+                  "mxfp8 heuristic");
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (!rc && returned > 0) {
+      algo = res.algo;
+      lt_cache_store(1, M, N, K, 0, workspace_bytes, algo);
+    } else if (!rc) {
+      rc = set_err(-3, "cublasLt returned 0 MXFP8 algos");
+    }
+  }
+  if (!rc) {
     float alpha = 1.0f, beta = 0.0f;
     rc = check_lt(cublasLtMatmul(g_lt, op, &alpha, b_fp8_nk, a_desc, a_fp8, b_desc, &beta,
                                  out_bf16, c_desc, out_bf16, c_desc,
-                                 &res.algo, workspace, ws, st), "mxfp8 matmul");
-  } else if (!rc) {
-    rc = set_err(-3, "cublasLt returned 0 MXFP8 algos");
+                                 &algo, workspace, ws, st), "mxfp8 matmul");
   }
-  cublasLtMatmulPreferenceDestroy(pref);
   cublasLtMatrixLayoutDestroy(c_desc);
   cublasLtMatrixLayoutDestroy(b_desc);
   cublasLtMatrixLayoutDestroy(a_desc);
@@ -658,28 +858,37 @@ AIKO_API int32_t aiko_gemv_bf16(
   cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
   dim3 grid((N + 3) / 4, M);
   size_t smem_x = static_cast<size_t>(K) * sizeof(__nv_bfloat16);
+  cudaError_t err;
   if (out_fp32) {
     if (persist_l2) {
-      vllm::basalt_sm120::bf16_w16a16_gemv_sm120_kernel<1, true, true, true><<<grid, 128, smem_x, st>>>(
+      err = vllm::pdl::launch_pdl(
+          vllm::basalt_sm120::bf16_w16a16_gemv_sm120_kernel<1, true, true, true>,
+          grid, dim3(128), smem_x, st,
           out, static_cast<const __nv_bfloat16*>(x_bf16), static_cast<const __nv_bfloat16*>(w_bf16),
-          K, K, N, M, N, K);
+          static_cast<int64_t>(K), static_cast<int64_t>(K), static_cast<int64_t>(N), M, N, K);
     } else {
-      vllm::basalt_sm120::bf16_w16a16_gemv_sm120_kernel<1, true, true, false><<<grid, 128, smem_x, st>>>(
+      err = vllm::pdl::launch_pdl(
+          vllm::basalt_sm120::bf16_w16a16_gemv_sm120_kernel<1, true, true, false>,
+          grid, dim3(128), smem_x, st,
           out, static_cast<const __nv_bfloat16*>(x_bf16), static_cast<const __nv_bfloat16*>(w_bf16),
-          K, K, N, M, N, K);
+          static_cast<int64_t>(K), static_cast<int64_t>(K), static_cast<int64_t>(N), M, N, K);
     }
   } else {
     if (persist_l2) {
-      vllm::basalt_sm120::bf16_w16a16_gemv_sm120_kernel<1, true, false, true><<<grid, 128, smem_x, st>>>(
+      err = vllm::pdl::launch_pdl(
+          vllm::basalt_sm120::bf16_w16a16_gemv_sm120_kernel<1, true, false, true>,
+          grid, dim3(128), smem_x, st,
           out, static_cast<const __nv_bfloat16*>(x_bf16), static_cast<const __nv_bfloat16*>(w_bf16),
-          K, K, N, M, N, K);
+          static_cast<int64_t>(K), static_cast<int64_t>(K), static_cast<int64_t>(N), M, N, K);
     } else {
-      vllm::basalt_sm120::bf16_w16a16_gemv_sm120_kernel<1, true, false, false><<<grid, 128, smem_x, st>>>(
+      err = vllm::pdl::launch_pdl(
+          vllm::basalt_sm120::bf16_w16a16_gemv_sm120_kernel<1, true, false, false>,
+          grid, dim3(128), smem_x, st,
           out, static_cast<const __nv_bfloat16*>(x_bf16), static_cast<const __nv_bfloat16*>(w_bf16),
-          K, K, N, M, N, K);
+          static_cast<int64_t>(K), static_cast<int64_t>(K), static_cast<int64_t>(N), M, N, K);
     }
   }
-  return check_cuda(cudaGetLastError(), "gemv_bf16");
+  return check_cuda(err, "gemv_bf16");
 }
 
 AIKO_API int32_t aiko_gemv_mxfp8(
@@ -690,51 +899,86 @@ AIKO_API int32_t aiko_gemv_mxfp8(
   if (M <= 0 || N <= 0 || K <= 0) return 0;
   int num_k_tiles = ((K >> 5) + 3) >> 2;
   cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+  size_t smem_x = static_cast<size_t>(K) * sizeof(__nv_bfloat16);
+  cudaError_t err;
+  if (M == 1 && (K & 255) == 0 && (N & 7) == 0 && clamp_scale <= 0.0f && !bias_bf16_or_null) {
+    dim3 grid((N + 7) / 8, 1);
+    if (smem_x <= 49152) {
+      err = vllm::pdl::launch_pdl(
+          vllm::basalt_sm120::mxfp8_w8a16_gemv_coalesced_sm120_kernel<__nv_bfloat16, 1, false, true, false, false, 2>,
+          grid, dim3(128), smem_x, st,
+          static_cast<__nv_bfloat16*>(out_bf16), static_cast<const __nv_bfloat16*>(x_bf16),
+          w_fp8, w_sf_swizzled, static_cast<const __nv_bfloat16*>(nullptr),
+          M, N, K, num_k_tiles, 0.0f);
+    } else {
+      err = vllm::pdl::launch_pdl(
+          vllm::basalt_sm120::mxfp8_w8a16_gemv_coalesced_sm120_kernel<__nv_bfloat16, 1, false, false, false, false, 2>,
+          grid, dim3(128), 0, st,
+          static_cast<__nv_bfloat16*>(out_bf16), static_cast<const __nv_bfloat16*>(x_bf16),
+          w_fp8, w_sf_swizzled, static_cast<const __nv_bfloat16*>(nullptr),
+          M, N, K, num_k_tiles, 0.0f);
+    }
+    return check_cuda(err, "gemv_mxfp8_coalesced");
+  }
   dim3 grid((N + 3) / 4, M);
   if (clamp_scale > 0.0f) {
     if (bias_bf16_or_null) {
-      vllm::basalt_sm120::mxfp8_w8a16_gemv_sm120_kernel<__nv_bfloat16, 1, true, true, true, false>
-          <<<grid, 128, static_cast<size_t>(K) * 2, st>>>(
-              static_cast<__nv_bfloat16*>(out_bf16), static_cast<const __nv_bfloat16*>(x_bf16),
-              w_fp8, w_sf_swizzled, static_cast<const __nv_bfloat16*>(bias_bf16_or_null),
-              M, N, K, num_k_tiles, clamp_scale);
+      err = vllm::pdl::launch_pdl(
+          vllm::basalt_sm120::mxfp8_w8a16_gemv_sm120_kernel<__nv_bfloat16, 1, true, true, true, false>,
+          grid, dim3(128), smem_x, st,
+          static_cast<__nv_bfloat16*>(out_bf16), static_cast<const __nv_bfloat16*>(x_bf16),
+          w_fp8, w_sf_swizzled, static_cast<const __nv_bfloat16*>(bias_bf16_or_null),
+          M, N, K, num_k_tiles, clamp_scale);
     } else {
-      vllm::basalt_sm120::mxfp8_w8a16_gemv_sm120_kernel<__nv_bfloat16, 1, false, true, true, false>
-          <<<grid, 128, static_cast<size_t>(K) * 2, st>>>(
-              static_cast<__nv_bfloat16*>(out_bf16), static_cast<const __nv_bfloat16*>(x_bf16),
-              w_fp8, w_sf_swizzled, nullptr,
-              M, N, K, num_k_tiles, clamp_scale);
+      err = vllm::pdl::launch_pdl(
+          vllm::basalt_sm120::mxfp8_w8a16_gemv_sm120_kernel<__nv_bfloat16, 1, false, true, true, false>,
+          grid, dim3(128), smem_x, st,
+          static_cast<__nv_bfloat16*>(out_bf16), static_cast<const __nv_bfloat16*>(x_bf16),
+          w_fp8, w_sf_swizzled, static_cast<const __nv_bfloat16*>(nullptr),
+          M, N, K, num_k_tiles, clamp_scale);
     }
   } else {
     if (bias_bf16_or_null) {
-      vllm::basalt_sm120::mxfp8_w8a16_gemv_sm120_kernel<__nv_bfloat16, 1, true, true, false, false>
-          <<<grid, 128, static_cast<size_t>(K) * 2, st>>>(
-              static_cast<__nv_bfloat16*>(out_bf16), static_cast<const __nv_bfloat16*>(x_bf16),
-              w_fp8, w_sf_swizzled, static_cast<const __nv_bfloat16*>(bias_bf16_or_null),
-              M, N, K, num_k_tiles, 0.0f);
+      err = vllm::pdl::launch_pdl(
+          vllm::basalt_sm120::mxfp8_w8a16_gemv_sm120_kernel<__nv_bfloat16, 1, true, true, false, false>,
+          grid, dim3(128), smem_x, st,
+          static_cast<__nv_bfloat16*>(out_bf16), static_cast<const __nv_bfloat16*>(x_bf16),
+          w_fp8, w_sf_swizzled, static_cast<const __nv_bfloat16*>(bias_bf16_or_null),
+          M, N, K, num_k_tiles, 0.0f);
     } else {
-      vllm::basalt_sm120::mxfp8_w8a16_gemv_sm120_kernel<__nv_bfloat16, 1, false, true, false, false>
-          <<<grid, 128, static_cast<size_t>(K) * 2, st>>>(
-              static_cast<__nv_bfloat16*>(out_bf16), static_cast<const __nv_bfloat16*>(x_bf16),
-              w_fp8, w_sf_swizzled, nullptr,
-              M, N, K, num_k_tiles, 0.0f);
+      err = vllm::pdl::launch_pdl(
+          vllm::basalt_sm120::mxfp8_w8a16_gemv_sm120_kernel<__nv_bfloat16, 1, false, true, false, false>,
+          grid, dim3(128), smem_x, st,
+          static_cast<__nv_bfloat16*>(out_bf16), static_cast<const __nv_bfloat16*>(x_bf16),
+          w_fp8, w_sf_swizzled, static_cast<const __nv_bfloat16*>(nullptr),
+          M, N, K, num_k_tiles, 0.0f);
     }
   }
-  return check_cuda(cudaGetLastError(), "gemv_mxfp8");
+  return check_cuda(err, "gemv_mxfp8");
 }
 
 AIKO_API int32_t aiko_bf16_c12_gemv(
-    void* out_bf16, const void* x_bf16, const uint8_t* w_c12,
-    int32_t M, int32_t N, int32_t K, int32_t persist_l2, uint64_t stream) {
-  (void)persist_l2;
+    void* out, const void* x_bf16, const uint8_t* w_c12,
+    int32_t M, int32_t N, int32_t K, int32_t out_fp32, int32_t persist_l2, uint64_t stream) {
   if (M <= 0 || N <= 0 || K <= 0) return 0;
   cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
   dim3 grid((N + 3) / 4, M);
-  vllm::basalt_sm120::bf16_c12_gemv_sm120_kernel<1, true, false>
-      <<<grid, 128, static_cast<size_t>(K) * 2, st>>>(
-          out_bf16, static_cast<const __nv_bfloat16*>(x_bf16),
-          w_c12, static_cast<int64_t>(K), static_cast<int64_t>(N), M, N, K, false);
-  return check_cuda(cudaGetLastError(), "bf16_c12_gemv");
+  size_t smem_x = static_cast<size_t>(K) * sizeof(__nv_bfloat16);
+  cudaError_t err;
+  if (persist_l2) {
+    err = vllm::pdl::launch_pdl(
+        vllm::basalt_sm120::bf16_c12_gemv_sm120_kernel<1, true, true>,
+        grid, dim3(128), smem_x, st,
+        out, static_cast<const __nv_bfloat16*>(x_bf16),
+        w_c12, static_cast<int64_t>(K), static_cast<int64_t>(N), M, N, K, out_fp32 != 0);
+  } else {
+    err = vllm::pdl::launch_pdl(
+        vllm::basalt_sm120::bf16_c12_gemv_sm120_kernel<1, true, false>,
+        grid, dim3(128), smem_x, st,
+        out, static_cast<const __nv_bfloat16*>(x_bf16),
+        w_c12, static_cast<int64_t>(K), static_cast<int64_t>(N), M, N, K, out_fp32 != 0);
+  }
+  return check_cuda(err, "bf16_c12_gemv");
 }
 
 AIKO_API int32_t aiko_embed_repeat_wide(
@@ -1048,31 +1292,47 @@ AIKO_API int32_t aiko_mxfp4_w4a16_moe_clamped_relu2(
     int32_t M, int32_t N, int32_t K, int32_t E, int32_t topk,
     float clamp_scale, int32_t* meta_ws_or_null, int32_t sf_is_swizzled,
     const void* norm_weight_or_null, float norm_eps, uint64_t stream) {
-  (void)meta_ws_or_null; (void)sf_is_swizzled;
+  (void)meta_ws_or_null;
   if (M <= 0) return 0;
   int64_t w1_eb = static_cast<int64_t>(N) * (K >> 1);
-  int64_t w1_sfb = static_cast<int64_t>(N) * (K >> 5);
   int64_t w2_eb = static_cast<int64_t>(K) * (N >> 1);
-  int64_t w2_sfb = static_cast<int64_t>(K) * (N >> 5);
   int num_k_tiles = ((K >> 5) + 3) >> 2;
   int num_n_tiles = ((N >> 5) + 3) >> 2;
+  int64_t w1_sfb = sf_is_swizzled
+      ? (static_cast<int64_t>(((N + 127) >> 7) * 128) * (num_k_tiles * 4))
+      : (static_cast<int64_t>(N) * (K >> 5));
+  int64_t w2_sfb = sf_is_swizzled
+      ? (static_cast<int64_t>(((K + 127) >> 7) * 128) * (num_n_tiles * 4))
+      : (static_cast<int64_t>(K) * (N >> 5));
   cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
 
   dim3 g1((N + 15) / 16, M * topk);
   size_t smem_a = static_cast<size_t>(K) * sizeof(__nv_bfloat16);
-  cudaError_t e1 = vllm::pdl::launch_pdl(
-      vllm::basalt_sm120::mxfp4_w4a16_moe_w1_clamped_relu2_kernel<__nv_bfloat16, int32_t, true, false>,
-      g1, dim3(128), smem_a, st,
-      static_cast<__nv_bfloat16*>(ws_inter_bf16), static_cast<const __nv_bfloat16*>(a_bf16),
-      w1_fp4, w1_sf, topk_ids, M, N, K, E, topk, w1_eb, w1_sfb, num_k_tiles, clamp_scale);
+  cudaError_t e1 = sf_is_swizzled
+      ? vllm::pdl::launch_pdl(
+            vllm::basalt_sm120::mxfp4_w4a16_moe_w1_clamped_relu2_kernel<__nv_bfloat16, int32_t, true, true>,
+            g1, dim3(128), smem_a, st,
+            static_cast<__nv_bfloat16*>(ws_inter_bf16), static_cast<const __nv_bfloat16*>(a_bf16),
+            w1_fp4, w1_sf, topk_ids, M, N, K, E, topk, w1_eb, w1_sfb, num_k_tiles, clamp_scale)
+      : vllm::pdl::launch_pdl(
+            vllm::basalt_sm120::mxfp4_w4a16_moe_w1_clamped_relu2_kernel<__nv_bfloat16, int32_t, true, false>,
+            g1, dim3(128), smem_a, st,
+            static_cast<__nv_bfloat16*>(ws_inter_bf16), static_cast<const __nv_bfloat16*>(a_bf16),
+            w1_fp4, w1_sf, topk_ids, M, N, K, E, topk, w1_eb, w1_sfb, num_k_tiles, clamp_scale);
   if (e1 != cudaSuccess) return check_cuda(e1, "mxfp4_moe_w1");
 
   dim3 g2((K + 3) / 4, M);
-  cudaError_t e2 = vllm::pdl::launch_pdl(
-      vllm::basalt_sm120::mxfp4_w4a16_moe_w2_reduce_kernel<__nv_bfloat16, int32_t, false>,
-      g2, dim3(128), 0, st,
-      static_cast<__nv_bfloat16*>(out_bf16), static_cast<const __nv_bfloat16*>(ws_inter_bf16),
-      w2_fp4, w2_sf, topk_ids, topk_weights_f32, M, N, K, E, topk, w2_eb, w2_sfb, num_n_tiles);
+  cudaError_t e2 = sf_is_swizzled
+      ? vllm::pdl::launch_pdl(
+            vllm::basalt_sm120::mxfp4_w4a16_moe_w2_reduce_kernel<__nv_bfloat16, int32_t, true>,
+            g2, dim3(128), 0, st,
+            static_cast<__nv_bfloat16*>(out_bf16), static_cast<const __nv_bfloat16*>(ws_inter_bf16),
+            w2_fp4, w2_sf, topk_ids, topk_weights_f32, M, N, K, E, topk, w2_eb, w2_sfb, num_n_tiles)
+      : vllm::pdl::launch_pdl(
+            vllm::basalt_sm120::mxfp4_w4a16_moe_w2_reduce_kernel<__nv_bfloat16, int32_t, false>,
+            g2, dim3(128), 0, st,
+            static_cast<__nv_bfloat16*>(out_bf16), static_cast<const __nv_bfloat16*>(ws_inter_bf16),
+            w2_fp4, w2_sf, topk_ids, topk_weights_f32, M, N, K, E, topk, w2_eb, w2_sfb, num_n_tiles);
   if (e2 != cudaSuccess) return check_cuda(e2, "mxfp4_moe_w2");
 
   if (norm_weight_or_null != nullptr) {
@@ -1112,6 +1372,32 @@ AIKO_API int32_t aiko_residual_add_two_rms_norm(
       static_cast<const __nv_bfloat16*>(shared_bf16),
       static_cast<const __nv_bfloat16*>(w_bf16), dim, dim, dim, dim, dim, eps);
   return check_cuda(cudaGetLastError(), "residual_add_two_rms_norm");
+}
+
+AIKO_API int32_t aiko_sparse_mqa_fp8_decode_causal_devpos(
+    void* out_bf16, const void* q_bf16, const uint8_t* kv_528b,
+    const int32_t* dev_pos, int32_t H, float sm_scale, uint64_t stream) {
+  if (H <= 0) return 0;
+  float sm_log2 = sm_scale * 1.4426950408889634f;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+  sparse_mqa_fp8_decode_causal_devpos_kernel<<<H, 256, 0, st>>>(
+      static_cast<__nv_bfloat16*>(out_bf16), static_cast<const __nv_bfloat16*>(q_bf16),
+      kv_528b, dev_pos, H, sm_log2);
+  return check_cuda(cudaGetLastError(), "sparse_mqa_fp8_decode_causal_devpos");
+}
+
+AIKO_API int32_t aiko_sample_filter_f32(
+    AikoSampleFilterOut* out_struct, float* ws_max, int32_t* ws_idx,
+    const float* logits, int32_t V, float inv_temp, float min_p_logit_cutoff,
+    uint64_t stream) {
+  if (V <= 0) return 0;
+  constexpr int32_t kBlocks = 256;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+  sample_filter_pass1_max_kernel<<<kBlocks, 256, 0, st>>>(ws_max, ws_idx, logits, V);
+  sample_filter_reduce_reset_kernel<<<1, 256, 0, st>>>(out_struct, ws_max, ws_idx, kBlocks);
+  sample_filter_pass2_collect_kernel<<<kBlocks, 256, 0, st>>>(
+      out_struct, logits, V, inv_temp, min_p_logit_cutoff);
+  return check_cuda(cudaGetLastError(), "sample_filter_f32");
 }
 
 AIKO_API int32_t aiko_argmax_f32(

@@ -84,11 +84,14 @@ fn launch_graph(py: Python<'_>, exec_handle: usize, stream_handle: usize) -> PyR
 #[pyfunction]
 fn launch_graph_sequence(
     py: Python<'_>,
-    exec_handles: Vec<usize>,
+    exec_handles: &Bound<'_, PyAny>,
     stream_handle: usize,
 ) -> PyResult<()> {
-    let res =
-        py.allow_threads(|| transport::launch_graph_sequence_raw(&exec_handles, stream_handle));
+    let mut handles: SmallVec<[usize; 8]> = SmallVec::new();
+    for item in exec_handles.try_iter()? {
+        handles.push(item?.extract::<usize>()?);
+    }
+    let res = py.allow_threads(|| transport::launch_graph_sequence_raw(&handles, stream_handle));
     res.map_err(|rc| cuda_err("cuGraphLaunch sequence", rc))
 }
 
@@ -165,43 +168,47 @@ impl InputStagingRing {
             )));
         }
 
+        let idx_addr = idx_buf.as_ptr() as usize;
+        let qsl_addr = qsl_buf.as_ptr() as usize;
+        let cu_addr = cu_buf.as_ref().map(|b| b.as_ptr() as usize).unwrap_or(0);
         let inner = Arc::clone(&self.inner);
-        let (slot, host_addr, _cap) = py
-            .allow_threads(|| {
-                inner
-                    .prepare_slot(spin_limit_us)
-                    .map(|(s, p, c)| (s, p as usize, c))
-            })
-            .map_err(|rc| cuda_err("InputStagingRing::prepare_slot", rc))?;
-
-        let host_ptr = host_addr as *mut u8;
-        let mut transfers = [(0usize, 0u64, 0usize); 3];
-        let mut n_transfers = 0usize;
-        unsafe {
-            if idx_len > 0 {
-                std::ptr::copy_nonoverlapping(idx_buf.as_ptr(), host_ptr.add(off_idx), idx_len);
-                transfers[n_transfers] = (off_idx, idx_dst_ptr as u64, idx_len);
-                n_transfers += 1;
-            }
-            if let Some(ref b) = cu_buf {
+        let res = py.allow_threads(|| {
+            let (slot, host_ptr, _cap) = inner.prepare_slot(spin_limit_us)?;
+            let mut transfers = [(0usize, 0u64, 0usize); 3];
+            let mut n_transfers = 0usize;
+            // SAFETY: `needed <= frame_bytes` and `ContigBuf` holds live C-contiguous read-only views.
+            unsafe {
+                if idx_len > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        idx_addr as *const u8,
+                        host_ptr.add(off_idx),
+                        idx_len,
+                    );
+                    transfers[n_transfers] = (off_idx, idx_dst_ptr as u64, idx_len);
+                    n_transfers += 1;
+                }
                 if cu_len > 0 {
-                    std::ptr::copy_nonoverlapping(b.as_ptr(), host_ptr.add(off_cu), cu_len);
+                    std::ptr::copy_nonoverlapping(
+                        cu_addr as *const u8,
+                        host_ptr.add(off_cu),
+                        cu_len,
+                    );
                     transfers[n_transfers] = (off_cu, cu_dst_ptr as u64, cu_len);
                     n_transfers += 1;
                 }
+                if qsl_len > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        qsl_addr as *const u8,
+                        host_ptr.add(off_qsl),
+                        qsl_len,
+                    );
+                    transfers[n_transfers] = (off_qsl, qsl_dst_ptr as u64, qsl_len);
+                    n_transfers += 1;
+                }
             }
-            if qsl_len > 0 {
-                std::ptr::copy_nonoverlapping(qsl_buf.as_ptr(), host_ptr.add(off_qsl), qsl_len);
-                transfers[n_transfers] = (off_qsl, qsl_dst_ptr as u64, qsl_len);
-                n_transfers += 1;
-            }
-        }
-
-        let inner2 = Arc::clone(&self.inner);
-        let res = py.allow_threads(|| {
-            inner2.commit_slot_h2d(slot, stream_handle, &transfers[..n_transfers])
+            inner.commit_slot_h2d(slot, stream_handle, &transfers[..n_transfers])
         });
-        res.map_err(|rc| cuda_err("InputStagingRing::commit_slot_h2d", rc))
+        res.map_err(|rc| cuda_err("InputStagingRing::upload_prepare_inputs", rc))
     }
 
     /// Fused prepare-inputs H2D upload + `cuGraphLaunch` under a single GIL release.
@@ -253,40 +260,45 @@ impl InputStagingRing {
                 self.inner.frame_bytes()
             )));
         }
+        let idx_addr = idx_buf.as_ptr() as usize;
+        let qsl_addr = qsl_buf.as_ptr() as usize;
+        let cu_addr = cu_buf.as_ref().map(|b| b.as_ptr() as usize).unwrap_or(0);
         let inner = Arc::clone(&self.inner);
-        let (slot, host_addr, _cap) = py
-            .allow_threads(|| {
-                inner
-                    .prepare_slot(spin_limit_us)
-                    .map(|(s, p, c)| (s, p as usize, c))
-            })
-            .map_err(|rc| cuda_err("InputStagingRing::prepare_slot", rc))?;
-        let host_ptr = host_addr as *mut u8;
-        let mut transfers = [(0usize, 0u64, 0usize); 3];
-        let mut n_transfers = 0usize;
-        // SAFETY: `needed <= frame_bytes` and buffers are contiguous read-only.
-        unsafe {
-            if idx_len > 0 {
-                std::ptr::copy_nonoverlapping(idx_buf.as_ptr(), host_ptr.add(off_idx), idx_len);
-                transfers[n_transfers] = (off_idx, idx_dst_ptr as u64, idx_len);
-                n_transfers += 1;
-            }
-            if let Some(ref b) = cu_buf {
+        let res = py.allow_threads(|| {
+            let (slot, host_ptr, _cap) = inner.prepare_slot(spin_limit_us)?;
+            let mut transfers = [(0usize, 0u64, 0usize); 3];
+            let mut n_transfers = 0usize;
+            // SAFETY: `needed <= frame_bytes` and `ContigBuf` holds live C-contiguous read-only views.
+            unsafe {
+                if idx_len > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        idx_addr as *const u8,
+                        host_ptr.add(off_idx),
+                        idx_len,
+                    );
+                    transfers[n_transfers] = (off_idx, idx_dst_ptr as u64, idx_len);
+                    n_transfers += 1;
+                }
                 if cu_len > 0 {
-                    std::ptr::copy_nonoverlapping(b.as_ptr(), host_ptr.add(off_cu), cu_len);
+                    std::ptr::copy_nonoverlapping(
+                        cu_addr as *const u8,
+                        host_ptr.add(off_cu),
+                        cu_len,
+                    );
                     transfers[n_transfers] = (off_cu, cu_dst_ptr as u64, cu_len);
                     n_transfers += 1;
                 }
+                if qsl_len > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        qsl_addr as *const u8,
+                        host_ptr.add(off_qsl),
+                        qsl_len,
+                    );
+                    transfers[n_transfers] = (off_qsl, qsl_dst_ptr as u64, qsl_len);
+                    n_transfers += 1;
+                }
             }
-            if qsl_len > 0 {
-                std::ptr::copy_nonoverlapping(qsl_buf.as_ptr(), host_ptr.add(off_qsl), qsl_len);
-                transfers[n_transfers] = (off_qsl, qsl_dst_ptr as u64, qsl_len);
-                n_transfers += 1;
-            }
-        }
-        let inner2 = Arc::clone(&self.inner);
-        let res = py.allow_threads(|| {
-            inner2.commit_slot_h2d(slot, stream_handle, &transfers[..n_transfers])?;
+            inner.commit_slot_h2d(slot, stream_handle, &transfers[..n_transfers])?;
             transport::launch_graph_raw(exec_handle, stream_handle)
         });
         res.map_err(|rc| cuda_err("upload_and_launch_graph", rc))
