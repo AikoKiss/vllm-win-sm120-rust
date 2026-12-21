@@ -622,20 +622,33 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     if (el) el.focus();
   }
 
+  let noChatTemplateKwargs = false;
+
   // one streamed response into `m`: text, reasoning and tool_calls by index; resolves to how it ended
   async function streamOnce(m, messages, signal, tools) {
-    const body = { model: sending, stream: true, stream_options: { include_usage: true }, messages,
-      chat_template_kwargs: { enable_thinking: !!S.think } };
+    const body = { model: sending, stream: true, stream_options: { include_usage: true }, messages };
+    if (!noChatTemplateKwargs) body.chat_template_kwargs = { enable_thinking: !!S.think };
     if (tools) body.tools = tools;
     if (!S.think) body.reasoning_effort = "none";
     const t0 = performance.now(), acc = [];
     let first = 0, chunks = 0, usage = null, timings = null, end = 0, finish = null;
     try {
-      const r = await fetch((typeof window !== "undefined" && window.BT_API_ORIGIN || "") + "v1/chat/completions", { method: "POST", signal,
-        headers: { "Content-Type": "application/json", ...auth() }, body: JSON.stringify(body) });
+      const apiUrl = (typeof window !== "undefined" && window.BT_API_ORIGIN || "") + "v1/chat/completions";
+      const headers = { "Content-Type": "application/json", ...auth() };
+      let r = await fetch(apiUrl, { method: "POST", signal, headers, body: JSON.stringify(body) });
       if (!r.ok || !r.body) {
-        const msg = await r.json().then(j => (j.error || {}).message, () => null);
-        throw new Error(msg || `HTTP ${r.status}`);
+        let msg = await r.json().then(j => (j.error || {}).message, () => null);
+        if (r.status === 400 && body.chat_template_kwargs && /chat_template|unknown|extra/i.test(msg || "")) {
+          noChatTemplateKwargs = true;
+          delete body.chat_template_kwargs;
+          r = await fetch(apiUrl, { method: "POST", signal, headers, body: JSON.stringify(body) });
+          if (!r.ok || !r.body) {
+            msg = await r.json().then(j => (j.error || {}).message, () => null);
+            throw new Error(msg || `HTTP ${r.status}`);
+          }
+        } else {
+          throw new Error(msg || `HTTP ${r.status}`);
+        }
       }
       const reader = r.body.getReader(), dec = new TextDecoder();
       const feed = chatFrames(d => {
