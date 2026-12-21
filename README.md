@@ -1,4 +1,6 @@
-# Native Windows vLLM 0.34.0 Engine — Blackwell SM120a & Modded SM89
+# Aiko Super Inference Engine (Rust Fork) — Native Windows vLLM 0.34.0 SM120a / SM89 / SM86
+
+> **Rust-accelerated fork** of [`AikoKiss/vllm-win-sm120-engine`](https://github.com/AikoKiss/vllm-win-sm120-engine) (baseline commit `b6b2c71`, tracked via `upstream-py` remote). Ports 8 host-side engine subsystems to a pure-Rust workspace (`aiko-engine-core` + PyO3 `aiko_rust_core.pyd`), audits and hardens all existing Rust crates (`vllm-cuda-rt`, `vllm-rust-driver`, `vllm-rust-serve`, `truenas-kv-server`), and keeps full lossless fallback parity via `VLLM_AIKO_RUST_CORE=0`.
 
 A custom full-source native **Windows 11 x64** build of **vLLM 0.34.0** (branched from upstream `vllm-project/vllm@62d4bc3`) engineered for Blackwell SM120a (**RTX PRO 6000 Blackwell 96 GB** + **RTX 5080 16 GB**, Ryzen 9 9950X3D2 16C/32T, 192 GB DDR5, 100 GbE Mellanox ConnectX-4 to TrueNAS, Intel Optane P5801X 400 GB, Dual Samsung 9100 PRO 8 TB Gen5 NVMe) and modded **RTX 4080 Super 32 GB (SM89, MCDM)** workstations.
 
@@ -34,11 +36,18 @@ vllm-win-sm120-engine/
     ├── HANDOFF.md                         # Current SM120 state, rebuild steps, knobs, gotchas
     ├── HANDOFF_4080S_32GB.md              # Turnkey guide for modded RTX 4080 Super 32 GB (MCDM)
     ├── README.md                          # Detailed win-sm120 notes
+    ├── build_rust_engine.bat              # Builds all Rust release crates (fat LTO) & installs .pyd/.dll
     ├── build_vllm_sm120.bat               # SM120a wheel build script (uses subst V: for MAX_PATH)
     ├── build_vllm_sm89_sm120.bat          # Dual-arch SM89 + SM120a portable wheel build script
     ├── cuda-shim-cuda.h.patch             # 2-line alignment fix for CUDA 13.4 cuda.h on MSVC
-    ├── rust-serve/                        # Rust serving workspace (Cargo.toml, crates/)
-    ├── truenas-kv-server/                 # Rust 100GbE TCP KV cache server (Windows + Docker/Linux)
+    ├── rust-serve/                        # Unified 5-crate Rust workspace (Cargo.toml, crates/)
+    │   └── crates/
+    │       ├── aiko-engine-core/          # Pure-Rust engine core (8 subsystems, zero Python deps)
+    │       ├── aiko-py/                   # PyO3 0.24 bindings -> vllm/aiko_rust_core.pyd
+    │       ├── vllm-cuda-rt/              # Audited CUDA/NVML/WDDM runtime + batched transport
+    │       ├── vllm-rust-driver/          # Audited PyO3 2-frame CUDA graph driver (.pyd)
+    │       └── vllm-rust-serve/           # Audited Rust HTTP/SSE proxy (writev, O(N) p99)
+    ├── truenas-kv-server/                 # Audited Rust 100GbE TCP KV cache server (Windows + Linux)
     ├── serve/
     │   ├── serve_nemochonk_nano_mtp.py    # RTX PRO 6000 SM120 MTP serving launcher
     │   ├── serve_nemochonk_nano_rust.ps1  # Rust 2-frame CUDA graph serving launcher
@@ -144,9 +153,53 @@ All upgrades below are **100% lossless**, verified **all-cold (`0 / 44,996` pref
   - Single-drive `dstorage_mem` peaks: `D:\` Gen5 **`12.74 GB/s`** (`K=10` cliff), `C:\` Gen5 **`11.66 GB/s`**, `O:\` Optane P5801X **`5.39 GB/s`**.
   - **Mirrored `O+C+D` `ioring_mt`:** **`27.27 GB/s`** peak (`K=16` cliff, **`0.26 ms`** `K=1` latency — `5.1×` faster than `dstorage_mem` multi-drive).
 
+### 9. Rust Fork Architecture, 8 Ported Subsystems & Efficiency Audit
+
+All Rust crates live in two Cargo manifests compiled with **`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`**, built via [win-sm120/build_rust_engine.bat](win-sm120/build_rust_engine.bat).
+
+#### New Crates: `aiko-engine-core` (pure Rust, zero Python deps) + `aiko-py` (`aiko_rust_core.pyd`)
+
+| # | Rust Module | Purpose | Python Shim (`VLLM_AIKO_RUST_CORE=0` fallback) | Differential Result (RTX PRO 6000 host) |
+|---|---|---|---|---|
+| 1 | `dynamic_mtp.rs` | `DynamicMtpController`, schedule parser, reachable-`k` solver | `vllm/v1/spec_decode/dynamic/adaptive_mtp.py` | **`2.20 → 0.10 µs` (`22.99×`)**, 500-step bit-exact |
+| 2 | `kv_block_pool.rs` | `RustBlockHashMap` (`FxHashMap` + `SmallVec<[u32; 2]>`), O(1) `RustFreeBlockQueue`, batched SHA-256 & XXH3-128 prefix hashers | `vllm/v1/core/block_pool.py` | SHA-256 **`87.85 → 11.22 µs` (`7.83×`)**; XXH3-128 **`6.0 µs` (`14.7×`)** |
+| 3 | `kv_sensitivity.rs` | 3-band min-heap `RustSensitivityPolicy` w/ atomic rollback & `estimate_ram_kv_budget` | `vllm/v1/kv_offload/cpu/policies/sensitivity.py` | **`1.02 → 0.28 µs` (`3.69×`)**, exact match |
+| 4 | `expert_cache.rs` | 2-bit saturating LFU-CLOCK & 1-bit CLOCK Tier-0 expert cache w/ epoch scratch sets & zero-copy pinned `int32` remap | `aiko_rust_core.RustExpertTier0Cache` | **`0.85 µs`** for 64 tokens (zero-copy pinned out) |
+| 5 | `heterogeneous_pp.rs` | `recommend_gpu_roles`, `compute_heterogeneous_pp_partition` (`vram`/`balanced`/`layer_weights`), `recommend_parallel_topology` | `vllm/distributed/heterogeneous_pp.py` | **`7.53 → 1.20 µs` (`6.26×`)**, exact match |
+| 6 | `ssd_model.rs` | `zipf_tail_miss_prob` & `solve_ssd_curve` SSD expert limit solver | `win-sm120/ssd_expert_limit.py` | Exact parity (unit-tested) |
+| 7 | `dashboard_core.rs` | `RustLogRing`, OpenAI/Anthropic `parse_sse_data_line`, `build_experts_hex_map` (576 cells) | `vllm/entrypoints/serve/aiko_dashboard/state.py` | SSE **`1.39 → 0.80 µs` (`1.73×`)**, `list[int]` JSON-safe |
+| 8 | `sched_fast.rs` | `RustStopMatcher` (`aho-corasick`) & zero-copy `pack_decode_metadata` | `aiko_rust_core` direct exports | Differential PASS |
+
+In addition, `aiko-py` exports multi-GPU NVML + WDDM D3DKMT telemetry (`nvml_device_count`, `query_nvml_gpu_telemetry`) wired into `vllm/entrypoints/serve/aiko_dashboard/telemetry.py`.
+
+#### Audited & Hardened Existing Crates
+
+- **`vllm-cuda-rt` (`lib.rs`, `transport.rs`):** Immediate `cuEventQuery` fast hit with amortized QPC `Instant::now()` every 32 spins in `vllm_rt_spin_wait_event`; removed `.unwrap()` in `query_wddm_memory`; marked raw-pointer C FFI functions `unsafe` with `# Safety` contracts; added full multi-GPU `nvml_device_count()` / `query_nvml_full_telemetry()`; replaced racy 2-atomic `is_green_ctx_stream` with lock-free 4-entry `[AtomicU64; 4]` packed cache (`addr | green_bit`); eliminated 3 per-step heap `Vec` allocations in `InputStagingRing::commit_slot_h2d` via stack `[u64; 8]`/`[usize; 8]` fast paths.
+- **`vllm-rust-driver` (`lib.rs`):** Eliminated per-step heap allocations in `upload_prepare_inputs` (stack `[_; 3]`), `upload_buffers` (`SmallVec<[_; 8]>`), and `wait_and_read` (stack `[i64; 16]`); added fused `InputStagingRing.upload_and_launch_graph(...)` (1 GIL release instead of 2).
+- **`vllm-rust-serve` (`main.rs`):** Removed `.unwrap()` in `full_json`/`empty_resp`; replaced `Vec` clone+sort in `ttft_stats` with stack `[f64; 256]` + `select_nth_unstable_by` (O(N), zero heap allocation); enabled `.writev(true)`; moved default `--backend-port` from `8106` → `8107` (keeping GPU 1 / port `8106` untouched).
+- **`truenas-kv-server` (`main.rs`):** Replaced `HashMap` hasher with zero-dependency FNV-1a (`FastMap`); enforced `val_len <= 512 MiB` and `key_len <= 4096` OOM guards; removed all `.unwrap()` calls; fixed overwrite `order` duplication; switched `hex_key_path` to a lookup table.
+
+#### Rust Fork Verification & Live All-Cold Non-Greedy Benchmarks
+
+- **Static & Unit Checks:** `cargo test` **19/19 PASS** (`aiko-engine-core`), `cargo clippy --all-targets -- -D warnings` **PASS**, `cargo fmt --all -- --check` **PASS** (both `rust-serve` and `truenas-kv-server`), [win-sm120/tests/test_rust_core_diff.py](win-sm120/tests/test_rust_core_diff.py) **100% PASS**.
+- **Live Server (`0.0.0.0:8105`, `NemoChonk-Nano-95B-A7B-Preview`, RTX PRO 6000 Blackwell `cuda:0`, `init engine` `10.35 s`, 0 tracebacks/CUDA errors):**
+  - **All-cold (`0 / 45,007` prefix-cache hits), non-greedy (`T=1.0, top_p=1.0, min_p=0.005`):**
+    - `BS=1 AVG`: **`367.9 tok/s`** (`6.20 ms/step`) — `prose 332.7` (+20.0 vs Py baseline), `code 351.4` (`57.0 ms` TTFT), `json 366.8` (`60.6 ms` TTFT), `math 420.9` (peak `446.6`, `63.7 ms` TTFT).
+    - `BS=2 AVG`: **`553.5 agg tok/s`** (`276.8/u`, peak **`602.2`** on code, `6.96–7.09 ms/step`).
+    - `BS=4 AVG`: **`719.6 agg tok/s`** (`179.9/u`, `10.18–11.02 ms/step`, TTFT `114.0–128.9 ms`).
+    - `BS=8 / 12 / 16 / 32 / 64`: **`931.8 / 1,207.3 / 1,313.7 / 1,786.5 / 2,369.2 agg tok/s`** (`BS=32` TTFT `252.7 ms`, `BS=64` TTFT `459.5 ms`).
+    - Cold Prefill: `~512` **`80.1 ms / 6,745 tok/s`**, `~2048` **`101.5 ms / 19,090`**, `~4096` **`184.1 ms / 20,589`**, `~8192` **`334.6 ms / 22,401 tok/s`**.
+  - **Dashboard & API:** `/health`, `/status`, `/props`, `/api/state/stream`, `/api/bench/metrics`, `/api/aiko/ssd-budget` all verified `200 OK` (fixed PyO3 `Vec<u8>` → `list[int]` JSON serialization in `state.py`).
+
 ---
 
 ## Quick Start
+
+### Build the Rust Extensions & Binaries
+```powershell
+.\win-sm120\build_rust_engine.bat
+.\.venv\Scripts\python.exe .\win-sm120\tests\test_rust_core_diff.py
+```
 
 ### Build the Wheel
 ```powershell

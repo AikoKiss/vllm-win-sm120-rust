@@ -5,9 +5,12 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use smallvec::SmallVec;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
-use vllm_cuda_rt::transport::{self, InputStagingRing as RtInputRing, ReadbackRing as RtReadbackRing};
+use vllm_cuda_rt::transport::{
+    self, InputStagingRing as RtInputRing, ReadbackRing as RtReadbackRing,
+};
 
 /// RAII wrapper around CPython `Py_buffer` (`PyBUF_CONTIG_RO`) that accepts any
 /// C-contiguous buffer dtype (int64, int32, uint8, float32, etc.) with zero Python overhead.
@@ -18,7 +21,9 @@ struct ContigBuf {
 impl ContigBuf {
     fn get(obj: &Bound<'_, PyAny>) -> PyResult<Self> {
         let mut view = MaybeUninit::<ffi::Py_buffer>::uninit();
-        let rc = unsafe { ffi::PyObject_GetBuffer(obj.as_ptr(), view.as_mut_ptr(), ffi::PyBUF_CONTIG_RO) };
+        let rc = unsafe {
+            ffi::PyObject_GetBuffer(obj.as_ptr(), view.as_mut_ptr(), ffi::PyBUF_CONTIG_RO)
+        };
         if rc != 0 {
             return Err(PyErr::fetch(obj.py()));
         }
@@ -82,7 +87,8 @@ fn launch_graph_sequence(
     exec_handles: Vec<usize>,
     stream_handle: usize,
 ) -> PyResult<()> {
-    let res = py.allow_threads(|| transport::launch_graph_sequence_raw(&exec_handles, stream_handle));
+    let res =
+        py.allow_threads(|| transport::launch_graph_sequence_raw(&exec_handles, stream_handle));
     res.map_err(|rc| cuda_err("cuGraphLaunch sequence", rc))
 }
 
@@ -169,39 +175,121 @@ impl InputStagingRing {
             .map_err(|rc| cuda_err("InputStagingRing::prepare_slot", rc))?;
 
         let host_ptr = host_addr as *mut u8;
-        let mut transfers: Vec<(usize, u64, usize)> = Vec::with_capacity(3);
+        let mut transfers = [(0usize, 0u64, 0usize); 3];
+        let mut n_transfers = 0usize;
         unsafe {
             if idx_len > 0 {
-                std::ptr::copy_nonoverlapping(
-                    idx_buf.as_ptr(),
-                    host_ptr.add(off_idx),
-                    idx_len,
-                );
-                transfers.push((off_idx, idx_dst_ptr as u64, idx_len));
+                std::ptr::copy_nonoverlapping(idx_buf.as_ptr(), host_ptr.add(off_idx), idx_len);
+                transfers[n_transfers] = (off_idx, idx_dst_ptr as u64, idx_len);
+                n_transfers += 1;
             }
             if let Some(ref b) = cu_buf {
                 if cu_len > 0 {
-                    std::ptr::copy_nonoverlapping(
-                        b.as_ptr(),
-                        host_ptr.add(off_cu),
-                        cu_len,
-                    );
-                    transfers.push((off_cu, cu_dst_ptr as u64, cu_len));
+                    std::ptr::copy_nonoverlapping(b.as_ptr(), host_ptr.add(off_cu), cu_len);
+                    transfers[n_transfers] = (off_cu, cu_dst_ptr as u64, cu_len);
+                    n_transfers += 1;
                 }
             }
             if qsl_len > 0 {
-                std::ptr::copy_nonoverlapping(
-                    qsl_buf.as_ptr(),
-                    host_ptr.add(off_qsl),
-                    qsl_len,
-                );
-                transfers.push((off_qsl, qsl_dst_ptr as u64, qsl_len));
+                std::ptr::copy_nonoverlapping(qsl_buf.as_ptr(), host_ptr.add(off_qsl), qsl_len);
+                transfers[n_transfers] = (off_qsl, qsl_dst_ptr as u64, qsl_len);
+                n_transfers += 1;
             }
         }
 
         let inner2 = Arc::clone(&self.inner);
-        let res = py.allow_threads(|| inner2.commit_slot_h2d(slot, stream_handle, &transfers));
+        let res = py.allow_threads(|| {
+            inner2.commit_slot_h2d(slot, stream_handle, &transfers[..n_transfers])
+        });
         res.map_err(|rc| cuda_err("InputStagingRing::commit_slot_h2d", rc))
+    }
+
+    /// Fused prepare-inputs H2D upload + `cuGraphLaunch` under a single GIL release.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        stream_handle,
+        exec_handle,
+        idx_mapping,
+        idx_dst_ptr,
+        cu_num_logits,
+        cu_dst_ptr,
+        query_start_loc,
+        qsl_dst_ptr,
+        spin_limit_us=15000
+    ))]
+    fn upload_and_launch_graph(
+        &self,
+        py: Python<'_>,
+        stream_handle: usize,
+        exec_handle: usize,
+        idx_mapping: &Bound<'_, PyAny>,
+        idx_dst_ptr: usize,
+        cu_num_logits: Option<&Bound<'_, PyAny>>,
+        cu_dst_ptr: usize,
+        query_start_loc: &Bound<'_, PyAny>,
+        qsl_dst_ptr: usize,
+        spin_limit_us: u32,
+    ) -> PyResult<()> {
+        let idx_buf = ContigBuf::get(idx_mapping)?;
+        let qsl_buf = ContigBuf::get(query_start_loc)?;
+        let cu_buf = match cu_num_logits {
+            Some(obj) => Some(ContigBuf::get(obj)?),
+            None => None,
+        };
+        let idx_len = idx_buf.len_bytes();
+        let cu_len = cu_buf.as_ref().map(|b| b.len_bytes()).unwrap_or(0);
+        let qsl_len = qsl_buf.len_bytes();
+        let off_idx = 0usize;
+        let off_cu = align_up_64(off_idx + idx_len);
+        let off_qsl = if cu_buf.is_some() {
+            align_up_64(off_cu + cu_len)
+        } else {
+            off_cu
+        };
+        let needed = off_qsl + qsl_len;
+        if needed > self.inner.frame_bytes() {
+            return Err(PyValueError::new_err(format!(
+                "prepare_inputs payload ({needed} B) exceeds frame_bytes ({})",
+                self.inner.frame_bytes()
+            )));
+        }
+        let inner = Arc::clone(&self.inner);
+        let (slot, host_addr, _cap) = py
+            .allow_threads(|| {
+                inner
+                    .prepare_slot(spin_limit_us)
+                    .map(|(s, p, c)| (s, p as usize, c))
+            })
+            .map_err(|rc| cuda_err("InputStagingRing::prepare_slot", rc))?;
+        let host_ptr = host_addr as *mut u8;
+        let mut transfers = [(0usize, 0u64, 0usize); 3];
+        let mut n_transfers = 0usize;
+        // SAFETY: `needed <= frame_bytes` and buffers are contiguous read-only.
+        unsafe {
+            if idx_len > 0 {
+                std::ptr::copy_nonoverlapping(idx_buf.as_ptr(), host_ptr.add(off_idx), idx_len);
+                transfers[n_transfers] = (off_idx, idx_dst_ptr as u64, idx_len);
+                n_transfers += 1;
+            }
+            if let Some(ref b) = cu_buf {
+                if cu_len > 0 {
+                    std::ptr::copy_nonoverlapping(b.as_ptr(), host_ptr.add(off_cu), cu_len);
+                    transfers[n_transfers] = (off_cu, cu_dst_ptr as u64, cu_len);
+                    n_transfers += 1;
+                }
+            }
+            if qsl_len > 0 {
+                std::ptr::copy_nonoverlapping(qsl_buf.as_ptr(), host_ptr.add(off_qsl), qsl_len);
+                transfers[n_transfers] = (off_qsl, qsl_dst_ptr as u64, qsl_len);
+                n_transfers += 1;
+            }
+        }
+        let inner2 = Arc::clone(&self.inner);
+        let res = py.allow_threads(|| {
+            inner2.commit_slot_h2d(slot, stream_handle, &transfers[..n_transfers])?;
+            transport::launch_graph_raw(exec_handle, stream_handle)
+        });
+        res.map_err(|rc| cuda_err("upload_and_launch_graph", rc))
     }
 
     #[pyo3(signature = (stream_handle, transfers, spin_limit_us=15000))]
@@ -212,7 +300,8 @@ impl InputStagingRing {
         transfers: Vec<(Py<PyAny>, usize)>,
         spin_limit_us: u32,
     ) -> PyResult<()> {
-        let mut bufs: Vec<(ContigBuf, usize, usize)> = Vec::with_capacity(transfers.len());
+        let mut bufs: SmallVec<[(ContigBuf, usize, usize); 8]> =
+            SmallVec::with_capacity(transfers.len());
         let mut cursor = 0usize;
         for (obj, dst_ptr) in &transfers {
             let b = ContigBuf::get(obj.bind(py))?;
@@ -238,16 +327,12 @@ impl InputStagingRing {
             .map_err(|rc| cuda_err("InputStagingRing::prepare_slot", rc))?;
 
         let host_ptr = host_addr as *mut u8;
-        let mut specs: Vec<(usize, u64, usize)> = Vec::with_capacity(bufs.len());
+        let mut specs: SmallVec<[(usize, u64, usize); 8]> = SmallVec::with_capacity(bufs.len());
         unsafe {
             for (b, off, dst_ptr) in &bufs {
                 let len = b.len_bytes();
                 if len > 0 {
-                    std::ptr::copy_nonoverlapping(
-                        b.as_ptr(),
-                        host_ptr.add(*off),
-                        len,
-                    );
+                    std::ptr::copy_nonoverlapping(b.as_ptr(), host_ptr.add(*off), len);
                     specs.push((*off, *dst_ptr as u64, len));
                 }
             }
@@ -390,17 +475,29 @@ impl ReadbackRing {
         let nans_ptr = nans_addr as *const u8;
 
         let mut rows: Vec<Py<PyList>> = Vec::with_capacity(meta.num_reqs);
-        let mut row_buf: Vec<i64> = Vec::with_capacity(meta.cols);
+        let mut stack_row = [0i64; 16];
+        let mut heap_row: Vec<i64> = if meta.cols > 16 {
+            Vec::with_capacity(meta.cols)
+        } else {
+            Vec::new()
+        };
         for r in 0..meta.num_reqs {
             let raw_n = unsafe { read_int(num_sampled_ptr, r, meta.num_sampled_itemsize) };
             let n = raw_n.clamp(0, meta.cols as i64) as usize;
-            row_buf.clear();
             let base = r * meta.cols;
-            for c in 0..n {
-                let tok = unsafe { read_int(sampled_ptr, base + c, meta.sampled_itemsize) };
-                row_buf.push(tok);
-            }
-            let py_row = PyList::new(py, &row_buf)?;
+            let py_row = if n <= 16 {
+                for (c, dst) in stack_row[..n].iter_mut().enumerate() {
+                    *dst = unsafe { read_int(sampled_ptr, base + c, meta.sampled_itemsize) };
+                }
+                PyList::new(py, &stack_row[..n])?
+            } else {
+                heap_row.clear();
+                for c in 0..n {
+                    heap_row
+                        .push(unsafe { read_int(sampled_ptr, base + c, meta.sampled_itemsize) });
+                }
+                PyList::new(py, &heap_row)?
+            };
             rows.push(py_row.unbind());
         }
         let sampled_list = PyList::new(py, rows)?.unbind();

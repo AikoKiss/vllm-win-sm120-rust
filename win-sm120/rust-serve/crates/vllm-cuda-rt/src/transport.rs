@@ -85,8 +85,14 @@ unsafe impl Send for TransportApi {}
 unsafe impl Sync for TransportApi {}
 
 static TRANSPORT_API: OnceLock<Option<TransportApi>> = OnceLock::new();
-static CACHED_STREAM_PTR: AtomicUsize = AtomicUsize::new(0);
-static CACHED_STREAM_IS_GREEN: AtomicBool = AtomicBool::new(false);
+// Lock-free 4-entry direct-mapped cache packing (stream_ptr & !1) | is_green_bit.
+// Eliminates both the 2-atomic data race and main/copy stream cache thrashing.
+static GREEN_CTX_CACHE: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 
 pub fn api() -> Option<&'static TransportApi> {
     TRANSPORT_API
@@ -157,17 +163,20 @@ fn is_green_ctx_stream(a: &TransportApi, stream: *mut c_void) -> bool {
     let Some(get_green) = a.cu_stream_get_green_ctx else {
         return false;
     };
-    let s_addr = stream as usize;
-    if s_addr != 0 && CACHED_STREAM_PTR.load(Ordering::Relaxed) == s_addr {
-        return CACHED_STREAM_IS_GREEN.load(Ordering::Relaxed);
+    let s_addr = (stream as u64) & !1u64;
+    if s_addr == 0 {
+        return false;
+    }
+    let idx = ((s_addr >> 4) ^ (s_addr >> 12)) as usize & 3;
+    let cached = GREEN_CTX_CACHE[idx].load(Ordering::Relaxed);
+    if cached != 0 && (cached & !1u64) == s_addr {
+        return (cached & 1u64) != 0;
     }
     let mut gctx: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `get_green` is a loaded CUDA driver symbol and `gctx` is valid.
     let rc = unsafe { get_green(stream, &mut gctx) };
     let is_green = rc == CUDA_SUCCESS && !gctx.is_null();
-    if s_addr != 0 {
-        CACHED_STREAM_IS_GREEN.store(is_green, Ordering::Relaxed);
-        CACHED_STREAM_PTR.store(s_addr, Ordering::Relaxed);
-    }
+    GREEN_CTX_CACHE[idx].store(s_addr | u64::from(is_green), Ordering::Relaxed);
     is_green
 }
 
@@ -229,7 +238,8 @@ pub fn launch_graph_raw(exec_handle: usize, stream_handle: usize) -> Result<(), 
     if exec_handle == 0 {
         return Err(-2);
     }
-    let rc = unsafe { (a.cu_graph_launch)(exec_handle as *mut c_void, stream_handle as *mut c_void) };
+    let rc =
+        unsafe { (a.cu_graph_launch)(exec_handle as *mut c_void, stream_handle as *mut c_void) };
     if rc == CUDA_SUCCESS {
         Ok(())
     } else {
@@ -255,7 +265,10 @@ pub fn launch_graph_sequence_raw(exec_handles: &[usize], stream_handle: usize) -
 
 /// Issue batched H2D copies using `cuMemcpyBatchAsync_v2` (with Green-Context & legacy fallback).
 /// Returns `Ok(true)` if `cuMemcpyBatchAsync_v2` was used, `Ok(false)` if individual copies ran.
-pub fn memcpy_batch_h2d(
+///
+/// # Safety
+/// `stream` must be a valid CUDA stream handle, and all `dsts`/`srcs`/`sizes` must describe valid memory.
+pub unsafe fn memcpy_batch_h2d(
     stream: *mut c_void,
     dsts: &mut [u64],
     srcs: &mut [u64],
@@ -300,7 +313,10 @@ pub fn memcpy_batch_h2d(
 
 /// Issue batched D2H copies using `cuMemcpyBatchAsync_v2` (with Green-Context & legacy fallback).
 /// Returns `Ok(true)` if `cuMemcpyBatchAsync_v2` was used, `Ok(false)` if individual copies ran.
-pub fn memcpy_batch_d2h(
+///
+/// # Safety
+/// `stream` must be a valid CUDA stream handle, and all `dsts`/`srcs`/`sizes` must describe valid memory.
+pub unsafe fn memcpy_batch_d2h(
     stream: *mut c_void,
     dsts: &mut [u64],
     srcs: &mut [u64],
@@ -386,7 +402,9 @@ impl InputStagingRing {
         let mut frames: Vec<InputFrame> = Vec::with_capacity(n);
         for _ in 0..n {
             let mut raw_ptr: *mut c_void = std::ptr::null_mut();
-            let rc = unsafe { (a.cu_mem_host_alloc)(&mut raw_ptr, bytes, CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP) };
+            let rc = unsafe {
+                (a.cu_mem_host_alloc)(&mut raw_ptr, bytes, CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP)
+            };
             if rc != CUDA_SUCCESS || raw_ptr.is_null() {
                 // Clean up already-allocated frames.
                 for f in frames.drain(..) {
@@ -441,11 +459,7 @@ impl InputStagingRing {
             let slot = st.next_slot % st.frames.len();
             st.next_slot = (slot + 1) % st.frames.len();
             let f = &st.frames[slot];
-            let ev = if f.ever_used {
-                f.h2d_done as usize
-            } else {
-                0
-            };
+            let ev = if f.ever_used { f.h2d_done as usize } else { 0 };
             (slot, f.host_ptr, ev)
         };
         if ev_to_wait != 0 {
@@ -471,25 +485,55 @@ impl InputStagingRing {
         if transfers.is_empty() {
             return Ok(());
         }
-        let mut dsts: Vec<u64> = Vec::with_capacity(transfers.len());
-        let mut srcs: Vec<u64> = Vec::with_capacity(transfers.len());
-        let mut sizes: Vec<usize> = Vec::with_capacity(transfers.len());
-        for &(off, dst_ptr, len) in transfers {
-            if len == 0 {
-                continue;
-            }
-            if off.saturating_add(len) > self.frame_bytes {
-                return Err(-6);
-            }
-            srcs.push(host_base + off as u64);
-            dsts.push(dst_ptr);
-            sizes.push(len);
-        }
-        if dsts.is_empty() {
-            return Ok(());
-        }
         let stream = stream_handle as *mut c_void;
-        let used_batch = memcpy_batch_h2d(stream, &mut dsts, &mut srcs, &mut sizes)?;
+        let used_batch = if transfers.len() <= 8 {
+            let mut dsts = [0u64; 8];
+            let mut srcs = [0u64; 8];
+            let mut sizes = [0usize; 8];
+            let mut count = 0usize;
+            for &(off, dst_ptr, len) in transfers {
+                if len == 0 {
+                    continue;
+                }
+                if off.saturating_add(len) > self.frame_bytes {
+                    return Err(-6);
+                }
+                srcs[count] = host_base + off as u64;
+                dsts[count] = dst_ptr;
+                sizes[count] = len;
+                count += 1;
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            unsafe {
+                memcpy_batch_h2d(
+                    stream,
+                    &mut dsts[..count],
+                    &mut srcs[..count],
+                    &mut sizes[..count],
+                )?
+            }
+        } else {
+            let mut dsts: Vec<u64> = Vec::with_capacity(transfers.len());
+            let mut srcs: Vec<u64> = Vec::with_capacity(transfers.len());
+            let mut sizes: Vec<usize> = Vec::with_capacity(transfers.len());
+            for &(off, dst_ptr, len) in transfers {
+                if len == 0 {
+                    continue;
+                }
+                if off.saturating_add(len) > self.frame_bytes {
+                    return Err(-6);
+                }
+                srcs.push(host_base + off as u64);
+                dsts.push(dst_ptr);
+                sizes.push(len);
+            }
+            if dsts.is_empty() {
+                return Ok(());
+            }
+            unsafe { memcpy_batch_h2d(stream, &mut dsts, &mut srcs, &mut sizes)? }
+        };
         let rc = unsafe { (a.cu_event_record)(h2d_done, stream) };
         if rc != CUDA_SUCCESS {
             return Err(rc);
@@ -607,7 +651,11 @@ impl ReadbackRing {
         let n = num_frames.max(2);
         let mr = max_reqs.max(1);
         let mc = max_cols.max(1);
-        let sampled_bytes = align_up_64(mr.checked_mul(mc).and_then(|v| v.checked_mul(8)).ok_or(-6)?);
+        let sampled_bytes = align_up_64(
+            mr.checked_mul(mc)
+                .and_then(|v| v.checked_mul(8))
+                .ok_or(-6)?,
+        );
         let num_sampled_bytes = align_up_64(mr.checked_mul(8).ok_or(-6)?);
         let nans_bytes = align_up_64(mr.checked_mul(8).ok_or(-6)?);
         let num_sampled_off = sampled_bytes;
@@ -618,7 +666,11 @@ impl ReadbackRing {
         for _ in 0..n {
             let mut raw_ptr: *mut c_void = std::ptr::null_mut();
             let rc = unsafe {
-                (a.cu_mem_host_alloc)(&mut raw_ptr, total_bytes, CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP)
+                (a.cu_mem_host_alloc)(
+                    &mut raw_ptr,
+                    total_bytes,
+                    CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP,
+                )
             };
             if rc != CUDA_SUCCESS || raw_ptr.is_null() {
                 for f in frames.drain(..) {
@@ -722,7 +774,8 @@ impl ReadbackRing {
             }
         }
         let Some(slot) = chosen else {
-            self.slot_exhausted_fallbacks.fetch_add(1, Ordering::Relaxed);
+            self.slot_exhausted_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
 
@@ -777,7 +830,14 @@ impl ReadbackRing {
                 sizes[count] = num_reqs * nans_itemsize;
                 count += 1;
             }
-            match memcpy_batch_d2h(copy_s, &mut dsts[..count], &mut srcs[..count], &mut sizes[..count]) {
+            match unsafe {
+                memcpy_batch_d2h(
+                    copy_s,
+                    &mut dsts[..count],
+                    &mut srcs[..count],
+                    &mut sizes[..count],
+                )
+            } {
                 Ok(b) => used_batch = b,
                 Err(e) => rc = e,
             }

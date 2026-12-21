@@ -230,6 +230,31 @@ class _NvmlReader:
         return ", ".join(name for bit, name in THROTTLE_REASONS if bits & bit)
 
     def read(self) -> dict[str, Any]:
+        if os.getenv("VLLM_AIKO_RUST_CORE", "1") != "0":
+            try:
+                from vllm import aiko_rust_core as _rc  # type: ignore[attr-defined]
+
+                res = _rc.query_nvml_gpu_telemetry(int(self.index))
+                if res.get("status") == 0:
+                    bits = int(res.get("throttle_mask") or 0)
+                    return {
+                        "util": res.get("util"),
+                        "mem_used": res.get("mem_used"),
+                        "mem_total": res.get("mem_total"),
+                        "temp": res.get("temp"),
+                        "power": round(res["power"], 1) if res.get("power") is not None else None,
+                        "power_limit": round(res["power_limit"], 1) if res.get("power_limit") is not None else None,
+                        "pcie_gen": res.get("pcie_gen"),
+                        "pcie_gen_max": res.get("pcie_gen_max"),
+                        "pcie_width": res.get("pcie_width"),
+                        "pcie_rx_mb": round(res["pcie_rx_mb"], 1) if res.get("pcie_rx_mb") is not None else None,
+                        "pcie_tx_mb": round(res["pcie_tx_mb"], 1) if res.get("pcie_tx_mb") is not None else None,
+                        "sm_clock": res.get("sm_clock"),
+                        "mem_clock": res.get("mem_clock"),
+                        "throttle": ", ".join(name for bit, name in THROTTLE_REASONS if bits & bit),
+                    }
+            except Exception:
+                pass
         out: dict[str, Any] = {}
         u = self.Util()
         try:

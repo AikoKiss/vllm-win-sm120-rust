@@ -11,3 +11,4 @@ crate-type = ["cdylib"]
 [dependencies]
 vllm-cuda-rt = { path = "../vllm-cuda-rt" }
 pyo3 = { version = "0.24", features = ["extension-module"] }
+smallvec = "1.13"

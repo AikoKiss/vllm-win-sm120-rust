@@ -61,14 +61,24 @@ impl Metrics {
         let Ok(q) = self.recent_ttft_ms.lock() else {
             return (None, None, None);
         };
-        if q.is_empty() {
+        let len = q.len();
+        if len == 0 {
             return (None, None, None);
         }
         let last = q.back().copied();
-        let mut v: Vec<f64> = q.iter().copied().collect();
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let p50 = v.get(v.len() / 2).copied();
-        let p95 = v.get(((v.len() as f64) * 0.95) as usize).or_else(|| v.last()).copied();
+        let mut buf = [0.0_f64; 256];
+        let n = len.min(256);
+        for (dst, &src) in buf[..n].iter_mut().zip(q.iter()) {
+            *dst = src;
+        }
+        drop(q);
+        let slice = &mut buf[..n];
+        let cmp = |a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+        let mid = n / 2;
+        let p50 = Some(*slice.select_nth_unstable_by(mid, cmp).1);
+        let p95_idx = ((n as f64) * 0.95) as usize;
+        let p95_idx = p95_idx.min(n - 1);
+        let p95 = Some(*slice.select_nth_unstable_by(p95_idx, cmp).1);
         (last, p50, p95)
     }
 }
@@ -122,20 +132,31 @@ struct NvmlJson {
 }
 
 fn full_json(status: StatusCode, body: String) -> Response<RespBody> {
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .header("x-served-by", "vllm-rust-serve")
-        .body(Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed())
-        .unwrap()
+    let mut resp = Response::new(
+        Full::new(Bytes::from(body))
+            .map_err(|never| match never {})
+            .boxed(),
+    );
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("application/json"),
+    );
+    resp.headers_mut().insert(
+        "x-served-by",
+        hyper::header::HeaderValue::from_static("vllm-rust-serve"),
+    );
+    resp
 }
 
 fn empty_resp(status: StatusCode) -> Response<RespBody> {
-    Response::builder()
-        .status(status)
-        .header("x-served-by", "vllm-rust-serve")
-        .body(Empty::new().map_err(|never| match never {}).boxed())
-        .unwrap()
+    let mut resp = Response::new(Empty::new().map_err(|never| match never {}).boxed());
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        "x-served-by",
+        hyper::header::HeaderValue::from_static("vllm-rust-serve"),
+    );
+    resp
 }
 
 struct ActiveGuard<'a>(&'a AtomicU64);
@@ -200,7 +221,10 @@ async fn handle_request(
 
     let t0 = Instant::now();
     state.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
-    state.metrics.active_requests.fetch_add(1, Ordering::Relaxed);
+    state
+        .metrics
+        .active_requests
+        .fetch_add(1, Ordering::Relaxed);
     let _active_guard = ActiveGuard(&state.metrics.active_requests);
 
     let path_and_query = req
@@ -208,7 +232,10 @@ async fn handle_request(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    let uri_str = format!("http://{}:{}{}", state.backend_host, state.backend_port, path_and_query);
+    let uri_str = format!(
+        "http://{}:{}{}",
+        state.backend_host, state.backend_port, path_and_query
+    );
     let uri: Uri = match uri_str.parse() {
         Ok(u) => u,
         Err(_) => {
@@ -238,13 +265,16 @@ async fn handle_request(
     };
 
     if is_inference {
-        state.metrics.record_ttft(t0.elapsed().as_secs_f64() * 1000.0);
+        state
+            .metrics
+            .record_ttft(t0.elapsed().as_secs_f64() * 1000.0);
     }
 
     let (mut resp_parts, resp_body) = resp.into_parts();
-    resp_parts
-        .headers
-        .insert("x-served-by", hyper::header::HeaderValue::from_static("vllm-rust-serve"));
+    resp_parts.headers.insert(
+        "x-served-by",
+        hyper::header::HeaderValue::from_static("vllm-rust-serve"),
+    );
     Ok(Response::from_parts(resp_parts, resp_body.boxed()))
 }
 
@@ -264,7 +294,7 @@ fn parse_args() -> CliConfig {
         host: "127.0.0.1".to_string(),
         port: 8105,
         backend_host: "127.0.0.1".to_string(),
-        backend_port: 8106,
+        backend_port: 8107,
         gpu_index: 0,
         launch_python: None,
         launch_script: None,
@@ -399,6 +429,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             if let Err(err) = http1::Builder::new()
                 .keep_alive(true)
                 .pipeline_flush(true)
+                .writev(true)
                 .serve_connection(io, svc)
                 .await
             {

@@ -246,6 +246,13 @@ def recommend_gpu_roles(gpus: list[GPUInfo] | None = None) -> dict[int, str]:
         gpus = probe_local_gpus()
     if not gpus:
         return {}
+    if os.getenv("VLLM_AIKO_RUST_CORE", "1") != "0":
+        try:
+            from vllm import aiko_rust_core as _rc  # type: ignore[attr-defined]
+
+            return dict(_rc.recommend_gpu_roles(gpus))
+        except Exception:
+            pass
     if len(gpus) == 1:
         return {gpus[0].index: "main"}
 
@@ -335,6 +342,25 @@ def compute_heterogeneous_pp_partition(
         if last_stage_head_mtp_mib is None
         else int(last_stage_head_mtp_mib)
     )
+
+    if os.getenv("VLLM_AIKO_RUST_CORE", "1") != "0":
+        try:
+            from vllm import aiko_rust_core as _rc  # type: ignore[attr-defined]
+
+            return list(
+                _rc.compute_heterogeneous_pp_partition(
+                    int(num_hidden_layers),
+                    int(pp_size),
+                    gpus,
+                    float(reserve_mib),
+                    float(embed_mib),
+                    float(head_mtp_mib),
+                    mode,
+                    [float(w) for w in layer_weights] if layer_weights is not None else None,
+                )
+            )
+        except Exception:
+            pass
 
     selected = gpus[:pp_size]
     usable_mib: list[float] = []

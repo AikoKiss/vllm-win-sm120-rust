@@ -55,6 +55,53 @@ pub struct NvmlClockStatus {
 }
 
 #[repr(C)]
+#[derive(Debug, Default, Clone)]
+pub struct NvmlFullTelemetry {
+    pub index: u32,
+    pub name: String,
+    pub util_gpu: Option<u32>,
+    pub mem_used: Option<u64>,
+    pub mem_total: Option<u64>,
+    pub temp_c: Option<u32>,
+    pub power_w: Option<f64>,
+    pub power_limit_w: Option<f64>,
+    pub pcie_gen: Option<u32>,
+    pub pcie_gen_max: Option<u32>,
+    pub pcie_width: Option<u32>,
+    pub pcie_rx_mb: Option<f64>,
+    pub pcie_tx_mb: Option<f64>,
+    pub sm_clock: Option<u32>,
+    pub mem_clock: Option<u32>,
+    pub throttle_mask: u64,
+    pub wddm_local_used: u64,
+    pub wddm_shared_used: u64,
+    pub gpu_va_bits: u32,
+    pub status: i32,
+}
+
+#[repr(C)]
+struct NvmlUtilRates {
+    gpu: u32,
+    memory: u32,
+}
+
+#[repr(C)]
+struct NvmlMemV1 {
+    total: u64,
+    free: u64,
+    used: u64,
+}
+
+#[repr(C)]
+struct NvmlMemV2 {
+    version: u32,
+    total: u64,
+    reserved: u64,
+    free: u64,
+    used: u64,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct Luid {
     low_part: u32,
@@ -128,12 +175,23 @@ struct GdiApi {
 
 struct NvmlApi {
     _lib: Library,
+    get_count: Option<unsafe extern "C" fn(*mut u32) -> i32>,
     get_handle: unsafe extern "C" fn(u32, *mut *mut c_void) -> i32,
+    get_name: Option<unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> i32>,
+    get_util: Option<unsafe extern "C" fn(*mut c_void, *mut NvmlUtilRates) -> i32>,
+    get_mem_v2: Option<unsafe extern "C" fn(*mut c_void, *mut NvmlMemV2) -> i32>,
+    get_mem_v1: Option<unsafe extern "C" fn(*mut c_void, *mut NvmlMemV1) -> i32>,
     get_clock: unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32,
     get_max_clock: unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32,
     get_pstate: unsafe extern "C" fn(*mut c_void, *mut u32) -> i32,
     get_power: unsafe extern "C" fn(*mut c_void, *mut u32) -> i32,
+    get_power_limit: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> i32>,
     get_temp: unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32,
+    get_pcie_gen: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> i32>,
+    get_pcie_gen_max: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> i32>,
+    get_pcie_width: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> i32>,
+    get_pcie_throughput: Option<unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32>,
+    get_throttle: Option<unsafe extern "C" fn(*mut c_void, *mut u64) -> i32>,
     get_clock_offsets: Option<unsafe extern "C" fn(*mut c_void, *mut NvmlClockOffsetV1) -> i32>,
 }
 
@@ -194,24 +252,58 @@ fn nvml() -> Option<&'static NvmlApi> {
             if init_v2() != 0 {
                 return None;
             }
+            let get_count = lib.get(b"nvmlDeviceGetCount_v2\0").ok().map(|s| *s);
             let get_handle = *lib.get(b"nvmlDeviceGetHandleByIndex_v2\0").ok()?;
+            let get_name = lib.get(b"nvmlDeviceGetName\0").ok().map(|s| *s);
+            let get_util = lib.get(b"nvmlDeviceGetUtilizationRates\0").ok().map(|s| *s);
+            let get_mem_v2 = lib.get(b"nvmlDeviceGetMemoryInfo_v2\0").ok().map(|s| *s);
+            let get_mem_v1 = lib.get(b"nvmlDeviceGetMemoryInfo\0").ok().map(|s| *s);
             let get_clock = *lib.get(b"nvmlDeviceGetClockInfo\0").ok()?;
             let get_max_clock = *lib.get(b"nvmlDeviceGetMaxClockInfo\0").ok()?;
             let get_pstate = *lib.get(b"nvmlDeviceGetPerformanceState\0").ok()?;
             let get_power = *lib.get(b"nvmlDeviceGetPowerUsage\0").ok()?;
-            let get_temp = *lib.get(b"nvmlDeviceGetTemperature\0").ok()?;
-            let get_clock_offsets = lib
-                .get(b"nvmlDeviceGetClockOffsets\0")
+            let get_power_limit = lib
+                .get(b"nvmlDeviceGetEnforcedPowerLimit\0")
                 .ok()
                 .map(|s| *s);
+            let get_temp = *lib.get(b"nvmlDeviceGetTemperature\0").ok()?;
+            let get_pcie_gen = lib
+                .get(b"nvmlDeviceGetCurrPcieLinkGeneration\0")
+                .ok()
+                .map(|s| *s);
+            let get_pcie_gen_max = lib
+                .get(b"nvmlDeviceGetMaxPcieLinkGeneration\0")
+                .ok()
+                .map(|s| *s);
+            let get_pcie_width = lib
+                .get(b"nvmlDeviceGetCurrPcieLinkWidth\0")
+                .ok()
+                .map(|s| *s);
+            let get_pcie_throughput = lib.get(b"nvmlDeviceGetPcieThroughput\0").ok().map(|s| *s);
+            let get_throttle = lib
+                .get(b"nvmlDeviceGetCurrentClocksThrottleReasons\0")
+                .ok()
+                .map(|s| *s);
+            let get_clock_offsets = lib.get(b"nvmlDeviceGetClockOffsets\0").ok().map(|s| *s);
             Some(NvmlApi {
                 _lib: lib,
+                get_count,
                 get_handle,
+                get_name,
+                get_util,
+                get_mem_v2,
+                get_mem_v1,
                 get_clock,
                 get_max_clock,
                 get_pstate,
                 get_power,
+                get_power_limit,
                 get_temp,
+                get_pcie_gen,
+                get_pcie_gen_max,
+                get_pcie_width,
+                get_pcie_throughput,
+                get_throttle,
                 get_clock_offsets,
             })
         })
@@ -227,13 +319,16 @@ pub extern "C" fn vllm_rt_set_stack_limit(limit_bytes: usize) -> i32 {
 }
 
 /// Get current CUDA context per-thread stack size.
+///
+/// # Safety
+/// `out_bytes` must be null or point to a valid writable `usize`.
 #[no_mangle]
-pub extern "C" fn vllm_rt_get_stack_limit(out_bytes: *mut usize) -> i32 {
+pub unsafe extern "C" fn vllm_rt_get_stack_limit(out_bytes: *mut usize) -> i32 {
     if out_bytes.is_null() {
         return -2;
     }
     let Some(c) = cuda() else { return -1 };
-    unsafe { (c.cu_ctx_get_limit)(out_bytes, CU_LIMIT_STACK_SIZE) }
+    (c.cu_ctx_get_limit)(out_bytes, CU_LIMIT_STACK_SIZE)
 }
 
 /// Query exact Windows WDDM Local & Non-Local (Shared Sysmem) memory + GPU VA width.
@@ -260,8 +355,18 @@ pub fn query_wddm_memory(device_index: i32) -> WddmMemoryInfo {
             return out;
         }
         let luid = Luid {
-            low_part: u32::from_le_bytes(luid_bytes[0..4].try_into().unwrap()),
-            high_part: i32::from_le_bytes(luid_bytes[4..8].try_into().unwrap()),
+            low_part: u32::from_le_bytes([
+                luid_bytes[0],
+                luid_bytes[1],
+                luid_bytes[2],
+                luid_bytes[3],
+            ]),
+            high_part: i32::from_le_bytes([
+                luid_bytes[4],
+                luid_bytes[5],
+                luid_bytes[6],
+                luid_bytes[7],
+            ]),
         };
         let mut open = D3dkmtOpenAdapterFromLuid {
             adapter_luid: luid,
@@ -326,15 +431,18 @@ pub fn query_wddm_memory(device_index: i32) -> WddmMemoryInfo {
     out
 }
 
+/// # Safety
+/// `out` must be null or point to a valid writable `WddmMemoryInfo`.
 #[no_mangle]
-pub extern "C" fn vllm_rt_query_wddm_memory(device_index: i32, out: *mut WddmMemoryInfo) -> i32 {
+pub unsafe extern "C" fn vllm_rt_query_wddm_memory(
+    device_index: i32,
+    out: *mut WddmMemoryInfo,
+) -> i32 {
     if out.is_null() {
         return -2;
     }
     let info = query_wddm_memory(device_index);
-    unsafe {
-        *out = info;
-    }
+    *out = info;
     info.status
 }
 
@@ -390,20 +498,153 @@ pub fn query_nvml_clocks(device_index: u32) -> NvmlClockStatus {
     out
 }
 
+/// # Safety
+/// `out` must be null or point to a valid writable `NvmlClockStatus`.
 #[no_mangle]
-pub extern "C" fn vllm_rt_query_nvml_clocks(device_index: u32, out: *mut NvmlClockStatus) -> i32 {
+pub unsafe extern "C" fn vllm_rt_query_nvml_clocks(
+    device_index: u32,
+    out: *mut NvmlClockStatus,
+) -> i32 {
     if out.is_null() {
         return -2;
     }
     let info = query_nvml_clocks(device_index);
-    unsafe {
-        *out = info;
-    }
+    *out = info;
     info.status
 }
 
+/// Return number of NVML-visible GPUs (0 if NVML unavailable).
+pub fn nvml_device_count() -> u32 {
+    let Some(n) = nvml() else { return 0 };
+    let Some(get_count) = n.get_count else {
+        return 0;
+    };
+    let mut cnt = 0u32;
+    // SAFETY: `cnt` is a valid aligned stack u32.
+    if unsafe { get_count(&mut cnt) } == 0 {
+        cnt
+    } else {
+        0
+    }
+}
+
+/// Query full multi-GPU NVML + WDDM telemetry matching `telemetry.py` schema.
+pub fn query_nvml_full_telemetry(device_index: u32) -> NvmlFullTelemetry {
+    let mut out = NvmlFullTelemetry {
+        index: device_index,
+        status: -1,
+        ..Default::default()
+    };
+    let Some(n) = nvml() else { return out };
+    // SAFETY: All pointers are stack-allocated with exact C ABI layouts.
+    unsafe {
+        let mut h: *mut c_void = std::ptr::null_mut();
+        let rc = (n.get_handle)(device_index, &mut h);
+        if rc != 0 || h.is_null() {
+            out.status = rc;
+            return out;
+        }
+        if let Some(f) = n.get_name {
+            let mut buf = [0u8; 96];
+            if f(h, buf.as_mut_ptr(), buf.len() as u32) == 0 {
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                out.name = String::from_utf8_lossy(&buf[..end]).into_owned();
+            }
+        }
+        if let Some(f) = n.get_util {
+            let mut u = NvmlUtilRates { gpu: 0, memory: 0 };
+            if f(h, &mut u) == 0 {
+                out.util_gpu = Some(u.gpu);
+            }
+        }
+        let mut got_mem = false;
+        if let Some(f) = n.get_mem_v2 {
+            let mut mv2 = NvmlMemV2 {
+                version: (2u32 << 24) | (std::mem::size_of::<NvmlMemV2>() as u32),
+                total: 0,
+                reserved: 0,
+                free: 0,
+                used: 0,
+            };
+            if f(h, &mut mv2) == 0 {
+                out.mem_used = Some(mv2.used);
+                out.mem_total = Some(mv2.total);
+                got_mem = true;
+            }
+        }
+        if !got_mem {
+            if let Some(f) = n.get_mem_v1 {
+                let mut mv1 = NvmlMemV1 {
+                    total: 0,
+                    free: 0,
+                    used: 0,
+                };
+                if f(h, &mut mv1) == 0 {
+                    out.mem_used = Some(mv1.used);
+                    out.mem_total = Some(mv1.total);
+                }
+            }
+        }
+        let mut v = 0u32;
+        if (n.get_temp)(h, 0, &mut v) == 0 {
+            out.temp_c = Some(v);
+        }
+        if (n.get_power)(h, &mut v) == 0 {
+            out.power_w = Some((v as f64) / 1000.0);
+        }
+        if let Some(f) = n.get_power_limit {
+            if f(h, &mut v) == 0 {
+                out.power_limit_w = Some((v as f64) / 1000.0);
+            }
+        }
+        if let Some(f) = n.get_pcie_gen {
+            if f(h, &mut v) == 0 {
+                out.pcie_gen = Some(v);
+            }
+        }
+        if let Some(f) = n.get_pcie_gen_max {
+            if f(h, &mut v) == 0 {
+                out.pcie_gen_max = Some(v);
+            }
+        }
+        if let Some(f) = n.get_pcie_width {
+            if f(h, &mut v) == 0 {
+                out.pcie_width = Some(v);
+            }
+        }
+        if let Some(f) = n.get_pcie_throughput {
+            if f(h, 1, &mut v) == 0 {
+                out.pcie_rx_mb = Some((v as f64) / 1024.0);
+            }
+            if f(h, 0, &mut v) == 0 {
+                out.pcie_tx_mb = Some((v as f64) / 1024.0);
+            }
+        }
+        if (n.get_clock)(h, 1, &mut v) == 0 {
+            out.sm_clock = Some(v);
+        }
+        if (n.get_clock)(h, 2, &mut v) == 0 {
+            out.mem_clock = Some(v);
+        }
+        if let Some(f) = n.get_throttle {
+            let mut mask = 0u64;
+            if f(h, &mut mask) == 0 {
+                out.throttle_mask = mask;
+            }
+        }
+        out.status = 0;
+    }
+    let w = query_wddm_memory(device_index as i32);
+    if w.status == 0 {
+        out.wddm_local_used = w.local_usage_bytes;
+        out.wddm_shared_used = w.non_local_usage_bytes;
+        out.gpu_va_bits = w.gpu_va_bits;
+    }
+    out
+}
+
 /// Hyperflare `ParkMode::Spin` low-jitter CUDA event waiter (`cuEventQuery` + PAUSE),
-/// falling back to `cuEventSynchronize` after `spin_limit_us` microseconds.
+/// with immediate fast-hit check and amortized clock read every 32 spin iterations.
 #[no_mangle]
 pub extern "C" fn vllm_rt_spin_wait_event(event_handle: usize, spin_limit_us: u32) -> i32 {
     let Some(c) = cuda() else { return -1 };
@@ -411,10 +652,25 @@ pub extern "C" fn vllm_rt_spin_wait_event(event_handle: usize, spin_limit_us: u3
     if ev.is_null() {
         return -2;
     }
-    let deadline = std::time::Instant::now()
-        + std::time::Duration::from_micros(spin_limit_us as u64);
+    // SAFETY: Caller passes a valid CUDA event handle.
     unsafe {
+        if spin_limit_us == 0 {
+            return (c.cu_event_synchronize)(ev);
+        }
+        let rc = (c.cu_event_query)(ev);
+        if rc == CUDA_SUCCESS {
+            return 0;
+        }
+        if rc != CUDA_ERROR_NOT_READY {
+            return rc;
+        }
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_micros(spin_limit_us as u64);
+        let mut iter: u32 = 0;
         loop {
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
             let rc = (c.cu_event_query)(ev);
             if rc == CUDA_SUCCESS {
                 return 0;
@@ -422,11 +678,9 @@ pub extern "C" fn vllm_rt_spin_wait_event(event_handle: usize, spin_limit_us: u3
             if rc != CUDA_ERROR_NOT_READY {
                 return rc;
             }
-            if std::time::Instant::now() >= deadline {
+            iter = iter.wrapping_add(1);
+            if (iter & 31) == 0 && std::time::Instant::now() >= deadline {
                 return (c.cu_event_synchronize)(ev);
-            }
-            for _ in 0..16 {
-                std::hint::spin_loop();
             }
         }
     }

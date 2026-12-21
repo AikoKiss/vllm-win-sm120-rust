@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
@@ -34,6 +35,14 @@ from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
+try:
+    if os.getenv("VLLM_AIKO_RUST_BLOCK_POOL", "1") != "0":
+        from vllm import aiko_rust_core as _aiko_rc  # type: ignore[attr-defined]
+    else:
+        _aiko_rc = None
+except Exception:
+    _aiko_rc = None
+
 
 class BlockHashToBlockMap:
     """Cache of blocks that are used for prefix caching, from block hash to
@@ -55,9 +64,8 @@ class BlockHashToBlockMap:
 
     def __init__(self, blocks: list[KVCacheBlock]):
         self._blocks = blocks
-        # Block id of one block per key.
-        # Also untracked explicitly: Python 3.14+ no longer untracks dicts of
-        # atomic values by itself.
+        self._rust_map = _aiko_rc.RustBlockHashMap() if _aiko_rc is not None else None
+        # Block id of one block per key (Python fallback when Rust ext disabled).
         self._cache: dict[BlockHashWithGroupId, int] = gc_untrack({})
         # All block ids, in insertion order, of keys cached by several blocks.
         # Kept apart so that `_cache` holds no containers.
@@ -65,11 +73,16 @@ class BlockHashToBlockMap:
 
     def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
         """Gets any block with the given block hash key."""
+        if self._rust_map is not None:
+            block_id = self._rust_map.get_one(key)
+            return None if block_id is None else self._blocks[block_id]
         block_id = self._cache.get(key)
         return None if block_id is None else self._blocks[block_id]
 
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
+        if self._rust_map is not None:
+            return self._rust_map.contain(key, block_id)
         dup_ids = self._dup_ids.get(key)
         if dup_ids is not None:
             return block_id in dup_ids
@@ -77,12 +90,18 @@ class BlockHashToBlockMap:
 
     def insert(self, key: BlockHashWithGroupId, block: KVCacheBlock) -> None:
         """Inserts the KVCacheBlock to the cache"""
+        if self._rust_map is not None:
+            self._rust_map.insert(key, block.block_id)
+            return
         block_id = self._cache.setdefault(key, block.block_id)
         if block_id != block.block_id:
             self._dup_ids.setdefault(key, {block_id: None})[block.block_id] = None
 
     def pop(self, key: BlockHashWithGroupId, block_id: int) -> KVCacheBlock | None:
         """Pops block_id from the blocks cached under key, if it is there."""
+        if self._rust_map is not None:
+            popped = self._rust_map.pop(key, block_id)
+            return None if popped is None else self._blocks[popped]
         dup_ids = self._dup_ids.get(key)
         if dup_ids is None:
             if self._cache.get(key) != block_id:
@@ -97,9 +116,13 @@ class BlockHashToBlockMap:
         return self._blocks[block_id]
 
     def __len__(self) -> int:
+        if self._rust_map is not None:
+            return len(self._rust_map)
         return len(self._cache)
 
     def clear(self) -> None:
+        if self._rust_map is not None:
+            self._rust_map.clear()
         self._cache.clear()
         self._dup_ids.clear()
 

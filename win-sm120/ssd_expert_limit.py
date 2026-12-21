@@ -216,6 +216,13 @@ def _bench_backend_on_paths(
 
 def _zipf_tail_miss_prob(num_total: int, num_cached: int, alpha: float) -> float:
     """Fraction of routed expert accesses that miss a cache holding the hottest `num_cached` experts."""
+    try:
+        if os.getenv("VLLM_AIKO_RUST_CORE", "1") != "0":
+            from vllm import aiko_rust_core as _rc  # type: ignore[attr-defined]
+
+            return float(_rc.zipf_tail_miss_prob(int(num_total), int(num_cached), float(alpha)))
+    except Exception:
+        pass
     if num_cached >= num_total:
         return 0.0
     if num_cached <= 0:

@@ -62,11 +62,25 @@ def get_dynamic_mtp_k_gauge() -> Gauge | None:
     return _DYNAMIC_MTP_GAUGE
 
 
+def _try_rust_core():
+    if os.getenv("VLLM_AIKO_RUST_CORE", "1") == "0":
+        return None
+    try:
+        from vllm import aiko_rust_core as _rc  # type: ignore[attr-defined]
+
+        return _rc
+    except Exception:
+        return None
+
+
 def parse_dynamic_mtp_schedule_env(spec: str) -> list[tuple[int, int, int]]:
     """Parse ``"1-2:3,3-6:2,7-12:1,13-16:0"`` into ``[(1, 2, 3), ...]``.
 
     Also accepts single batch sizes like ``"1:3,2-4:2"``.
     """
+    rc = _try_rust_core()
+    if rc is not None:
+        return rc.parse_dynamic_mtp_schedule_env(spec)
     ranges: list[tuple[int, int, int]] = []
     for raw_part in spec.split(","):
         part = raw_part.strip()
@@ -198,6 +212,26 @@ class DynamicMtpController:
         self.high_accept_streak: int = 0
         self.total_switches: int = 0
         self.steps_by_k: dict[int, int] = {k: 0 for k in range(self.max_k + 1)}
+        self._rust_ctrl: Any | None = None
+        rc = _try_rust_core()
+        if rc is not None:
+            try:
+                self._rust_ctrl = rc.DynamicMtpController(
+                    max_k=self.max_k,
+                    min_k=self.min_k,
+                    batch_size_caps=self.batch_size_caps,
+                    ema_alpha=self.ema_alpha,
+                    cooldown_steps=self.cooldown_steps,
+                    probe_steps=self.probe_steps,
+                    probe_threshold=self.probe_threshold,
+                    hysteresis_margin=self.hysteresis_margin,
+                    draft_cost_ratio=self.draft_cost_ratio,
+                    verify_cost_ratio=self.verify_cost_ratio,
+                    bs1_verify_cost_ratio=self.bs1_verify_cost_ratio,
+                    batch_verify_slope=self.batch_verify_slope,
+                )
+            except Exception:
+                self._rust_ctrl = None
         self._gauge = get_dynamic_mtp_k_gauge() if enable_metrics else None
         if self._gauge is not None:
             try:
@@ -235,6 +269,9 @@ class DynamicMtpController:
 
     def observe(self, num_draft_tokens: int, num_accepted: int) -> None:
         """Update per-position conditional acceptance EMAs from one request."""
+        if self._rust_ctrl is not None:
+            self._rust_ctrl.observe(int(num_draft_tokens), int(num_accepted))
+            return
         if num_draft_tokens <= 0:
             return
         n_draft = min(int(num_draft_tokens), self.max_k)
@@ -261,6 +298,15 @@ class DynamicMtpController:
 
     def select_k(self, batch_size: int) -> int:
         """Select optimal draft depth ``k`` for the current scheduled batch."""
+        if self._rust_ctrl is not None:
+            k = int(self._rust_ctrl.select_k(int(batch_size)))
+            self.current_k = k
+            if self._gauge is not None:
+                try:
+                    self._gauge.set(k)
+                except Exception:
+                    pass
+            return k
         bs = max(1, int(batch_size))
         cap = self._cap_for_batch(bs)
         lo = min(self.min_k, cap)
@@ -340,6 +386,8 @@ class DynamicMtpController:
         return self.current_k
 
     def stats(self) -> dict[str, Any]:
+        if self._rust_ctrl is not None:
+            return dict(self._rust_ctrl.stats())
         return {
             "current_k": self.current_k,
             "max_k": self.max_k,

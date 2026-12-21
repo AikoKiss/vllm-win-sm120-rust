@@ -13,6 +13,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,8 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 
 const NUM_SHARDS: usize = 64;
+const MAX_VAL_BYTES: usize = 512 * 1024 * 1024; // 512 MiB OOM-guard cap
+const MAX_KEY_BYTES: usize = 4096;
 const OP_PUT: u8 = 1;
 const OP_GET: u8 = 2;
 const OP_EXISTS_BATCH: u8 = 3;
@@ -31,8 +34,34 @@ const STATUS_OK: u32 = 0;
 const STATUS_NOT_FOUND: u32 = 1;
 const STATUS_ERR: u32 = 2;
 
+/// Zero-dependency FNV-1a hasher for fast shard map lookups (replaces SipHash).
+#[derive(Default)]
+struct FnvHasher(u64);
+
+impl Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FnvHasher>>;
+
 struct RamShard {
-    map: HashMap<Vec<u8>, Arc<Vec<u8>>>,
+    map: FastMap<Vec<u8>, Arc<Vec<u8>>>,
     order: VecDeque<Vec<u8>>,
     bytes: u64,
     cap_bytes: u64,
@@ -41,7 +70,7 @@ struct RamShard {
 impl RamShard {
     fn new(cap_bytes: u64) -> Self {
         Self {
-            map: HashMap::new(),
+            map: FastMap::default(),
             order: VecDeque::new(),
             bytes: 0,
             cap_bytes,
@@ -50,10 +79,12 @@ impl RamShard {
 
     fn insert(&mut self, key: Vec<u8>, val: Arc<Vec<u8>>, disk_dir: Option<&Path>) -> u64 {
         let vlen = val.len() as u64;
-        if let Some(old) = self.map.insert(key.clone(), val) {
+        if let Some(old) = self.map.get_mut(&key) {
             self.bytes = self.bytes.saturating_sub(old.len() as u64);
+            *old = val;
         } else {
-            self.order.push_back(key);
+            self.order.push_back(key.clone());
+            self.map.insert(key, val);
         }
         self.bytes += vlen;
 
@@ -98,11 +129,13 @@ fn fnv1a_shard(key: &[u8]) -> usize {
 }
 
 fn hex_key_path(dir: &Path, key: &[u8]) -> PathBuf {
-    let mut hex = String::with_capacity(key.len() * 2);
-    for b in key {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{:02x}", b);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = Vec::with_capacity(key.len() * 2);
+    for &b in key {
+        bytes.push(HEX[(b >> 4) as usize]);
+        bytes.push(HEX[(b & 0x0f) as usize]);
     }
+    let hex = String::from_utf8(bytes).unwrap_or_default();
     let sub = if hex.len() >= 2 { &hex[0..2] } else { "00" };
     dir.join(sub).join(hex)
 }
@@ -148,14 +181,16 @@ impl KvStore {
     fn put(&self, key: Vec<u8>, val: Vec<u8>) {
         let vlen = val.len() as u64;
         let idx = fnv1a_shard(&key);
-        let mut shard = self.shards[idx].write().unwrap();
+        let mut shard = self.shards[idx].write().unwrap_or_else(|e| e.into_inner());
         let before = shard.bytes;
         shard.insert(key, Arc::new(val), self.disk_dir.as_deref());
         let after = shard.bytes;
         if after >= before {
-            self.ram_used_bytes.fetch_add(after - before, Ordering::Relaxed);
+            self.ram_used_bytes
+                .fetch_add(after - before, Ordering::Relaxed);
         } else {
-            self.ram_used_bytes.fetch_sub(before - after, Ordering::Relaxed);
+            self.ram_used_bytes
+                .fetch_sub(before - after, Ordering::Relaxed);
         }
         self.puts.fetch_add(1, Ordering::Relaxed);
         self.bytes_in.fetch_add(vlen, Ordering::Relaxed);
@@ -164,7 +199,7 @@ impl KvStore {
     fn get(&self, key: &[u8]) -> Option<Arc<Vec<u8>>> {
         let idx = fnv1a_shard(key);
         {
-            let shard = self.shards[idx].read().unwrap();
+            let shard = self.shards[idx].read().unwrap_or_else(|e| e.into_inner());
             if let Some(v) = shard.map.get(key) {
                 self.gets_hit_ram.fetch_add(1, Ordering::Relaxed);
                 self.bytes_out.fetch_add(v.len() as u64, Ordering::Relaxed);
@@ -176,14 +211,16 @@ impl KvStore {
             if let Ok(bytes) = fs::read(&path) {
                 let vlen = bytes.len() as u64;
                 let arc = Arc::new(bytes);
-                let mut shard = self.shards[idx].write().unwrap();
+                let mut shard = self.shards[idx].write().unwrap_or_else(|e| e.into_inner());
                 let before = shard.bytes;
                 shard.insert(key.to_vec(), Arc::clone(&arc), None);
                 let after = shard.bytes;
                 if after >= before {
-                    self.ram_used_bytes.fetch_add(after - before, Ordering::Relaxed);
+                    self.ram_used_bytes
+                        .fetch_add(after - before, Ordering::Relaxed);
                 } else {
-                    self.ram_used_bytes.fetch_sub(before - after, Ordering::Relaxed);
+                    self.ram_used_bytes
+                        .fetch_sub(before - after, Ordering::Relaxed);
                 }
                 self.gets_hit_disk.fetch_add(1, Ordering::Relaxed);
                 self.bytes_out.fetch_add(vlen, Ordering::Relaxed);
@@ -197,7 +234,7 @@ impl KvStore {
     fn exists(&self, key: &[u8]) -> bool {
         let idx = fnv1a_shard(key);
         {
-            let shard = self.shards[idx].read().unwrap();
+            let shard = self.shards[idx].read().unwrap_or_else(|e| e.into_inner());
             if shard.map.contains_key(key) {
                 return true;
             }
@@ -249,7 +286,13 @@ fn handle_client(mut stream: TcpStream, store: Arc<KvStore>) {
         }
         let op = hdr[4];
         let key_len = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
-        let val_len = u64::from_le_bytes(hdr[8..16].try_into().unwrap()) as usize;
+        let val_len = u64::from_le_bytes([
+            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+        ]) as usize;
+        if key_len > MAX_KEY_BYTES || val_len > MAX_VAL_BYTES {
+            let _ = write_resp(&mut stream, STATUS_ERR, b"payload limit exceeded");
+            break;
+        }
 
         match op {
             OP_PUT => {
@@ -293,10 +336,11 @@ fn handle_client(mut stream: TcpStream, store: Arc<KvStore>) {
                     let _ = write_resp(&mut stream, STATUS_ERR, &[]);
                     break;
                 }
-                let count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+                let count =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
                 let mut out = vec![0u8; count];
                 let mut pos = 4usize;
-                for i in 0..count {
+                for slot in out.iter_mut().take(count) {
                     if pos + 2 > payload.len() {
                         break;
                     }
@@ -305,7 +349,7 @@ fn handle_client(mut stream: TcpStream, store: Arc<KvStore>) {
                     if pos + kl > payload.len() {
                         break;
                     }
-                    out[i] = if store.exists(&payload[pos..pos + kl]) { 1 } else { 0 };
+                    *slot = u8::from(store.exists(&payload[pos..pos + kl]));
                     pos += kl;
                 }
                 if write_resp(&mut stream, STATUS_OK, &out).is_err() {

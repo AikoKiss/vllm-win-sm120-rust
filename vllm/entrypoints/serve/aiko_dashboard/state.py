@@ -32,6 +32,14 @@ BEST_MIN_OUT = 16
 BEST_MIN_READ = 256
 ENGINE_NAME = "Aiko Super Inference Engine"
 
+try:
+    if os.getenv("VLLM_AIKO_RUST_CORE", "1") != "0":
+        from vllm import aiko_rust_core as _aiko_rc  # type: ignore[attr-defined]
+    else:
+        _aiko_rc = None
+except Exception:
+    _aiko_rc = None
+
 
 def _truncate(text: str, limit: int = FIELD_CHARS) -> tuple[str, bool]:
     if len(text) <= limit:
@@ -453,6 +461,42 @@ class AikoDashboardState:
         return rec
 
     def feed_sse_line(self, rec: dict[str, Any], line: str) -> None:
+        if _aiko_rc is not None:
+            parsed = _aiko_rc.parse_sse_data_line(line)
+            if parsed is None:
+                return
+            content, reasoning, p_tok, c_tok, cache_tok, has_usage = parsed
+            now = time.time()
+            with self.lock:
+                live = rec["_live"]
+                if has_usage:
+                    u = dict(rec.get("usage") or {})
+                    if p_tok is not None:
+                        u["prompt_tokens"] = p_tok
+                    if c_tok is not None:
+                        u["completion_tokens"] = c_tok
+                    if cache_tok is not None:
+                        u["prompt_tokens_details"] = {"cached_tokens": cache_tok}
+                    rec["usage"] = u
+                for txt, target, lkey, tkey in (
+                    (reasoning, "_reas_chunks", "_reas_len", "reasoning_truncated"),
+                    (content, "_out_chunks", "_out_len", "output_truncated"),
+                ):
+                    if txt:
+                        if rec["_first_token_at"] is None:
+                            rec["_first_token_at"] = now
+                            rec["first_token_s"] = round(
+                                time.perf_counter() - rec["_clock"], 3
+                            )
+                            live["first_token_at"] = now
+                            rec["state"] = "generating"
+                        rem = FIELD_CHARS - rec[lkey]
+                        if rem > 0:
+                            rec[target].append(txt[:rem])
+                            rec[lkey] += min(len(txt), rem)
+                            rec[tkey] = rec[lkey] >= FIELD_CHARS
+                        live["output_tokens_est"] += 1
+            return
         if not line.startswith("data:"):
             return
         payload = line[5:].strip()
@@ -757,6 +801,18 @@ class AikoDashboardState:
         primary_frac = (
             int(gpus[0].get("mem_total") or 0) / total_vram if n_gpus >= 1 else 1.0
         )
+        if _aiko_rc is not None:
+            tiers, routed, recent = _aiko_rc.build_experts_hex_map(
+                float(primary_frac), n_gpus > 1, float(active_rate)
+            )
+            return {
+                "kind": "weights",
+                "total": MAP_CELLS,
+                "window_s": 1,
+                "tier": list(tiers),
+                "routed": routed,
+                "recent": recent,
+            }
         vram_cells = max(1, round(MAP_CELLS * primary_frac)) if n_gpus > 1 else MAP_CELLS
         tiers: list[int] = []
         for i in range(MAP_CELLS):

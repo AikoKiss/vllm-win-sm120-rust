@@ -301,6 +301,23 @@ def estimate_ram_kv_budget(
     For NemoChonk-Nano-95B-A7B-Preview (sparse MQA / MLA-like latent KV), pass
     `mla_latent_dim` for exact sizing.
     """
+    if os.getenv("VLLM_AIKO_RUST_CORE", "1") != "0":
+        try:
+            from vllm import aiko_rust_core as _rc  # type: ignore[attr-defined]
+
+            return _rc.estimate_ram_kv_budget(
+                num_layers=int(num_layers),
+                num_kv_heads=int(num_kv_heads),
+                head_dim=int(head_dim),
+                kv_dtype_bytes=int(kv_dtype_bytes),
+                mla_latent_dim=int(mla_latent_dim) if mla_latent_dim is not None else None,
+                host_ram_gb=float(host_ram_gb),
+                expert_ram_cache_gb=float(expert_ram_cache_gb),
+                reserved_os_ram_gb=float(reserved_os_ram_gb),
+                target_kv_ram_gb=float(target_kv_ram_gb) if target_kv_ram_gb is not None else None,
+            )
+        except Exception:
+            pass
     if mla_latent_dim is not None and mla_latent_dim > 0:
         bytes_per_token = int(num_layers) * int(mla_latent_dim) * int(kv_dtype_bytes)
     else:

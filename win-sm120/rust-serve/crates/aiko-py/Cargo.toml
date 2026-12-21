@@ -1,0 +1,16 @@
+[package]
+name = "aiko-py"
+version = "0.1.0"
+edition = "2021"
+description = "PyO3 bindings exposing aiko-engine-core and vllm-cuda-rt NVML/WDDM telemetry as aiko_rust_core.pyd"
+
+[lib]
+name = "aiko_rust_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+aiko-engine-core = { path = "../aiko-engine-core" }
+vllm-cuda-rt = { path = "../vllm-cuda-rt" }
+pyo3 = { version = "0.24", features = ["extension-module"] }
+rustc-hash = "2.1"
+serde_json = "1"
