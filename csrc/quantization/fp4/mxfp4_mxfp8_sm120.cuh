@@ -4239,6 +4239,7 @@ __global__ void __launch_bounds__(128)
 // ============================================================================
 // C++ Entry Points (torch::stable::Tensor)
 // ============================================================================
+#ifndef AIKO_NO_TORCH
 
 template <typename ActT, typename IdT, bool SWIZZLED_SF>
 static void launch_mxfp4_moe_clamped_relu2_swiz(
@@ -6202,6 +6203,7 @@ int64_t l2_persist_set_stream_window_sm120(int64_t stream_handle,
       cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow,
                              &attr));
 }
+#endif  // AIKO_NO_TORCH
 
 // ============================================================================
 // 12. Lossless 12-bit BF16 Compression (bf16_c12_g256: 400 B / 256 weights)
@@ -6895,6 +6897,7 @@ __global__ void __launch_bounds__(Rows * kGdpScanLanes)
 // ============================================================================
 // C++ Entry Points for bf16_c12_g256 and gdp_prefill_scan_sm120
 // ============================================================================
+#ifndef AIKO_NO_TORCH
 void bf16_c12_encode_sm120(torch::stable::Tensor& out_c12,
                            torch::stable::Tensor& fail_flag,
                            torch::stable::Tensor const& weight_bf16) {
@@ -7243,3 +7246,4 @@ void gdp_prefill_scan_sm120(
   STD_TORCH_CHECK(cudaGetLastError() == cudaSuccess,
                   "gdp_prefill_scan_sm120 launch failed");
 }
+#endif  // AIKO_NO_TORCH

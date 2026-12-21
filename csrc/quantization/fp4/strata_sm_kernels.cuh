@@ -435,6 +435,7 @@ __global__ void __launch_bounds__(1024, 1)
   }
 }
 
+#ifndef AIKO_NO_TORCH
 void dsa_radix_topk_prefill_sm120(torch::stable::Tensor& out_indices,
                                   torch::stable::Tensor const& scores,
                                   torch::stable::Tensor const& row_ends,
@@ -470,6 +471,7 @@ void dsa_radix_topk_prefill_sm120(torch::stable::Tensor& out_indices,
                   "dsa_radix_topk_prefill_sm120 launch failed: ",
                   cudaGetErrorString(err));
 }
+#endif  // AIKO_NO_TORCH
 
 // ============================================================================
 // 2. Strata SM80/SM86/SM89 PRMT + Zero-I2F + Grouped FP16-WMMA MXFP4 MoE
@@ -838,6 +840,7 @@ __global__ void __launch_bounds__(128)
 
 }  // namespace wmma_moe
 
+#ifndef AIKO_NO_TORCH
 void mxfp4_wmma_moe_prefill_sm80(
     torch::stable::Tensor& out, torch::stable::Tensor const& a,
     torch::stable::Tensor const& w1_fp4, torch::stable::Tensor const& w1_sf,
@@ -1837,6 +1840,7 @@ void win_shm_recv(int64_t handle, torch::stable::Tensor& tensor,
                   "win_shm_recv launch failed: ", cudaGetErrorString(err));
 }
 
+#endif  // AIKO_NO_TORCH
 // ============================================================================
 // 4. Multi-Arch Lossless ML5 / MTP Fusions (SM80/86/89/120a)
 //    - sigmoid_bias_topk_sm120: replaces 29x/step Triton router top-k
@@ -1937,6 +1941,7 @@ __global__ void __launch_bounds__(NUM_WARPS * 32)
   }
 }
 
+#ifndef AIKO_NO_TORCH
 void sigmoid_bias_topk_sm120(torch::stable::Tensor& out_weights,
                              torch::stable::Tensor& out_ids,
                              torch::stable::Tensor const& logits,
@@ -1995,6 +2000,7 @@ void sigmoid_bias_topk_sm120(torch::stable::Tensor& out_weights,
     }
   }
 }
+#endif  // AIKO_NO_TORCH
 
 __device__ __forceinline__ float ssm_to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
 __device__ __forceinline__ float ssm_to_f32(__half v) { return __half2float(v); }
@@ -2029,6 +2035,7 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+#ifndef AIKO_NO_TORCH
 void clamped_relu2_sm120(torch::stable::Tensor& out,
                          torch::stable::Tensor const& x, double clamp_scale) {
   const int64_t n = x.numel();
@@ -2048,6 +2055,7 @@ void clamped_relu2_sm120(torch::stable::Tensor& out,
         static_cast<const __half*>(x.data_ptr()), n, cs, inv_cs);
   }
 }
+#endif  // AIKO_NO_TORCH
 
 __global__ void __launch_bounds__(256)
     megatron_norm_concat_bf16_kernel(__nv_bfloat16* __restrict__ out,
@@ -2105,6 +2113,7 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+#ifndef AIKO_NO_TORCH
 void megatron_norm_concat_sm120(torch::stable::Tensor& out,
                                 torch::stable::Tensor const& emb,
                                 torch::stable::Tensor const& hid,
@@ -2125,6 +2134,7 @@ void megatron_norm_concat_sm120(torch::stable::Tensor& out,
       hid.stride(0), out.stride(0), dim, static_cast<int>(col_start),
       static_cast<int>(col_end), static_cast<float>(eps));
 }
+#endif  // AIKO_NO_TORCH
 
 __global__ void __launch_bounds__(256)
     residual_add_two_rms_norm_bf16_kernel(__nv_bfloat16* __restrict__ out,
@@ -2170,6 +2180,7 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+#ifndef AIKO_NO_TORCH
 void residual_add_two_rms_norm_sm120(torch::stable::Tensor& out,
                                      torch::stable::Tensor const& res,
                                      torch::stable::Tensor const& routed,
@@ -2189,5 +2200,6 @@ void residual_add_two_rms_norm_sm120(torch::stable::Tensor& out,
       routed.stride(0), shared.stride(0), out.stride(0), dim,
       static_cast<float>(eps));
 }
+#endif  // AIKO_NO_TORCH
 
 }  // namespace vllm::strata_sm

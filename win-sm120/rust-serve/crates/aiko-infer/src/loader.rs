@@ -1,0 +1,709 @@
+//! Memory-mapped parallel safetensors loader directly into GPU VRAM.
+//!
+//! Zero Python, zero PyTorch, zero LibTorch. Packs all 512 routed MXFP4 experts
+//! per MoE layer contiguously, quantizes `qscale_weight` linear layers to MXFP8
+//! on GPU, and converts BF16 logits/biases/decay params to FP32.
+
+use crate::config::{BlockSpec, CheckpointIndex, FfnKind, MixerKind, ModelConfig};
+use crate::kernels_ffi::{AikoKernels, CuStream, CudaDriver, GpuBuf};
+use memmap2::Mmap;
+use safetensors::SafeTensors;
+use std::collections::HashMap;
+use std::fs::File;
+use std::path::Path;
+use std::sync::Arc;
+
+pub struct MxFp8Linear {
+    pub w_fp8: GpuBuf,
+    pub w_sf: GpuBuf,
+    pub n: usize,
+    pub k: usize,
+}
+
+pub struct GdpLayerWeights {
+    pub wq: GpuBuf,
+    pub wk: GpuBuf,
+    pub wv: GpuBuf,
+    pub wo_gate: GpuBuf,
+    pub w_beta: GpuBuf,
+    pub w_decay: GpuBuf,
+    pub wo: GpuBuf,
+    pub conv_w: GpuBuf, // stacked [qkv_dim, 4] BF16
+    pub a_log_f32: GpuBuf,
+    pub dt_bias_f32: GpuBuf,
+    pub o_norm: GpuBuf,
+}
+
+pub struct DsaLayerWeights {
+    pub wq: MxFp8Linear,
+    pub wk: MxFp8Linear,
+    pub wv: MxFp8Linear,
+    pub wo: MxFp8Linear,
+}
+
+pub struct DenseFfnWeights {
+    pub w1: MxFp8Linear,
+    pub w2: MxFp8Linear,
+}
+
+pub struct MoeFfnWeights {
+    pub shortcut_read_logit_f32: GpuBuf,
+    pub shortcut_pre_norm: GpuBuf,
+    pub gate_bf16: GpuBuf,
+    pub router_biases_f32: GpuBuf,
+    pub down_proj: GpuBuf,
+    pub routed_norm: GpuBuf,
+    pub up_proj: GpuBuf,
+    pub experts_w1_fp4: GpuBuf,
+    pub experts_w1_sf: GpuBuf,
+    pub experts_w2_fp4: GpuBuf,
+    pub experts_w2_sf: GpuBuf,
+    pub shared_w1: MxFp8Linear,
+    pub shared_w2: MxFp8Linear,
+}
+
+pub struct WideConnWeights {
+    pub read_logit_f32: GpuBuf,
+    pub write_logit_f32: GpuBuf,
+    pub retention_logit_f32: GpuBuf,
+}
+
+pub struct BlockWeights {
+    pub spec: BlockSpec,
+    pub attn_norm: Option<GpuBuf>,
+    pub attn_conn: Option<WideConnWeights>,
+    pub gdp: Option<GdpLayerWeights>,
+    pub dsa: Option<DsaLayerWeights>,
+    pub ffn_norm: Option<GpuBuf>,
+    pub ffn_conn: Option<WideConnWeights>,
+    pub dense: Option<DenseFfnWeights>,
+    pub moe: Option<MoeFfnWeights>,
+}
+
+pub struct LoadedWeights {
+    pub cfg: ModelConfig,
+    pub tok_embeddings: GpuBuf,
+    pub output_weight: GpuBuf,
+    pub final_norm: GpuBuf,
+    pub readout_logit_f32: GpuBuf,
+    pub blocks: Vec<BlockWeights>,
+    pub total_vram_bytes: u64,
+}
+
+struct TensorLoc {
+    shard: String,
+    start: usize,
+    end: usize,
+    shape: Vec<usize>,
+}
+
+struct ShardCache {
+    maps: HashMap<String, Mmap>,
+    locs: HashMap<String, TensorLoc>,
+}
+
+impl ShardCache {
+    fn open_all(model_dir: &Path, idx: &CheckpointIndex) -> Result<Self, String> {
+        let mut names: Vec<String> = idx.weight_map.values().cloned().collect();
+        names.sort();
+        names.dedup();
+        let mut maps = HashMap::new();
+        let mut locs = HashMap::with_capacity(idx.weight_map.len());
+        for name in names {
+            let path = model_dir.join(&name);
+            let f = File::open(&path).map_err(|e| format!("open {name}: {e}"))?;
+            // SAFETY: Read-only safetensors shards never modified during inference.
+            let mmap = unsafe { Mmap::map(&f).map_err(|e| format!("mmap {name}: {e}"))? };
+            // Parse safetensors header ONCE per shard (instead of 60,861 times!).
+            let base_ptr = mmap.as_ptr() as usize;
+            let st = SafeTensors::deserialize(&mmap[..])
+                .map_err(|e| format!("safetensors deserialize {name}: {e}"))?;
+            for (tname, view) in st.tensors() {
+                let ptr = view.data().as_ptr() as usize;
+                let start = ptr - base_ptr;
+                let end = start + view.data().len();
+                locs.insert(
+                    tname,
+                    TensorLoc {
+                        shard: name.clone(),
+                        start,
+                        end,
+                        shape: view.shape().to_vec(),
+                    },
+                );
+            }
+            maps.insert(name, mmap);
+        }
+        Ok(Self { maps, locs })
+    }
+
+    fn tensor_bytes<'a>(
+        &'a self,
+        _idx: &CheckpointIndex,
+        key: &str,
+    ) -> Result<(&'a [u8], Vec<usize>), String> {
+        let loc = self
+            .locs
+            .get(key)
+            .ok_or_else(|| format!("missing tensor in shard headers: {key}"))?;
+        let mmap = self
+            .maps
+            .get(&loc.shard)
+            .ok_or_else(|| format!("missing shard mmap: {}", loc.shard))?;
+        Ok((&mmap[loc.start..loc.end], loc.shape.clone()))
+    }
+}
+
+fn upload_raw(
+    drv: &CudaDriver,
+    stream: CuStream,
+    cache: &ShardCache,
+    idx: &CheckpointIndex,
+    key: &str,
+    total_vram: &mut u64,
+) -> Result<GpuBuf, String> {
+    let (data, _shape) = cache.tensor_bytes(idx, key)?;
+    let buf = drv.alloc(data.len())?;
+    drv.htod(buf.ptr, data, stream)?;
+    *total_vram += buf.bytes as u64;
+    Ok(buf)
+}
+
+fn upload_bf16_as_f32(
+    drv: &CudaDriver,
+    k: &AikoKernels,
+    stream: CuStream,
+    cache: &ShardCache,
+    idx: &CheckpointIndex,
+    key: &str,
+    total_vram: &mut u64,
+) -> Result<GpuBuf, String> {
+    let (data, _shape) = cache.tensor_bytes(idx, key)?;
+    let n = (data.len() / 2) as i64;
+    let tmp = drv.alloc(data.len())?;
+    drv.htod(tmp.ptr, data, stream)?;
+    let out = drv.alloc((n as usize) * 4)?;
+    k.check("bf16_to_f32", unsafe {
+        (k.bf16_to_f32)(out.ptr, tmp.ptr, n, stream)
+    })?;
+    drv.sync_stream(stream)?;
+    *total_vram += out.bytes as u64;
+    Ok(out)
+}
+
+fn load_mxfp8_linear(
+    drv: &CudaDriver,
+    k: &AikoKernels,
+    stream: CuStream,
+    cache: &ShardCache,
+    idx: &CheckpointIndex,
+    prefix: &str,
+    total_vram: &mut u64,
+) -> Result<MxFp8Linear, String> {
+    let w_key = format!("{prefix}.weight");
+    let s_key = format!("{prefix}.qscale_weight");
+    let (w_bytes, w_shape) = cache.tensor_bytes(idx, &w_key)?;
+    let (s_bytes, _s_shape) = cache.tensor_bytes(idx, &s_key)?;
+    let n = w_shape[0];
+    let kk = w_shape[1];
+    let num_k_tiles = (kk / 32).div_ceil(4);
+    let n_pad = n.div_ceil(128) * 128;
+    let k_sf_pad = num_k_tiles * 4;
+
+    let tmp_w = drv.alloc(w_bytes.len())?;
+    let tmp_s = drv.alloc(s_bytes.len())?;
+    drv.htod(tmp_w.ptr, w_bytes, stream)?;
+    drv.htod(tmp_s.ptr, s_bytes, stream)?;
+
+    let w_fp8 = drv.alloc(n * kk)?;
+    let w_sf = drv.alloc(n_pad * k_sf_pad)?;
+    drv.memset_zero(w_sf.ptr, w_sf.bytes, stream)?;
+
+    k.check("quantize_weight_with_qscale_mxfp8", unsafe {
+        (k.quantize_weight_with_qscale_mxfp8)(
+            w_fp8.ptr, w_sf.ptr, tmp_w.ptr, tmp_s.ptr, n as i32, kk as i32, stream,
+        )
+    })?;
+    drv.sync_stream(stream)?;
+    *total_vram += (w_fp8.bytes + w_sf.bytes) as u64;
+    Ok(MxFp8Linear {
+        w_fp8,
+        w_sf,
+        n,
+        k: kk,
+    })
+}
+
+fn load_wide_conn(
+    drv: &CudaDriver,
+    k: &AikoKernels,
+    stream: CuStream,
+    cache: &ShardCache,
+    idx: &CheckpointIndex,
+    prefix: &str,
+    total_vram: &mut u64,
+) -> Result<WideConnWeights, String> {
+    Ok(WideConnWeights {
+        read_logit_f32: upload_bf16_as_f32(
+            drv,
+            k,
+            stream,
+            cache,
+            idx,
+            &format!("{prefix}.reader.read_logit"),
+            total_vram,
+        )?,
+        write_logit_f32: upload_bf16_as_f32(
+            drv,
+            k,
+            stream,
+            cache,
+            idx,
+            &format!("{prefix}.writer.write_logit"),
+            total_vram,
+        )?,
+        retention_logit_f32: upload_bf16_as_f32(
+            drv,
+            k,
+            stream,
+            cache,
+            idx,
+            &format!("{prefix}.writer.discount.retention_logit"),
+            total_vram,
+        )?,
+    })
+}
+
+pub fn load_model_weights(
+    model_dir: &Path,
+    drv: Arc<CudaDriver>,
+    k: Arc<AikoKernels>,
+    stream: CuStream,
+) -> Result<(LoadedWeights, Vec<BlockSpec>), String> {
+    let (cfg, idx, specs) = ModelConfig::from_model_dir(model_dir)?;
+    let shards = ShardCache::open_all(model_dir, &idx)?;
+    let mut total_vram = 0u64;
+
+    eprintln!(
+        "[aiko-infer] Loading NemoChonk ({} blocks, {} experts/MoE) directly from safetensors -> GPU...",
+        specs.len(),
+        cfg.moe.num_experts
+    );
+
+    let tok_embeddings = upload_raw(
+        &drv,
+        stream,
+        &shards,
+        &idx,
+        "tok_embeddings.weight",
+        &mut total_vram,
+    )?;
+    let output_weight = upload_raw(
+        &drv,
+        stream,
+        &shards,
+        &idx,
+        "output.weight",
+        &mut total_vram,
+    )?;
+    let final_norm = upload_raw(&drv, stream, &shards, &idx, "norm.weight", &mut total_vram)?;
+    let readout_logit_f32 = upload_bf16_as_f32(
+        &drv,
+        &k,
+        stream,
+        &shards,
+        &idx,
+        "wide_residual_readout.read_logit",
+        &mut total_vram,
+    )?;
+
+    let e_cnt = cfg.moe.num_experts;
+    let e_h = cfg.moe.expert_hidden_dim;
+    let e_l = cfg.moe.expert_latent_dim;
+    let w1_eb = e_h * (e_l / 2);
+    let w1_sfb = e_h * (e_l / 32);
+    let w2_eb = e_l * (e_h / 2);
+    let w2_sfb = e_l * (e_h / 32);
+
+    let mut blocks = Vec::with_capacity(specs.len());
+    for (bi, spec) in specs.iter().enumerate() {
+        let lp = format!("layers.{}", spec.ckpt_id);
+        let (attn_norm, attn_conn, gdp, dsa) = match spec.mixer {
+            MixerKind::None => (None, None, None, None),
+            MixerKind::Gdp => {
+                let an = upload_raw(
+                    &drv,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.attention_norm.weight"),
+                    &mut total_vram,
+                )?;
+                let ac = load_wide_conn(
+                    &drv,
+                    &k,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.attention_connection"),
+                    &mut total_vram,
+                )?;
+                let (qc, _) =
+                    shards.tensor_bytes(&idx, &format!("{lp}.attention.q_conv1d.weight"))?;
+                let (kc, _) =
+                    shards.tensor_bytes(&idx, &format!("{lp}.attention.k_conv1d.weight"))?;
+                let (vc, _) =
+                    shards.tensor_bytes(&idx, &format!("{lp}.attention.v_conv1d.weight"))?;
+                let conv_w = drv.alloc(qc.len() + kc.len() + vc.len())?;
+                drv.htod(conv_w.ptr, qc, stream)?;
+                drv.htod(conv_w.ptr + qc.len() as u64, kc, stream)?;
+                drv.htod(conv_w.ptr + (qc.len() + kc.len()) as u64, vc, stream)?;
+                total_vram += conv_w.bytes as u64;
+                let gw = GdpLayerWeights {
+                    wq: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.wq.weight"),
+                        &mut total_vram,
+                    )?,
+                    wk: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.wk.weight"),
+                        &mut total_vram,
+                    )?,
+                    wv: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.wv.weight"),
+                        &mut total_vram,
+                    )?,
+                    wo_gate: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.wo_gate.weight"),
+                        &mut total_vram,
+                    )?,
+                    w_beta: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.w_beta.weight"),
+                        &mut total_vram,
+                    )?,
+                    w_decay: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.w_decay.weight"),
+                        &mut total_vram,
+                    )?,
+                    wo: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.wo.weight"),
+                        &mut total_vram,
+                    )?,
+                    conv_w,
+                    a_log_f32: upload_bf16_as_f32(
+                        &drv,
+                        &k,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.decay.A_log"),
+                        &mut total_vram,
+                    )?,
+                    dt_bias_f32: upload_bf16_as_f32(
+                        &drv,
+                        &k,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.decay.dt_bias"),
+                        &mut total_vram,
+                    )?,
+                    o_norm: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.o_norm.weight"),
+                        &mut total_vram,
+                    )?,
+                };
+                (Some(an), Some(ac), Some(gw), None)
+            }
+            MixerKind::Dsa => {
+                let an = upload_raw(
+                    &drv,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.attention_norm.weight"),
+                    &mut total_vram,
+                )?;
+                let ac = load_wide_conn(
+                    &drv,
+                    &k,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.attention_connection"),
+                    &mut total_vram,
+                )?;
+                let dw = DsaLayerWeights {
+                    wq: load_mxfp8_linear(
+                        &drv,
+                        &k,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.wq"),
+                        &mut total_vram,
+                    )?,
+                    wk: load_mxfp8_linear(
+                        &drv,
+                        &k,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.wk"),
+                        &mut total_vram,
+                    )?,
+                    wv: load_mxfp8_linear(
+                        &drv,
+                        &k,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.wv"),
+                        &mut total_vram,
+                    )?,
+                    wo: load_mxfp8_linear(
+                        &drv,
+                        &k,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.wo"),
+                        &mut total_vram,
+                    )?,
+                };
+                (Some(an), Some(ac), None, Some(dw))
+            }
+        };
+
+        let (ffn_norm, ffn_conn, dense, moe) = match spec.ffn {
+            FfnKind::None => (None, None, None, None),
+            FfnKind::Dense => {
+                let fnm = upload_raw(
+                    &drv,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.ffn_norm.weight"),
+                    &mut total_vram,
+                )?;
+                let fc = load_wide_conn(
+                    &drv,
+                    &k,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.ffn_connection"),
+                    &mut total_vram,
+                )?;
+                let df = DenseFfnWeights {
+                    w1: load_mxfp8_linear(
+                        &drv,
+                        &k,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.ffn.ffn.w1"),
+                        &mut total_vram,
+                    )?,
+                    w2: load_mxfp8_linear(
+                        &drv,
+                        &k,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.ffn.ffn.w2"),
+                        &mut total_vram,
+                    )?,
+                };
+                (Some(fnm), Some(fc), Some(df), None)
+            }
+            FfnKind::Moe => {
+                let fnm = upload_raw(
+                    &drv,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.ffn_norm.weight"),
+                    &mut total_vram,
+                )?;
+                let fc = load_wide_conn(
+                    &drv,
+                    &k,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.ffn_connection"),
+                    &mut total_vram,
+                )?;
+                let ew1 = drv.alloc(e_cnt * w1_eb)?;
+                let ew1_sf = drv.alloc(e_cnt * w1_sfb)?;
+                let ew2 = drv.alloc(e_cnt * w2_eb)?;
+                let ew2_sf = drv.alloc(e_cnt * w2_sfb)?;
+                for e in 0..e_cnt {
+                    let (b1, _) =
+                        shards.tensor_bytes(&idx, &format!("{lp}.experts.{e}.w1.weight"))?;
+                    let (s1, _) =
+                        shards.tensor_bytes(&idx, &format!("{lp}.experts.{e}.w1.weight_scale"))?;
+                    let (b2, _) =
+                        shards.tensor_bytes(&idx, &format!("{lp}.experts.{e}.w2.weight"))?;
+                    let (s2, _) =
+                        shards.tensor_bytes(&idx, &format!("{lp}.experts.{e}.w2.weight_scale"))?;
+                    drv.htod(ew1.ptr + (e * w1_eb) as u64, b1, stream)?;
+                    drv.htod(ew1_sf.ptr + (e * w1_sfb) as u64, s1, stream)?;
+                    drv.htod(ew2.ptr + (e * w2_eb) as u64, b2, stream)?;
+                    drv.htod(ew2_sf.ptr + (e * w2_sfb) as u64, s2, stream)?;
+                }
+                drv.sync_stream(stream)?;
+                total_vram += (ew1.bytes + ew1_sf.bytes + ew2.bytes + ew2_sf.bytes) as u64;
+
+                let mw = MoeFfnWeights {
+                    shortcut_read_logit_f32: upload_bf16_as_f32(
+                        &drv,
+                        &k,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.shortcut_moe_reader.read_logit"),
+                        &mut total_vram,
+                    )?,
+                    shortcut_pre_norm: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.shortcut_moe_pre_norm.weight"),
+                        &mut total_vram,
+                    )?,
+                    gate_bf16: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.gate.weight"),
+                        &mut total_vram,
+                    )?,
+                    router_biases_f32: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.router_biases"),
+                        &mut total_vram,
+                    )?,
+                    down_proj: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.routed_expert_down_proj.weight"),
+                        &mut total_vram,
+                    )?,
+                    routed_norm: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.routed_expert_norm.weight"),
+                        &mut total_vram,
+                    )?,
+                    up_proj: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.routed_expert_up_proj.weight"),
+                        &mut total_vram,
+                    )?,
+                    experts_w1_fp4: ew1,
+                    experts_w1_sf: ew1_sf,
+                    experts_w2_fp4: ew2,
+                    experts_w2_sf: ew2_sf,
+                    shared_w1: load_mxfp8_linear(
+                        &drv,
+                        &k,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.shared_experts.w1"),
+                        &mut total_vram,
+                    )?,
+                    shared_w2: load_mxfp8_linear(
+                        &drv,
+                        &k,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.shared_experts.w2"),
+                        &mut total_vram,
+                    )?,
+                };
+                (Some(fnm), Some(fc), None, Some(mw))
+            }
+        };
+
+        blocks.push(BlockWeights {
+            spec: spec.clone(),
+            attn_norm,
+            attn_conn,
+            gdp,
+            dsa,
+            ffn_norm,
+            ffn_conn,
+            dense,
+            moe,
+        });
+
+        if (bi + 1) % 8 == 0 || bi + 1 == specs.len() {
+            eprintln!(
+                "[aiko-infer]   loaded {}/{} blocks ({:.2} GiB VRAM)",
+                bi + 1,
+                specs.len(),
+                total_vram as f64 / (1024.0_f64).powi(3)
+            );
+        }
+    }
+
+    Ok((
+        LoadedWeights {
+            cfg,
+            tok_embeddings,
+            output_weight,
+            final_norm,
+            readout_logit_f32,
+            blocks,
+            total_vram_bytes: total_vram,
+        },
+        specs,
+    ))
+}

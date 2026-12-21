@@ -1,16 +1,22 @@
-//! Native Rust low-latency OpenAI/Anthropic HTTP/1.1 + SSE serving frontend
-//! for `vllm-win-sm120` on Windows SM120a (RTX PRO 6000 / RTX 5080).
+//! Zero-shim native Rust HTTP/1.1 + SSE serving frontend and Aiko Super Inference Engine
+//! dashboard (`vllm-rust-serve`).
 //!
-//! Features:
-//! - Persistent pooled HTTP/1.1 keep-alive transport with `TCP_NODELAY`
-//! - Zero-copy streaming SSE chunk forwarding (no token-burst buffering)
-//! - Live Rust `D3DKMT` WDDM Dedicated/Shared VRAM + GPU VA + NVML overclock
-//!   telemetry at `GET /v1/rust/status`
-//! - Optional integrated GPU engine supervisor (`--launch-python`, `--launch-script`)
+//! Modes:
+//! - `--mode proxy` (default): Zero-buffer SSE reverse proxy + native Rust dashboard,
+//!   telemetry, Prometheus metrics scraping, and request monitor in front of a GPU backend
+//!   (default backend `127.0.0.1:8107`, never touching port `8106`).
+//! - `--mode native`: Hooks directly into the pure-Rust `aiko-infer` engine (Phase D).
 
+mod dashboard;
+mod telemetry;
+
+use aiko_engine_core::sampler::SamplingParams;
+use aiko_engine_core::tekken::ChatMessage;
+use aiko_infer::AikoNativeEngine;
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Empty, Full};
-use hyper::body::Incoming;
+use dashboard::{parse_prometheus_bench_metrics, AikoDashboard};
+use http_body_util::{combinators::BoxBody, BodyExt, Empty, Full, StreamBody};
+use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
@@ -20,11 +26,16 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 use vllm_cuda_rt::{query_nvml_clocks, query_wddm_memory};
 
 type RespBody = BoxBody<Bytes, hyper::Error>;
@@ -87,13 +98,16 @@ struct AppState {
     backend_host: String,
     backend_port: u16,
     gpu_index: i32,
-    client: Client<HttpConnector, Incoming>,
+    client: Client<HttpConnector, BoxBody<Bytes, hyper::Error>>,
     metrics: Metrics,
+    dash: Arc<AikoDashboard>,
+    native_engine: Option<Arc<AikoNativeEngine>>,
 }
 
 #[derive(Serialize)]
 struct RustStatusResponse {
     server: &'static str,
+    mode: String,
     uptime_secs: f64,
     backend: String,
     total_requests: u64,
@@ -131,22 +145,37 @@ struct NvmlJson {
     mem_offset_mhz: i32,
 }
 
-fn full_json(status: StatusCode, body: String) -> Response<RespBody> {
+fn full_bytes(
+    status: StatusCode,
+    bytes: Vec<u8>,
+    content_type: &'static str,
+    cache: Option<&'static str>,
+) -> Response<RespBody> {
     let mut resp = Response::new(
-        Full::new(Bytes::from(body))
+        Full::new(Bytes::from(bytes))
             .map_err(|never| match never {})
             .boxed(),
     );
     *resp.status_mut() = status;
     resp.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
-        hyper::header::HeaderValue::from_static("application/json"),
+        hyper::header::HeaderValue::from_static(content_type),
     );
+    if let Some(cc) = cache {
+        resp.headers_mut().insert(
+            hyper::header::CACHE_CONTROL,
+            hyper::header::HeaderValue::from_static(cc),
+        );
+    }
     resp.headers_mut().insert(
         "x-served-by",
         hyper::header::HeaderValue::from_static("vllm-rust-serve"),
     );
     resp
+}
+
+fn full_json(status: StatusCode, body: String) -> Response<RespBody> {
+    full_bytes(status, body.into_bytes(), "application/json", None)
 }
 
 fn empty_resp(status: StatusCode) -> Response<RespBody> {
@@ -159,6 +188,82 @@ fn empty_resp(status: StatusCode) -> Response<RespBody> {
     resp
 }
 
+fn sse_stream_resp(rx: mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>) -> Response<RespBody> {
+    let body = StreamBody::new(ReceiverStream::new(rx)).boxed();
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("text/event-stream"),
+    );
+    resp.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        hyper::header::HeaderValue::from_static("no-cache"),
+    );
+    resp.headers_mut().insert(
+        "x-accel-buffering",
+        hyper::header::HeaderValue::from_static("no"),
+    );
+    resp.headers_mut().insert(
+        "x-served-by",
+        hyper::header::HeaderValue::from_static("vllm-rust-serve"),
+    );
+    resp
+}
+
+/// Zero-buffer streaming body wrapper that taps SSE chunks for live dashboard stats.
+struct TapBody {
+    inner: Incoming,
+    dash: Arc<AikoDashboard>,
+    req_id: String,
+    status: u16,
+    finished: bool,
+}
+
+impl Body for TapBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    self.dash.feed_sse_chunk(&self.req_id, data);
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                if !self.finished {
+                    self.finished = true;
+                    self.dash
+                        .finish_request(&self.req_id, self.status, Some(e.to_string()));
+                }
+                Poll::Ready(Some(Err(e)))
+            }
+            Poll::Ready(None) => {
+                if !self.finished {
+                    self.finished = true;
+                    self.dash.finish_request(&self.req_id, self.status, None);
+                }
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for TapBody {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.dash.finish_request(&self.req_id, self.status, None);
+        }
+    }
+}
+
 struct ActiveGuard<'a>(&'a AtomicU64);
 
 impl Drop for ActiveGuard<'_> {
@@ -167,19 +272,33 @@ impl Drop for ActiveGuard<'_> {
     }
 }
 
+fn query_param(uri: &Uri, key: &str) -> Option<String> {
+    let q = uri.query()?;
+    for pair in q.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        if k == key {
+            return Some(v.replace("%20", " ").replace("%2F", "/"));
+        }
+    }
+    None
+}
+
 async fn handle_request(
     req: Request<Incoming>,
     state: Arc<AppState>,
 ) -> Result<Response<RespBody>, hyper::Error> {
-    let path = req.uri().path();
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
 
-    if req.method() == Method::GET && (path == "/v1/rust/status" || path == "/rust/status") {
+    // Native Rust status endpoint
+    if method == Method::GET && (path == "/v1/rust/status" || path == "/rust/status") {
         let w = query_wddm_memory(state.gpu_index);
         let n = query_nvml_clocks(state.gpu_index.max(0) as u32);
         let (last, p50, p95) = state.metrics.ttft_stats();
         let gib = (1024.0_f64).powi(3);
         let payload = RustStatusResponse {
-            server: "vllm-rust-serve/0.1.0",
+            server: "vllm-rust-serve/0.2.0",
+            mode: state.dash.engine_mode.clone(),
             uptime_secs: state.metrics.started_at.elapsed().as_secs_f64(),
             backend: format!("http://{}:{}", state.backend_host, state.backend_port),
             total_requests: state.metrics.total_requests.load(Ordering::Relaxed),
@@ -214,6 +333,415 @@ async fn handle_request(
         return Ok(full_json(StatusCode::OK, json));
     }
 
+    // Native Rust Aiko Dashboard routes (ZERO Python shim!)
+    if method == Method::GET {
+        if path == "/" || path == "/api-monitor" {
+            if let Some((bytes, mime)) = state
+                .dash
+                .safe_static_file(&state.dash.web_dir, "index.html")
+            {
+                return Ok(full_bytes(StatusCode::OK, bytes, mime, Some("no-cache")));
+            }
+            return Ok(full_json(
+                StatusCode::NOT_FOUND,
+                r#"{"error":{"message":"web/index.html not found; pass --web-dir"}}"#.into(),
+            ));
+        }
+        if let Some(rel) = path.strip_prefix("/web/") {
+            if let Some((bytes, mime)) = state.dash.safe_static_file(&state.dash.web_dir, rel) {
+                return Ok(full_bytes(StatusCode::OK, bytes, mime, None));
+            }
+            return Ok(full_json(
+                StatusCode::NOT_FOUND,
+                r#"{"error":{"message":"asset not found"}}"#.into(),
+            ));
+        }
+        if let Some(rel) = path.strip_prefix("/fonts/") {
+            let fdir = state.dash.web_dir.join("fonts");
+            if let Some((bytes, mime)) = state.dash.safe_static_file(&fdir, rel) {
+                return Ok(full_bytes(
+                    StatusCode::OK,
+                    bytes,
+                    mime,
+                    Some("public, max-age=86400"),
+                ));
+            }
+            return Ok(full_json(
+                StatusCode::NOT_FOUND,
+                r#"{"error":{"message":"font not found"}}"#.into(),
+            ));
+        }
+        match path.as_str() {
+            "/status" => {
+                return Ok(full_json(
+                    StatusCode::OK,
+                    state.dash.snapshot_json().to_string(),
+                ))
+            }
+            "/props" => {
+                return Ok(full_json(
+                    StatusCode::OK,
+                    state.dash.props_json().to_string(),
+                ))
+            }
+            "/api/state/stream" => {
+                let (tx, rx) = mpsc::channel(16);
+                let dash = Arc::clone(&state.dash);
+                let mut b_rx = dash.state_tx.subscribe();
+                tokio::spawn(async move {
+                    let init = format!("event: state\ndata: {}\n\n", dash.snapshot_json());
+                    if tx.send(Ok(Frame::data(Bytes::from(init)))).await.is_err() {
+                        return;
+                    }
+                    loop {
+                        match tokio::time::timeout(Duration::from_secs(10), b_rx.recv()).await {
+                            Ok(Ok(payload)) => {
+                                let msg = format!("event: state\ndata: {payload}\n\n");
+                                if tx.send(Ok(Frame::data(Bytes::from(msg)))).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                if tx
+                                    .send(Ok(Frame::data(Bytes::from_static(b": heartbeat\n\n"))))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                                continue
+                            }
+                            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                        }
+                    }
+                });
+                return Ok(sse_stream_resp(rx));
+            }
+            "/api/logs" => {
+                let after = query_param(req.uri(), "after")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let limit = query_param(req.uri(), "limit")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(300);
+                return Ok(full_json(
+                    StatusCode::OK,
+                    state.dash.read_logs_since(after, limit).to_string(),
+                ));
+            }
+            "/api/logs/stream" => {
+                let mut cur_after =
+                    query_param(req.uri(), "after").and_then(|s| s.parse::<u64>().ok());
+                let limit = query_param(req.uri(), "limit")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(300);
+                let mut cur_inst = query_param(req.uri(), "instance");
+                let (tx, rx) = mpsc::channel(16);
+                let dash = Arc::clone(&state.dash);
+                tokio::spawn(async move {
+                    let mut first = true;
+                    let mut last_hb = Instant::now();
+                    loop {
+                        let data = dash.read_logs_snapshot(cur_after, limit, cur_inst.as_deref());
+                        let has_lines = data
+                            .get("lines")
+                            .and_then(|x| x.as_array())
+                            .is_some_and(|a| !a.is_empty());
+                        let is_reset = data.get("reset").and_then(|x| x.as_bool()).unwrap_or(false);
+                        if first || has_lines || is_reset {
+                            let msg = format!("event: logs\ndata: {data}\n\n");
+                            if tx.send(Ok(Frame::data(Bytes::from(msg)))).await.is_err() {
+                                break;
+                            }
+                            cur_after = data.get("next").and_then(|x| x.as_u64());
+                            cur_inst = data
+                                .get("instance_id")
+                                .and_then(|x| x.as_str())
+                                .map(|s| s.to_string());
+                            first = false;
+                            last_hb = Instant::now();
+                        } else if last_hb.elapsed() >= Duration::from_secs(10) {
+                            if tx
+                                .send(Ok(Frame::data(Bytes::from_static(b": heartbeat\n\n"))))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            last_hb = Instant::now();
+                        }
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                });
+                return Ok(sse_stream_resp(rx));
+            }
+            "/api/monitor" => {
+                let id = query_param(req.uri(), "id");
+                return match state.dash.monitor_json(id.as_deref()) {
+                    Some(v) => Ok(full_json(StatusCode::OK, v.to_string())),
+                    None => Ok(full_json(
+                        StatusCode::NOT_FOUND,
+                        r#"{"error":{"message":"request not found"}}"#.into(),
+                    )),
+                };
+            }
+            "/api/aiko/config" | "/api/salty/config" => {
+                return Ok(full_json(
+                    StatusCode::OK,
+                    state.dash.config_json().to_string(),
+                ));
+            }
+            "/api/bench/metrics" => {
+                let bm = state.dash.get_bench_metrics();
+                return Ok(full_json(
+                    StatusCode::OK,
+                    serde_json::to_string(&bm).unwrap_or_else(|_| "{}".into()),
+                ));
+            }
+            "/api/aiko/ssd-budget" => {
+                return Ok(full_json(
+                    StatusCode::OK,
+                    state.dash.ssd_budget_json().to_string(),
+                ));
+            }
+            "/api/docs/search" => {
+                let q = query_param(req.uri(), "q").unwrap_or_default();
+                return Ok(full_json(
+                    StatusCode::OK,
+                    state.dash.search_docs(&q).to_string(),
+                ));
+            }
+            "/api/docs/read" => {
+                let p = query_param(req.uri(), "path").unwrap_or_default();
+                return Ok(full_json(
+                    StatusCode::OK,
+                    state.dash.read_doc(&p).to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if method == Method::POST {
+        match path.as_str() {
+            "/api/monitor/clear" => {
+                return Ok(full_json(
+                    StatusCode::OK,
+                    state.dash.monitor_clear().to_string(),
+                ));
+            }
+            "/api/totals-reset" => {
+                return Ok(full_json(
+                    StatusCode::OK,
+                    state.dash.reset_totals().to_string(),
+                ));
+            }
+            "/api/pricing" => {
+                let collected = req.into_body().collect().await?.to_bytes();
+                let val: serde_json::Value = serde_json::from_slice(&collected).unwrap_or_default();
+                return Ok(full_json(
+                    StatusCode::OK,
+                    state.dash.update_pricing(&val).to_string(),
+                ));
+            }
+            "/v1/load" => {
+                return Ok(full_json(
+                    StatusCode::OK,
+                    r#"{"ok":true,"message":"Model is already loaded."}"#.into(),
+                ));
+            }
+            "/v1/unload" => {
+                return Ok(full_json(
+                    StatusCode::BAD_REQUEST,
+                    r#"{"error":{"message":"Dynamic unload is not supported in single-model mode."}}"#.into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    // Native zero-Python inference endpoints when `--mode native` is active!
+    if let Some(ref eng) = state.native_engine {
+        if method == Method::GET && path == "/health" {
+            return Ok(empty_resp(StatusCode::OK));
+        }
+        if method == Method::GET && path == "/v1/models" {
+            let body = serde_json::json!({
+                "object": "list",
+                "data": [{
+                    "id": eng.model_name,
+                    "object": "model",
+                    "owned_by": "aiko-super-inference-engine-rust"
+                }]
+            })
+            .to_string();
+            return Ok(full_json(StatusCode::OK, body));
+        }
+        if method == Method::POST && (path == "/v1/completions" || path == "/v1/chat/completions") {
+            let is_chat = path == "/v1/chat/completions";
+            let raw = req.into_body().collect().await?.to_bytes();
+            let req_json: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+            let rid = state.dash.begin_request(&path, &req_json);
+            let stream = req_json
+                .get("stream")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let max_tokens = req_json
+                .get("max_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(256) as usize;
+            let temperature = req_json
+                .get("temperature")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(1.0) as f32;
+            let top_p = req_json
+                .get("top_p")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(1.0) as f32;
+            let min_p = req_json
+                .get("min_p")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.005) as f32;
+            let seed = req_json.get("seed").and_then(|x| x.as_u64());
+            let sp = SamplingParams {
+                temperature,
+                top_p,
+                top_k: 0,
+                min_p,
+                max_tokens,
+                seed,
+                stop: Vec::new(),
+            };
+            let prompt_tokens = if is_chat {
+                let msgs: Vec<ChatMessage> = req_json
+                    .get("messages")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|m| ChatMessage {
+                                role: m
+                                    .get("role")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("user")
+                                    .to_string(),
+                                content: m
+                                    .get("content")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                eng.encode_chat(&msgs)
+            } else {
+                let p = req_json
+                    .get("prompt")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                eng.tokenizer.encode(p, true, false)
+            };
+            let model_id = eng.model_name.clone();
+            let eng_c = Arc::clone(eng);
+            let dash_c = Arc::clone(&state.dash);
+            let rid_c = rid.clone();
+
+            if stream {
+                let (tx, rx) = mpsc::channel(32);
+                tokio::task::spawn_blocking(move || {
+                    let res = eng_c.generate_text(prompt_tokens, &sp, |chunk| {
+                        let ev = if is_chat {
+                            serde_json::json!({
+                                "id": rid_c,
+                                "object": "chat.completion.chunk",
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": { "content": chunk.text },
+                                    "finish_reason": chunk.finish_reason,
+                                }]
+                            })
+                        } else {
+                            serde_json::json!({
+                                "id": rid_c,
+                                "object": "text_completion",
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "text": chunk.text,
+                                    "finish_reason": chunk.finish_reason,
+                                }]
+                            })
+                        };
+                        let line = format!("data: {ev}\n\n");
+                        dash_c.feed_sse_chunk(&rid_c, line.as_bytes());
+                        tx.blocking_send(Ok(Frame::data(Bytes::from(line)))).is_ok()
+                    });
+                    let _ =
+                        tx.blocking_send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
+                    match res {
+                        Ok(_) => dash_c.finish_request(&rid_c, 200, None),
+                        Err(e) => dash_c.finish_request(&rid_c, 500, Some(e)),
+                    }
+                });
+                return Ok(sse_stream_resp(rx));
+            }
+            let out = tokio::task::spawn_blocking(move || {
+                eng_c.generate_text(prompt_tokens, &sp, |_| true)
+            })
+            .await;
+            return match out {
+                Ok(Ok((text, pt, ct))) => {
+                    state.dash.finish_request(&rid, 200, None);
+                    let resp_json = if is_chat {
+                        serde_json::json!({
+                            "id": rid,
+                            "object": "chat.completion",
+                            "model": model_id,
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": text },
+                                "finish_reason": "stop",
+                            }],
+                            "usage": { "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "id": rid,
+                            "object": "text_completion",
+                            "model": model_id,
+                            "choices": [{
+                                "index": 0,
+                                "text": text,
+                                "finish_reason": "stop",
+                            }],
+                            "usage": { "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct }
+                        })
+                    };
+                    Ok(full_json(StatusCode::OK, resp_json.to_string()))
+                }
+                Ok(Err(e)) => {
+                    state.dash.finish_request(&rid, 500, Some(e.clone()));
+                    Ok(full_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({"error": {"message": e}}).to_string(),
+                    ))
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    state.dash.finish_request(&rid, 500, Some(msg.clone()));
+                    Ok(full_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({"error": {"message": msg}}).to_string(),
+                    ))
+                }
+            };
+        }
+    }
+
+    // Reverse proxy everything else (inference endpoints, /health, /v1/models, /metrics, etc.)
     let is_inference = path.starts_with("/v1/chat/completions")
         || path.starts_with("/v1/completions")
         || path.starts_with("/v1/messages")
@@ -244,15 +772,32 @@ async fn handle_request(
         }
     };
 
-    let (mut parts, body) = req.into_parts();
+    let (mut parts, incoming_body) = req.into_parts();
     parts.uri = uri;
     parts.headers.remove(hyper::header::HOST);
-    let upstream_req = Request::from_parts(parts, body);
 
+    let (tap_req_id, upstream_body): (Option<String>, RespBody) = if is_inference {
+        let bytes = incoming_body.collect().await?.to_bytes();
+        let req_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let rid = state.dash.begin_request(&path, &req_json);
+        let b = Full::new(bytes).map_err(|never| match never {}).boxed();
+        (Some(rid), b)
+    } else {
+        (None, incoming_body.boxed())
+    };
+
+    let upstream_req = Request::from_parts(parts, upstream_body);
     let resp = match state.client.request(upstream_req).await {
         Ok(r) => r,
         Err(e) => {
             state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+            if let Some(ref rid) = tap_req_id {
+                state.dash.finish_request(
+                    rid,
+                    StatusCode::BAD_GATEWAY.as_u16(),
+                    Some(e.to_string()),
+                );
+            }
             let msg = serde_json::json!({
                 "error": {
                     "message": format!("Rust frontend backend error: {e}"),
@@ -275,27 +820,82 @@ async fn handle_request(
         "x-served-by",
         hyper::header::HeaderValue::from_static("vllm-rust-serve"),
     );
-    Ok(Response::from_parts(resp_parts, resp_body.boxed()))
+
+    if let Some(rid) = tap_req_id {
+        let status_u16 = resp_parts.status.as_u16();
+        let tapped = TapBody {
+            inner: resp_body,
+            dash: Arc::clone(&state.dash),
+            req_id: rid,
+            status: status_u16,
+            finished: false,
+        };
+        Ok(Response::from_parts(resp_parts, tapped.boxed()))
+    } else {
+        Ok(Response::from_parts(resp_parts, resp_body.boxed()))
+    }
 }
 
 struct CliConfig {
+    mode: String,
     host: String,
     port: u16,
     backend_host: String,
     backend_port: u16,
     gpu_index: i32,
+    model_name: String,
+    max_context: u64,
+    max_slots: u64,
+    web_dir: PathBuf,
+    docs_dir: Option<PathBuf>,
+    ssd_report: Option<PathBuf>,
+    model_dir: Option<PathBuf>,
+    kernels_dll: Option<PathBuf>,
     launch_python: Option<String>,
     launch_script: Option<String>,
     extra_backend_args: Vec<String>,
 }
 
+fn print_help() {
+    println!(
+        "vllm-rust-serve 0.2.0 — Native Rust Aiko Super Inference Engine server & dashboard\n\
+         Options:\n  \
+           --mode proxy|native       Serving mode (default: proxy)\n  \
+           --host ADDR               Bind host (default: 0.0.0.0)\n  \
+           --port PORT               Listen port (default: 8105)\n  \
+           --backend-host ADDR       Upstream GPU backend host (default: 127.0.0.1)\n  \
+           --backend-port PORT       Upstream GPU backend port (default: 8107)\n  \
+           --gpu INDEX               GPU index for WDDM/NVML status (default: 0)\n  \
+           --model-name NAME         Served model name (default: NemoChonk-Nano-95B-A7B-Preview)\n  \
+           --max-context N           Context length shown in dashboard (default: 1048576)\n  \
+           --max-slots N             Concurrency slots shown in dashboard (default: 64)\n  \
+           --web-dir PATH            Path to aiko_dashboard/web static assets\n  \
+           --docs-dir PATH           Repo root for /api/docs/search & read\n  \
+           --ssd-report PATH         Path to ssd_expert_limit_report.json\n  \
+           --model-dir PATH          Checkpoint dir for zero-Python --mode native\n  \
+           --kernels-dll PATH        Path to aiko_kernels.dll (default: beside exe)\n  \
+           --launch-python PATH      Optional backend Python executable\n  \
+           --launch-script PATH      Optional backend launcher script\n  \
+           --help                    Print this help and exit"
+    );
+}
+
 fn parse_args() -> CliConfig {
     let mut cfg = CliConfig {
-        host: "127.0.0.1".to_string(),
+        mode: "proxy".to_string(),
+        host: "0.0.0.0".to_string(),
         port: 8105,
         backend_host: "127.0.0.1".to_string(),
         backend_port: 8107,
         gpu_index: 0,
+        model_name: "NemoChonk-Nano-95B-A7B-Preview".to_string(),
+        max_context: 1_048_576,
+        max_slots: 64,
+        web_dir: PathBuf::from("vllm/entrypoints/serve/aiko_dashboard/web"),
+        docs_dir: Some(PathBuf::from(".")),
+        ssd_report: None,
+        model_dir: None,
+        kernels_dll: None,
         launch_python: None,
         launch_script: None,
         extra_backend_args: Vec::new(),
@@ -303,6 +903,15 @@ fn parse_args() -> CliConfig {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--help" | "-h" => {
+                print_help();
+                std::process::exit(0);
+            }
+            "--mode" => {
+                if let Some(v) = args.next() {
+                    cfg.mode = v;
+                }
+            }
             "--host" => {
                 if let Some(v) = args.next() {
                     cfg.host = v;
@@ -327,6 +936,38 @@ fn parse_args() -> CliConfig {
                 if let Some(v) = args.next() {
                     cfg.gpu_index = v.parse().expect("invalid --gpu");
                 }
+            }
+            "--model-name" => {
+                if let Some(v) = args.next() {
+                    cfg.model_name = v;
+                }
+            }
+            "--max-context" => {
+                if let Some(v) = args.next() {
+                    cfg.max_context = v.parse().expect("invalid --max-context");
+                }
+            }
+            "--max-slots" => {
+                if let Some(v) = args.next() {
+                    cfg.max_slots = v.parse().expect("invalid --max-slots");
+                }
+            }
+            "--web-dir" => {
+                if let Some(v) = args.next() {
+                    cfg.web_dir = PathBuf::from(v);
+                }
+            }
+            "--docs-dir" => {
+                cfg.docs_dir = args.next().map(PathBuf::from);
+            }
+            "--ssd-report" => {
+                cfg.ssd_report = args.next().map(PathBuf::from);
+            }
+            "--model-dir" => {
+                cfg.model_dir = args.next().map(PathBuf::from);
+            }
+            "--kernels-dll" => {
+                cfg.kernels_dll = args.next().map(PathBuf::from);
             }
             "--launch-python" => {
                 cfg.launch_python = args.next();
@@ -384,11 +1025,78 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     connector.set_keepalive(Some(Duration::from_secs(60)));
     connector.set_connect_timeout(Some(Duration::from_secs(10)));
 
-    let client: Client<HttpConnector, Incoming> = Client::builder(TokioExecutor::new())
-        .pool_idle_timeout(Duration::from_secs(120))
-        .pool_max_idle_per_host(32)
-        .http1_title_case_headers(false)
-        .build(connector);
+    let client: Client<HttpConnector, BoxBody<Bytes, hyper::Error>> =
+        Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(120))
+            .pool_max_idle_per_host(32)
+            .http1_title_case_headers(false)
+            .build(connector);
+
+    let dash = AikoDashboard::new(
+        cfg.model_name.clone(),
+        cfg.max_context,
+        cfg.max_slots,
+        cfg.mode.clone(),
+        cfg.web_dir.clone(),
+        cfg.docs_dir.clone(),
+        cfg.ssd_report.clone(),
+    );
+
+    // Background Prometheus /metrics poller in proxy mode.
+    if cfg.mode == "proxy" {
+        let poll_client = client.clone();
+        let poll_dash = Arc::clone(&dash);
+        let metrics_uri_str = format!("http://{}:{}/metrics", cfg.backend_host, cfg.backend_port);
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                iv.tick().await;
+                let Ok(uri) = metrics_uri_str.parse::<Uri>() else {
+                    continue;
+                };
+                let req = Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .body(Empty::new().map_err(|never| match never {}).boxed());
+                let Ok(req) = req else { continue };
+                if let Ok(resp) = poll_client.request(req).await {
+                    if resp.status().is_success() {
+                        if let Ok(body) = resp.into_body().collect().await {
+                            let raw_bytes = body.to_bytes();
+                            let text = String::from_utf8_lossy(&raw_bytes);
+                            let bm = parse_prometheus_bench_metrics(&text);
+                            poll_dash.update_bench_metrics(bm);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let native_engine = if cfg.mode == "native" {
+        let model_dir = cfg
+            .model_dir
+            .clone()
+            .expect("--mode native requires --model-dir <path>");
+        let dll_path = cfg.kernels_dll.clone().unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("aiko_kernels.dll")))
+                .unwrap_or_else(|| PathBuf::from("aiko_kernels.dll"))
+        });
+        eprintln!(
+            "[vllm-rust-serve] Loading ZERO-PYTHON native engine from {:?} using {:?}",
+            model_dir, dll_path
+        );
+        let eng = AikoNativeEngine::load(&model_dir, &dll_path, cfg.gpu_index, 4096, 2048)?;
+        eprintln!(
+            "[vllm-rust-serve] Native engine READY: {} (vocab={}, ZERO Python)",
+            eng.model_name, eng.vocab_size
+        );
+        Some(eng)
+    } else {
+        None
+    };
 
     let state = Arc::new(AppState {
         backend_host: cfg.backend_host.clone(),
@@ -396,6 +1104,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         gpu_index: cfg.gpu_index,
         client,
         metrics: Metrics::new(),
+        dash,
+        native_engine,
     });
 
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;
@@ -404,10 +1114,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let wddm = query_wddm_memory(cfg.gpu_index);
     let gib = (1024.0_f64).powi(3);
     eprintln!(
-        "[vllm-rust-serve] Listening on http://{} -> backend http://{}:{} | GPU {}: {} MHz core ({:+} MHz), {} MHz mem ({:+} MHz), WDDM local={:.2}/{:.2} GiB, shared={:.3} GiB, VA={}b",
+        "[vllm-rust-serve] mode={} Listening on http://{} -> backend http://{}:{} | web={:?} | GPU {}: {} MHz core ({:+} MHz), {} MHz mem ({:+} MHz), WDDM local={:.2}/{:.2} GiB, shared={:.3} GiB, VA={}b",
+        cfg.mode,
         addr,
         cfg.backend_host,
         cfg.backend_port,
+        cfg.web_dir,
         cfg.gpu_index,
         nvml.graphics_mhz,
         nvml.graphics_offset_mhz,

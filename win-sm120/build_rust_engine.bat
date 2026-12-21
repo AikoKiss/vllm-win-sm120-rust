@@ -10,7 +10,11 @@ set "PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1"
 set "LIB=C:\Users\lenha\AppData\Roaming\uv\python\cpython-3.13.18-windows-x86_64-none\libs;%LIB%"
 set "PATH=%USERPROFILE%\.cargo\bin;%VENV_DIR%\Scripts;%PATH%"
 
-echo === Building unified Rust workspace (release, fat LTO) ===
+echo === Building standalone pure C-ABI aiko_kernels.dll (ZERO LibTorch, ZERO Python) ===
+call "%RUST_REPO%\win-sm120\build_aiko_native_kernels.bat"
+if errorlevel 1 exit /b 1
+
+echo === Building unified Rust workspace (aiko-engine-core, aiko-infer, vllm-rust-serve, aiko-py, vllm-rust-driver, vllm-cuda-rt) ===
 cargo build --manifest-path "%RUST_REPO%\win-sm120\rust-serve\Cargo.toml" --workspace --release
 if errorlevel 1 exit /b 1
 

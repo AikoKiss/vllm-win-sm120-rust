@@ -5,6 +5,7 @@ members = [
     "crates/vllm-rust-serve",
     "crates/vllm-rust-driver",
     "crates/aiko-engine-core",
+    "crates/aiko-infer",
     "crates/aiko-py",
 ]
 

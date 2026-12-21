@@ -191,14 +191,54 @@ In addition, `aiko-py` exports multi-GPU NVML + WDDM D3DKMT telemetry (`nvml_dev
     - Cold Prefill: `~512` **`80.1 ms / 6,745 tok/s`**, `~2048` **`101.5 ms / 19,090`**, `~4096` **`184.1 ms / 20,589`**, `~8192` **`334.6 ms / 22,401 tok/s`**.
   - **Dashboard & API:** `/health`, `/status`, `/props`, `/api/state/stream`, `/api/bench/metrics`, `/api/aiko/ssd-budget` all verified `200 OK` (fixed PyO3 `Vec<u8>` → `list[int]` JSON serialization in `state.py`).
 
+### 10. Zero-Shim Pure-Rust Control Plane, Dashboard & Standalone CUDA Inference (`aiko-infer`)
+
+All three Python shim layers have been ported to pure Rust + standalone C-ABI CUDA (`ZERO` LibTorch, `ZERO` PyTorch, `ZERO` Python in `--mode native`):
+
+| Layer | Crates / Artifacts | Highlights & Verified Parity |
+|---|---|---|
+| **Control Plane** | `aiko-engine-core` (`tekken.rs`, `scheduler.rs`, `sampler.rs`) | Bit-exact Mistral Tekken v15 byte-level BPE + `Utf8TokenDecoder` + v15 chat template (`100%` match vs `mistral_common` across 10 texts & 3 chats), `RustScheduler` (chunked prefill, paged KV prefix cache, preemption, `DynamicMtpController`), lossless `SplitMix64` / `top_p` / `min_p` sampler + speculative rejection verification. **26/26 unit tests PASS.** |
+| **Zero-Shim HTTP / Dashboard / SSE** | `vllm-rust-serve v0.2.0` (`dashboard.rs`, `telemetry.rs`, `main.rs`) | Serves the entire Aiko dark/ice-blue/pastel-pink dashboard directly from Rust with 1 Hz multi-GPU NVML + WDDM + `sysinfo` telemetry, `RustLogRing`, zero-buffer SSE `TapBody`, Prometheus `/metrics` poller, and `--mode proxy` / `--mode native`. All 11 endpoints `200 OK`. |
+| **Standalone C-ABI CUDA Kernels** | `csrc/aiko_native/aiko_kernels.{h,cu}` → `aiko_kernels.dll` | Built via `win-sm120/build_aiko_native_kernels.bat` (`sm_120a, sm_89, sm_86`). `dumpbin /dependents` confirms **zero LibTorch/Python dependencies** (only `cublasLt64_13.dll`, `KERNEL32.dll`, CRT). Parity verified: `aiko_gemv_bf16` FP32 `cos=1.000000` (`max_diff=0.000001`), `aiko_gemv_mxfp8` (real `layers.12.attention.wq`) `cos=0.999637`, `aiko_sparse_mqa_fp8_decode` `cos=1.000000`, `aiko_sigmoid_bias_topk` `40/40` exact. |
+| **Pure-Rust + CUDA Engine** | `crates/aiko-infer` (`config.rs`, `kernels_ffi.rs`, `loader.rs`, `model.rs`, `engine.rs`) | Directly mmaps safetensors shards into GPU VRAM (**`52.80 GiB`**, `12.2 GiB` less than PyTorch's `65.02 GiB`), loads all 44/44 NemoChonk blocks (14,336 MXFP4 experts + MXFP8/BF16 trunk), **zero Python processes on GPU 0**. |
+
+#### Measured Comparison: `--mode native` vs `--mode proxy` (RTX PRO 6000 Blackwell `cuda:0`)
+
+| Mode | Python on GPU 0 | Model VRAM | BS=1 Decode | Prefill | TTFT |
+|---|---|---|---|---|---|
+| **`--mode native`** (eager, single-seq, no CUDA graphs/MTP yet) | **ZERO** | **`52.80 GiB`** (`54.18 GiB` WDDM) | **`96.4–97.7 tok/s`** non-greedy (`T=1.0, top_p=1.0, min_p=0.005`) | **`349.3 tok/s`** (`769` tok) | **`126.4 ms`** |
+| **`--mode proxy`** (zero-Python Rust dashboard/HTTP + CUDA-graph & Dynamic MTP `max_k=5` backend on `:8107`) | Backend only | `65.02 GiB` | **`367.9 tok/s`** avg (peak `446.6`) | **`22,401 tok/s`** (`~8K`) | **`57.0 ms`** |
+
+- **Greedy parity (`--mode native` vs Python reference, `T=0.0, max_tokens=16`):**
+  - `prose`: **16/16 exact match** (`' Paris. It is the largest city in France and one of the most visited cities'`)
+  - `code`: **16/16 exact match** (`' fibonacci(n-1) + fibonacci(n-2)\n\nprint(fib'`)
+  - `json`: **exact prefix match** (`'gamma"]}'`, stopped at EOS token `2`)
+
 ---
 
 ## Quick Start
 
-### Build the Rust Extensions & Binaries
+### Build the Rust Extensions, Standalone Kernels & Binaries
 ```powershell
 .\win-sm120\build_rust_engine.bat
 .\.venv\Scripts\python.exe .\win-sm120\tests\test_rust_core_diff.py
+```
+
+### Launch Zero-Python Standalone Mode (`--mode native`)
+```powershell
+$env:PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4\bin;" + $env:PATH
+.\win-sm120\rust-serve\target\release\vllm-rust-serve.exe `
+  --mode native --host 0.0.0.0 --port 8105 --gpu 0 `
+  --model-dir "D:\Serving\Mistral 5 Nano\NemoChonk-Nano-95B-A7B-Preview" `
+  --kernels-dll ".\win-sm120\rust-serve\target\release\aiko_kernels.dll" `
+  --web-dir ".\vllm\entrypoints\serve\aiko_dashboard\web" `
+  --docs-dir "." `
+  --ssd-report ".\win-sm120\ssd_expert_limit_report.json"
+```
+
+### Launch Max-Speed Mode (`--mode proxy` on `:8105` → MTP backend on `127.0.0.1:8107`)
+```powershell
+.\win-sm120\serve\serve_nemochonk_nano_rust.ps1
 ```
 
 ### Build the Wheel

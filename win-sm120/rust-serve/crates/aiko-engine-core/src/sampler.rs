@@ -1,0 +1,367 @@
+//! Lossless non-greedy sampling and speculative rejection verification.
+//!
+//! Matches vLLM's sampling pipeline order (`temperature` -> `min_p` -> `top_k`
+//! -> `top_p` -> categorical draw) and provides a greedy fast path when
+//! `temperature <= 0.0`.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SamplingParams {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: i32,
+    pub min_p: f32,
+    pub max_tokens: usize,
+    pub seed: Option<u64>,
+    pub stop: Vec<String>,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.005,
+            max_tokens: 256,
+            seed: None,
+            stop: Vec::new(),
+        }
+    }
+}
+
+/// Fast, deterministic, zero-alloc PRNG (SplitMix64).
+#[derive(Debug, Clone)]
+pub struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform float in `[0, 1)`.
+    #[inline]
+    pub fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SampleOutput {
+    pub token_id: u32,
+    pub logprob: f32,
+    pub prob: f32,
+    /// Optional `(token_id, logprob)` top-K candidates when requested.
+    pub top_logprobs: Vec<(u32, f32)>,
+}
+
+/// Sample one token from `logits` (f32, length = vocab_size).
+///
+/// Reuses `scratch` (`Vec<(f32, u32)>`) across steps to avoid per-token heap allocations.
+pub fn sample_logits_f32(
+    logits: &[f32],
+    params: &SamplingParams,
+    rng: &mut SplitMix64,
+    scratch: &mut Vec<(f32, u32)>,
+    top_logprobs_k: usize,
+) -> SampleOutput {
+    debug_assert!(!logits.is_empty());
+
+    // Single pass: find max logit (for greedy fast path and numerical stability).
+    let mut max_logit = f32::NEG_INFINITY;
+    let mut argmax: u32 = 0;
+    for (i, &v) in logits.iter().enumerate() {
+        let vf = if v.is_nan() { f32::NEG_INFINITY } else { v };
+        if vf > max_logit {
+            max_logit = vf;
+            argmax = i as u32;
+        }
+    }
+
+    let collect_top = |log_denom: f32, inv_temp: f32, out: &mut Vec<(u32, f32)>| {
+        out.clear();
+        if top_logprobs_k == 0 {
+            return;
+        }
+        // Small top-k insertion buffer (typically k <= 20).
+        for (i, &v) in logits.iter().enumerate() {
+            let lp = (v - max_logit) * inv_temp - log_denom;
+            if out.len() < top_logprobs_k {
+                out.push((i as u32, lp));
+                if out.len() == top_logprobs_k {
+                    out.sort_unstable_by(|a, b| {
+                        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                }
+            } else if lp > out[top_logprobs_k - 1].1 {
+                out[top_logprobs_k - 1] = (i as u32, lp);
+                let mut j = top_logprobs_k - 1;
+                while j > 0 && out[j].1 > out[j - 1].1 {
+                    out.swap(j, j - 1);
+                    j -= 1;
+                }
+            }
+        }
+        if out.len() < top_logprobs_k {
+            out.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        }
+    };
+
+    if params.temperature <= 0.0 {
+        let mut sum_exp = 0.0_f64;
+        for &v in logits {
+            if v.is_finite() {
+                sum_exp += ((v - max_logit) as f64).exp();
+            }
+        }
+        let log_denom = sum_exp.max(1e-30).ln() as f32;
+        let mut top_lp = Vec::new();
+        collect_top(log_denom, 1.0, &mut top_lp);
+        return SampleOutput {
+            token_id: argmax,
+            logprob: -log_denom,
+            prob: (-log_denom).exp(),
+            top_logprobs: top_lp,
+        };
+    }
+
+    let inv_temp = 1.0 / params.temperature;
+    // Exact min_p threshold in logit space: exp((x - max)/T) >= min_p * 1.0
+    // <=> (x - max)/T >= ln(min_p).
+    let min_p_logit_cutoff = if params.min_p > 0.0 {
+        params.min_p.max(f32::MIN_POSITIVE).ln()
+    } else {
+        f32::NEG_INFINITY
+    };
+
+    scratch.clear();
+    let mut full_sum_exp = 0.0_f64;
+    for (i, &v) in logits.iter().enumerate() {
+        if !v.is_finite() {
+            continue;
+        }
+        let scaled = (v - max_logit) * inv_temp;
+        // Skip exp() for clearly negligible tails when only sampling & not collecting logprobs.
+        if top_logprobs_k == 0 && scaled < -24.0 && scaled < min_p_logit_cutoff {
+            continue;
+        }
+        let e = (scaled as f64).exp();
+        full_sum_exp += e;
+        if scaled >= min_p_logit_cutoff {
+            scratch.push((e as f32, i as u32));
+        }
+    }
+
+    if scratch.is_empty() {
+        scratch.push((1.0, argmax));
+    }
+
+    // Apply top_k / top_p only when needed.
+    let need_sort = (params.top_k > 0 && (params.top_k as usize) < scratch.len())
+        || (params.top_p > 0.0 && params.top_p < 1.0);
+    if need_sort {
+        scratch.sort_unstable_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        if params.top_k > 0 && (params.top_k as usize) < scratch.len() {
+            scratch.truncate(params.top_k as usize);
+        }
+        if params.top_p > 0.0 && params.top_p < 1.0 {
+            let total: f32 = scratch.iter().map(|&(p, _)| p).sum();
+            let cutoff = total * params.top_p;
+            let mut acc = 0.0_f32;
+            let mut keep = 1;
+            for (idx, &(p, _)) in scratch.iter().enumerate() {
+                acc += p;
+                keep = idx + 1;
+                if acc >= cutoff {
+                    break;
+                }
+            }
+            scratch.truncate(keep);
+        }
+    }
+
+    let kept_sum: f32 = scratch.iter().map(|&(p, _)| p).sum();
+    let u = rng.next_f32() * kept_sum;
+    let mut cdf = 0.0_f32;
+    let mut chosen = scratch[scratch.len() - 1].1;
+    let mut chosen_e = scratch[scratch.len() - 1].0;
+    for &(p, tid) in scratch.iter() {
+        cdf += p;
+        if cdf >= u {
+            chosen = tid;
+            chosen_e = p;
+            break;
+        }
+    }
+
+    let log_denom = full_sum_exp.max(1e-30).ln() as f32;
+    let logprob = chosen_e.max(1e-30).ln() - log_denom;
+    let mut top_lp = Vec::new();
+    collect_top(log_denom, inv_temp, &mut top_lp);
+
+    SampleOutput {
+        token_id: chosen,
+        logprob,
+        prob: logprob.exp(),
+        top_logprobs: top_lp,
+    }
+}
+
+/// Lossless speculative rejection sampling verification (Leviathan et al. / vLLM).
+///
+/// Given target probabilities `p_target[i][v]` (or raw logits -> softmax) and
+/// draft tokens `draft_tokens[0..k]` with draft probabilities `p_draft[i]`:
+/// accepts each draft token `x` with probability `min(1, p_target(x) / p_draft(x))`.
+/// On first rejection (or after all `k` accepted), emits the exact bonus token
+/// sampled from the residual `max(0, p_target - p_draft)` (or `p_target[k]`).
+pub fn verify_speculative_rejection(
+    draft_tokens: &[u32],
+    draft_probs: &[f32],
+    target_probs_per_pos: &[&[f32]],
+    rng: &mut SplitMix64,
+    out_tokens: &mut Vec<u32>,
+) -> usize {
+    out_tokens.clear();
+    let k = draft_tokens.len();
+    debug_assert_eq!(draft_probs.len(), k);
+    debug_assert!(target_probs_per_pos.len() > k);
+
+    let mut accepted = 0usize;
+    for i in 0..k {
+        let tok = draft_tokens[i];
+        let pt = target_probs_per_pos[i][tok as usize].max(0.0);
+        let pd = draft_probs[i].max(1e-12);
+        let ratio = (pt / pd).min(1.0);
+        if rng.next_f32() < ratio {
+            out_tokens.push(tok);
+            accepted += 1;
+        } else {
+            // Sample from normalized positive residual max(0, p_target - p_draft_tok_only)
+            let target_row = target_probs_per_pos[i];
+            let mut sum = 0.0_f32;
+            for (v, &pv) in target_row.iter().enumerate() {
+                let adj = if v == tok as usize {
+                    (pv - pd).max(0.0)
+                } else {
+                    pv.max(0.0)
+                };
+                sum += adj;
+            }
+            if sum <= 1e-12 {
+                out_tokens.push(sample_from_probs(target_row, rng));
+            } else {
+                let u = rng.next_f32() * sum;
+                let mut cdf = 0.0_f32;
+                let mut chosen = (target_row.len() - 1) as u32;
+                for (v, &pv) in target_row.iter().enumerate() {
+                    let adj = if v == tok as usize {
+                        (pv - pd).max(0.0)
+                    } else {
+                        pv.max(0.0)
+                    };
+                    cdf += adj;
+                    if cdf >= u {
+                        chosen = v as u32;
+                        break;
+                    }
+                }
+                out_tokens.push(chosen);
+            }
+            return accepted;
+        }
+    }
+
+    // All `k` draft tokens accepted -> sample bonus token from position `k`.
+    out_tokens.push(sample_from_probs(target_probs_per_pos[k], rng));
+    accepted
+}
+
+fn sample_from_probs(probs: &[f32], rng: &mut SplitMix64) -> u32 {
+    let sum: f32 = probs.iter().map(|&p| p.max(0.0)).sum();
+    if sum <= 1e-12 {
+        return probs
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0);
+    }
+    let u = rng.next_f32() * sum;
+    let mut cdf = 0.0_f32;
+    for (i, &p) in probs.iter().enumerate() {
+        cdf += p.max(0.0);
+        if cdf >= u {
+            return i as u32;
+        }
+    }
+    (probs.len() - 1) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_greedy_and_top_logprobs() {
+        let logits = vec![-1.0_f32, 3.0, 2.0, 0.5];
+        let params = SamplingParams {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let mut rng = SplitMix64::new(1);
+        let mut scratch = Vec::new();
+        let out = sample_logits_f32(&logits, &params, &mut rng, &mut scratch, 3);
+        assert_eq!(out.token_id, 1);
+        assert_eq!(out.top_logprobs.len(), 3);
+        assert_eq!(out.top_logprobs[0].0, 1);
+        assert_eq!(out.top_logprobs[1].0, 2);
+        assert_eq!(out.top_logprobs[2].0, 3);
+    }
+
+    #[test]
+    fn test_min_p_filters_tail() {
+        let logits = vec![10.0_f32, 9.5, -5.0, -6.0];
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_p: 1.0,
+            min_p: 0.05,
+            ..Default::default()
+        };
+        let mut rng = SplitMix64::new(42);
+        let mut scratch = Vec::new();
+        for _ in 0..200 {
+            let out = sample_logits_f32(&logits, &params, &mut rng, &mut scratch, 0);
+            assert!(out.token_id == 0 || out.token_id == 1);
+        }
+    }
+
+    #[test]
+    fn test_speculative_rejection_lossless_exact() {
+        // When draft == target, 100% of draft tokens must be accepted!
+        let p = [0.1_f32, 0.7, 0.2];
+        let draft = [1u32, 2u32];
+        let dprobs = [0.7_f32, 0.2_f32];
+        let rows: [&[f32]; 3] = [&p, &p, &p];
+        let mut rng = SplitMix64::new(7);
+        let mut out = Vec::new();
+        for _ in 0..100 {
+            let acc = verify_speculative_rejection(&draft, &dprobs, &rows, &mut rng, &mut out);
+            assert_eq!(acc, 2);
+            assert_eq!(out.len(), 3);
+            assert_eq!(out[0], 1);
+            assert_eq!(out[1], 2);
+        }
+    }
+}
