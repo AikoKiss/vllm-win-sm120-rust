@@ -8,7 +8,7 @@ use crate::loader::load_model_weights;
 use crate::model::{
     NemoChonkModel, PagedDecodeBatch, PagedDecodeSeq, PagedMtpPrefillReq, PagedMtpUpdate,
     PagedPrefillReq, KV_BLOCK_SIZE, MAX_BATCH_M, MAX_BATCH_SEQS, MAX_BLOCKS_PER_SEQ, MAX_GDP_SLOTS,
-    MAX_SPEC_K, NUM_KV_BLOCKS,
+    MAX_SPEC_K,
 };
 use aiko_engine_core::dynamic_mtp::{DynamicMtpConfig, DynamicMtpController};
 use aiko_engine_core::sampler::{sample_logits_f32, SamplingParams, SplitMix64};
@@ -144,6 +144,8 @@ pub struct AikoNativeEngine {
     pub model_name: String,
     pub vocab_size: usize,
     pub max_seq_len: usize,
+    pub num_kv_blocks: usize,
+    pub total_kv_slots: usize,
     pub disable_mtp: bool,
     pub telemetry: Arc<EngineTelemetry>,
     req_tx: mpsc::Sender<WorkerSubmit>,
@@ -221,27 +223,30 @@ fn blocks_needed(seq_len: usize) -> usize {
 }
 
 struct PoolState {
+    num_kv_blocks: usize,
     free_kv_blocks: Vec<i32>,
     free_gdp_slots: Vec<i32>,
 }
 
 impl PoolState {
-    fn new() -> Self {
+    fn new(num_kv_blocks: usize) -> Self {
         Self {
-            free_kv_blocks: (0..NUM_KV_BLOCKS as i32).rev().collect(),
+            num_kv_blocks,
+            free_kv_blocks: (0..num_kv_blocks as i32).rev().collect(),
             free_gdp_slots: (0..MAX_GDP_SLOTS as i32).rev().collect(),
         }
     }
 
     fn reset_if_idle(&mut self) {
         self.free_kv_blocks.clear();
-        self.free_kv_blocks.extend((0..NUM_KV_BLOCKS as i32).rev());
+        self.free_kv_blocks
+            .extend((0..self.num_kv_blocks as i32).rev());
         self.free_gdp_slots.clear();
         self.free_gdp_slots.extend((0..MAX_GDP_SLOTS as i32).rev());
     }
 
     fn kv_used(&self) -> u64 {
-        NUM_KV_BLOCKS.saturating_sub(self.free_kv_blocks.len()) as u64
+        self.num_kv_blocks.saturating_sub(self.free_kv_blocks.len()) as u64
     }
 
     fn alloc_kv(&mut self, count: usize) -> Option<Vec<i32>> {
@@ -438,8 +443,9 @@ fn run_solo_bs1_or_promote(
     model.drv.ensure_current()?;
     model.reset_sequence_state()?;
     pools.reset_if_idle();
-    let max_kv_need =
-        blocks_needed(sub.prompt_tokens.len() + sub.params.max_tokens + 8).min(MAX_BLOCKS_PER_SEQ);
+    let max_kv_need = blocks_needed(sub.prompt_tokens.len() + sub.params.max_tokens + 8)
+        .min(MAX_BLOCKS_PER_SEQ)
+        .min(model.kv.num_kv_blocks);
     let block_table = pools
         .alloc_kv(max_kv_need)
         .ok_or_else(|| "out of KV blocks for BS=1".to_string())?;
@@ -744,7 +750,7 @@ fn gpu_worker_loop(
         batch_verify_slope: 0.0,
     })
     .expect("valid bs2 DynamicMtpConfig");
-    let mut pools = PoolState::new();
+    let mut pools = PoolState::new(model.kv.num_kv_blocks);
     let mut pending: VecDeque<WorkerSubmit> = VecDeque::new();
     let mut active: Vec<ActiveSeq> = Vec::new();
     let mut scratch: Vec<(f32, u32)> = Vec::with_capacity(256);
@@ -832,8 +838,12 @@ fn gpu_worker_loop(
             let mut admit_tok_sum = 0usize;
             while active.len() + newly_admitted.len() < MAX_BATCH_SEQS && !pending.is_empty() {
                 let front_len = pending.front().unwrap().prompt_tokens.len();
+                let need_blks = blocks_needed(front_len + 8);
+                if pools.free_kv_blocks.len() < need_blks || pools.free_gdp_slots.is_empty() {
+                    break;
+                }
                 if front_len > model.sc.max_t || front_len > MAX_BLOCKS_PER_SEQ * KV_BLOCK_SIZE {
-                    if active.is_empty() && newly_admitted.is_empty() {
+                    if newly_admitted.is_empty() {
                         newly_admitted.push(pending.pop_front().unwrap());
                     }
                     break;
@@ -844,10 +854,6 @@ fn gpu_worker_loop(
                     break;
                 }
                 if !newly_admitted.is_empty() && newly_admitted[0].prompt_tokens.len() > 2048 {
-                    break;
-                }
-                let need_blks = blocks_needed(front_len + 8);
-                if pools.free_kv_blocks.len() < need_blks || pools.free_gdp_slots.is_empty() {
                     break;
                 }
                 let sub = pending.pop_front().unwrap();
@@ -1321,6 +1327,8 @@ impl AikoNativeEngine {
         device_id: i32,
         max_seq_len: usize,
         max_t: usize,
+        gpu_mem_util: f64,
+        local_budget_bytes: Option<u64>,
     ) -> Result<Arc<Self>, String> {
         let tokenizer = Arc::new(TekkenTokenizer::from_file(model_dir.join("tekken.json"))?);
         let drv = Arc::new(CudaDriver::load(device_id)?);
@@ -1329,7 +1337,19 @@ impl AikoNativeEngine {
         let (weights, _specs) =
             load_model_weights(model_dir, Arc::clone(&drv), Arc::clone(&k), stream)?;
         let vocab_size = weights.cfg.vocab_size;
-        let model = NemoChonkModel::new(drv, k, stream, weights, max_seq_len, max_t)?;
+        let model = NemoChonkModel::new(
+            drv,
+            k,
+            stream,
+            weights,
+            max_seq_len,
+            max_t,
+            gpu_mem_util,
+            local_budget_bytes,
+        )?;
+        let effective_max_seq_len = model.kv.max_seq_len;
+        let num_kv_blocks = model.kv.num_kv_blocks;
+        let total_kv_slots = model.kv.total_kv_slots;
         let disable_mtp = std::env::var("AIKO_DISABLE_MTP")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -1341,7 +1361,7 @@ impl AikoNativeEngine {
         let telemetry = Arc::new(EngineTelemetry::default());
         telemetry
             .kv_blocks_total
-            .store(NUM_KV_BLOCKS as u64, Ordering::Relaxed);
+            .store(num_kv_blocks as u64, Ordering::Relaxed);
         let (req_tx, req_rx) = mpsc::channel();
         let tok_w = Arc::clone(&tokenizer);
         let tel_w = Arc::clone(&telemetry);
@@ -1353,7 +1373,9 @@ impl AikoNativeEngine {
             tokenizer,
             model_name,
             vocab_size,
-            max_seq_len,
+            max_seq_len: effective_max_seq_len,
+            num_kv_blocks,
+            total_kv_slots,
             disable_mtp,
             telemetry,
             req_tx,

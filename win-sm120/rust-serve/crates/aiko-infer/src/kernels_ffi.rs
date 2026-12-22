@@ -19,6 +19,7 @@ pub struct CudaDriver {
     _lib: Library,
     cu_mem_alloc: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> i32,
     cu_mem_free: unsafe extern "C" fn(CuDevicePtr) -> i32,
+    cu_mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> i32,
     cu_mem_host_alloc: unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> i32,
     cu_mem_free_host: unsafe extern "C" fn(*mut c_void) -> i32,
     cu_memcpy_htod_async: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, CuStream) -> i32,
@@ -62,6 +63,7 @@ impl CudaDriver {
             let mut drv = Self {
                 cu_mem_alloc: *lib.get(b"cuMemAlloc_v2\0").map_err(|e| e.to_string())?,
                 cu_mem_free: *lib.get(b"cuMemFree_v2\0").map_err(|e| e.to_string())?,
+                cu_mem_get_info: *lib.get(b"cuMemGetInfo_v2\0").map_err(|e| e.to_string())?,
                 cu_mem_host_alloc: *lib.get(b"cuMemHostAlloc\0").map_err(|e| e.to_string())?,
                 cu_mem_free_host: *lib.get(b"cuMemFreeHost\0").map_err(|e| e.to_string())?,
                 cu_memcpy_htod_async: *lib
@@ -132,6 +134,16 @@ impl CudaDriver {
             return Err(format!("cuCtxSetCurrent failed: {rc}"));
         }
         Ok(())
+    }
+
+    pub fn mem_get_info(&self) -> Result<(usize, usize), String> {
+        let mut free_b: usize = 0;
+        let mut total_b: usize = 0;
+        let rc = unsafe { (self.cu_mem_get_info)(&mut free_b, &mut total_b) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuMemGetInfo_v2 failed: {rc}"));
+        }
+        Ok((free_b, total_b))
     }
 
     pub fn alloc(&self, bytes: usize) -> Result<GpuBuf, String> {

@@ -24,9 +24,9 @@ const MAX_VERIFY_M: usize = 6; // k_draft up to 5 => verify M = k + 1 up to 6
 pub const MAX_SPEC_K: usize = 5;
 const GDP_SLOTS: usize = 6;
 pub const KV_BLOCK_SIZE: usize = 64;
-pub const NUM_KV_BLOCKS: usize = 2048;
-pub const TOTAL_KV_SLOTS: usize = NUM_KV_BLOCKS * KV_BLOCK_SIZE;
-pub const MAX_BLOCKS_PER_SEQ: usize = 2048;
+pub const DEFAULT_MAX_SEQ_LEN: usize = 1_048_576;
+pub const MAX_BLOCKS_PER_SEQ: usize = 16_384; // 16,384 * 64 = 1,048,576 tokens (1M)
+const IDX_SCORES_FLOATS: usize = 256 * 1024 * 1024; // 1.0 GiB flat tiled indexer budget
 pub const MAX_GDP_SLOTS: usize = 128;
 pub const MAX_BATCH_SEQS: usize = 64;
 pub const MAX_BATCH_M: usize = 64;
@@ -118,6 +118,8 @@ pub struct KvStatePool {
     pub gdp_ssm: Vec<GpuBuf>,
     pub max_seq_len: usize,
     pub max_seqs: usize,
+    pub num_kv_blocks: usize,
+    pub total_kv_slots: usize,
 }
 
 pub struct ModelScratch {
@@ -181,6 +183,7 @@ pub struct ModelScratch {
     pub idx_kw: GpuBuf,
     pub idx_w_f32: GpuBuf,
     pub idx_scores: GpuBuf,
+    pub idx_scores_floats: usize,
     pub idx_topk_ids: GpuBuf,
     pub idx_row_ends: GpuBuf,
     pub moe_grouped_meta: GpuBuf,
@@ -268,6 +271,7 @@ pub struct NemoChonkModel {
 }
 
 impl NemoChonkModel {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         drv: Arc<CudaDriver>,
         k: Arc<AikoKernels>,
@@ -275,6 +279,8 @@ impl NemoChonkModel {
         w: LoadedWeights,
         max_seq_len: usize,
         max_t: usize,
+        gpu_mem_util: f64,
+        local_budget_bytes: Option<u64>,
     ) -> Result<Self, String> {
         let h = w.cfg.dim;
         let ns = w.cfg.residual.wide_residual.num_residuals;
@@ -337,25 +343,6 @@ impl NemoChonkModel {
             .filter(|b| b.spec.mixer == MixerKind::Gdp)
             .count();
 
-        let mut dsa_kv = Vec::with_capacity(n_dsa);
-        let mut dsa_idx_k = Vec::with_capacity(n_dsa);
-        for _ in 0..n_dsa {
-            let b = drv.alloc(TOTAL_KV_SLOTS * 528)?;
-            drv.memset_zero(b.ptr, b.bytes, stream)?;
-            dsa_kv.push(b);
-            let ik = drv.alloc(TOTAL_KV_SLOTS * 132)?;
-            drv.memset_zero(ik.ptr, ik.bytes, stream)?;
-            dsa_idx_k.push(ik);
-        }
-        let (mtp_kv_bf16, mtp_idx_k) = if w.mtp.is_some() {
-            let mkv = drv.alloc(TOTAL_KV_SLOTS * 512 * 2)?;
-            drv.memset_zero(mkv.ptr, mkv.bytes, stream)?;
-            let mik = drv.alloc(TOTAL_KV_SLOTS * 132)?;
-            drv.memset_zero(mik.ptr, mik.bytes, stream)?;
-            (Some(mkv), Some(mik))
-        } else {
-            (None, None)
-        };
         let mut gdp_conv = Vec::with_capacity(n_gdp);
         let mut gdp_ssm = Vec::with_capacity(n_gdp);
         for _ in 0..n_gdp {
@@ -430,13 +417,14 @@ impl NemoChonkModel {
             mqa_lse: drv.alloc(max_t * w.cfg.n_heads * 4)?,
             mqa_pout: drv.alloc(max_t * w.cfg.n_heads * 256 * 4)?,
             mqa_plse: drv.alloc(max_t * w.cfg.n_heads * 4)?,
-            kv_bf16_ws: drv.alloc(max_seq_len * 512 * 2)?,
+            kv_bf16_ws: drv.alloc(idx_topk * 512 * 2)?,
             idx_q_in: drv.alloc(max_t * h * 2)?,
             idx_q: drv.alloc(max_t * idx_h * idx_d * 2)?,
             idx_q_fp8: drv.alloc(max_t * idx_h * idx_d)?,
             idx_kw: drv.alloc(max_t * (idx_d + idx_h) * 2)?,
             idx_w_f32: drv.alloc(max_t * idx_h * 4)?,
-            idx_scores: drv.alloc(max_t * max_seq_len * 4)?,
+            idx_scores: drv.alloc(IDX_SCORES_FLOATS * 4)?,
+            idx_scores_floats: IDX_SCORES_FLOATS,
             idx_topk_ids: drv.alloc(max_t * idx_topk * 4)?,
             idx_row_ends: drv.alloc(max_t * 4)?,
             moe_grouped_meta: drv.alloc(grouped_meta_bytes)?,
@@ -518,6 +506,65 @@ impl NemoChonkModel {
         pin_in.as_mut_slice().fill(0);
         pin_bt.as_mut_slice().fill(0);
         drv.sync_stream(stream)?;
+
+        // Auto-size GPU KV pool from actual free VRAM / MCDM local budget after weights + scratch.
+        let (cu_free, cu_total) = drv.mem_get_info()?;
+        let used_now = cu_total.saturating_sub(cu_free);
+        let phys_budget = local_budget_bytes
+            .map(|b| (b as usize).min(cu_total))
+            .unwrap_or(cu_total);
+        let util = gpu_mem_util.clamp(0.50, 0.98);
+        let target_cap = ((phys_budget as f64) * util) as usize;
+        let min_headroom = if util <= 0.97 {
+            2_684_354_560usize // 2.5 GiB MCDM/graph/cuBLASLt headroom
+        } else {
+            1_610_612_736usize // 1.5 GiB minimum headroom
+        };
+        let safe_cap = target_cap.min(phys_budget.saturating_sub(min_headroom));
+        let kv_budget = safe_cap
+            .saturating_sub(used_now)
+            .min(cu_free.saturating_sub(min_headroom));
+        let bytes_per_tok = n_dsa * (528 + 132) + usize::from(w.mtp.is_some()) * (512 * 2 + 132);
+        let bytes_per_blk = KV_BLOCK_SIZE * bytes_per_tok;
+        let num_kv_blocks = (kv_budget / bytes_per_blk).max(256);
+        let total_kv_slots = num_kv_blocks * KV_BLOCK_SIZE;
+        let effective_max_seq_len = max_seq_len
+            .min(total_kv_slots)
+            .min(MAX_BLOCKS_PER_SEQ * KV_BLOCK_SIZE);
+        let gib = 1024.0_f64.powi(3);
+        eprintln!(
+            "[aiko-infer] GPU KV pool auto-sized: {} blocks ({} tokens, {:.2} GiB @ {} B/tok) | max_seq_len={} | MCDM budget={:.2} GiB, pre-KV used={:.2} GiB, headroom={:.2} GiB",
+            num_kv_blocks,
+            total_kv_slots,
+            (num_kv_blocks * bytes_per_blk) as f64 / gib,
+            bytes_per_tok,
+            effective_max_seq_len,
+            phys_budget as f64 / gib,
+            used_now as f64 / gib,
+            phys_budget.saturating_sub(used_now + num_kv_blocks * bytes_per_blk) as f64 / gib,
+        );
+
+        let mut dsa_kv = Vec::with_capacity(n_dsa);
+        let mut dsa_idx_k = Vec::with_capacity(n_dsa);
+        for _ in 0..n_dsa {
+            let b = drv.alloc(total_kv_slots * 528)?;
+            drv.memset_zero(b.ptr, b.bytes, stream)?;
+            dsa_kv.push(b);
+            let ik = drv.alloc(total_kv_slots * 132)?;
+            drv.memset_zero(ik.ptr, ik.bytes, stream)?;
+            dsa_idx_k.push(ik);
+        }
+        let (mtp_kv_bf16, mtp_idx_k) = if w.mtp.is_some() {
+            let mkv = drv.alloc(total_kv_slots * 512 * 2)?;
+            drv.memset_zero(mkv.ptr, mkv.bytes, stream)?;
+            let mik = drv.alloc(total_kv_slots * 132)?;
+            drv.memset_zero(mik.ptr, mik.bytes, stream)?;
+            (Some(mkv), Some(mik))
+        } else {
+            (None, None)
+        };
+        drv.sync_stream(stream)?;
+
         Ok(Self {
             drv,
             k,
@@ -537,8 +584,10 @@ impl NemoChonkModel {
                 mtp_idx_k,
                 gdp_conv,
                 gdp_ssm,
-                max_seq_len,
+                max_seq_len: effective_max_seq_len,
                 max_seqs,
+                num_kv_blocks,
+                total_kv_slots,
             },
             sc,
             done_ev,
@@ -1106,6 +1155,110 @@ impl NemoChonkModel {
             lt_ws_bytes,
             stream,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_indexer_topk_solo(
+        &self,
+        idx_k_ptr: u64,
+        row_ends_ptr: u64,
+        m: usize,
+        score_stride: i32,
+        idx_topk: i32,
+    ) -> Result<(), String> {
+        let idx_h = self.w.cfg.dsa.n_heads;
+        let idx_d = self.w.cfg.dsa.head_dim;
+        let tile_q =
+            (self.sc.idx_scores_floats / (score_stride.max(1) as usize)).clamp(1, m.max(1));
+        let mut q0 = 0usize;
+        while q0 < m {
+            let qn = (m - q0).min(tile_q);
+            let qn_i = qn as i32;
+            let q_fp8_ptr = self.sc.idx_q_fp8.ptr + (q0 * idx_h * idx_d) as u64;
+            let w_f32_ptr = self.sc.idx_w_f32.ptr + (q0 * idx_h * 4) as u64;
+            let re_ptr = row_ends_ptr + (q0 * 4) as u64;
+            let tk_ptr = self.sc.idx_topk_ids.ptr + (q0 * idx_topk as usize * 4) as u64;
+            self.k.check("indexer_mqa_logits_prefill", unsafe {
+                (self.k.indexer_mqa_logits_prefill)(
+                    self.sc.idx_scores.ptr,
+                    q_fp8_ptr,
+                    w_f32_ptr,
+                    idx_k_ptr,
+                    re_ptr,
+                    qn_i,
+                    score_stride,
+                    self.stream,
+                )
+            })?;
+            self.k.check("dsa_radix_topk", unsafe {
+                (self.k.dsa_radix_topk)(
+                    tk_ptr,
+                    self.sc.idx_scores.ptr,
+                    re_ptr,
+                    qn_i,
+                    score_stride,
+                    idx_topk,
+                    self.stream,
+                )
+            })?;
+            q0 += qn;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_indexer_topk_paged(
+        &self,
+        idx_k_ptr: u64,
+        tok_seq_ptr: u64,
+        row_ends_ptr: u64,
+        bt_ptr: u64,
+        m: usize,
+        score_stride: i32,
+        idx_topk: i32,
+    ) -> Result<(), String> {
+        let idx_h = self.w.cfg.dsa.n_heads;
+        let idx_d = self.w.cfg.dsa.head_dim;
+        let tile_q =
+            (self.sc.idx_scores_floats / (score_stride.max(1) as usize)).clamp(1, m.max(1));
+        let mut q0 = 0usize;
+        while q0 < m {
+            let qn = (m - q0).min(tile_q);
+            let qn_i = qn as i32;
+            let q_fp8_ptr = self.sc.idx_q_fp8.ptr + (q0 * idx_h * idx_d) as u64;
+            let w_f32_ptr = self.sc.idx_w_f32.ptr + (q0 * idx_h * 4) as u64;
+            let ts_ptr = tok_seq_ptr + (q0 * 4) as u64;
+            let re_ptr = row_ends_ptr + (q0 * 4) as u64;
+            let tk_ptr = self.sc.idx_topk_ids.ptr + (q0 * idx_topk as usize * 4) as u64;
+            self.k.check("indexer_mqa_logits_paged", unsafe {
+                (self.k.indexer_mqa_logits_paged)(
+                    self.sc.idx_scores.ptr,
+                    q_fp8_ptr,
+                    w_f32_ptr,
+                    idx_k_ptr,
+                    ts_ptr,
+                    re_ptr,
+                    bt_ptr,
+                    MAX_BLOCKS_PER_SEQ as i32,
+                    qn_i,
+                    score_stride,
+                    self.stream,
+                )
+            })?;
+            self.k.check("dsa_radix_topk", unsafe {
+                (self.k.dsa_radix_topk)(
+                    tk_ptr,
+                    self.sc.idx_scores.ptr,
+                    re_ptr,
+                    qn_i,
+                    score_stride,
+                    idx_topk,
+                    self.stream,
+                )
+            })?;
+            q0 += qn;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1733,29 +1886,13 @@ impl NemoChonkModel {
                                     self.stream,
                                 )
                             })?;
-                            self.k.check("indexer_mqa_logits_prefill", unsafe {
-                                (self.k.indexer_mqa_logits_prefill)(
-                                    self.sc.idx_scores.ptr,
-                                    self.sc.idx_q_fp8.ptr,
-                                    self.sc.idx_w_f32.ptr,
-                                    self.kv.dsa_idx_k[di].ptr,
-                                    self.sc.idx_row_ends.ptr,
-                                    m_i,
-                                    score_stride,
-                                    self.stream,
-                                )
-                            })?;
-                            self.k.check("dsa_radix_topk", unsafe {
-                                (self.k.dsa_radix_topk)(
-                                    self.sc.idx_topk_ids.ptr,
-                                    self.sc.idx_scores.ptr,
-                                    self.sc.idx_row_ends.ptr,
-                                    m_i,
-                                    score_stride,
-                                    idx_topk,
-                                    self.stream,
-                                )
-                            })?;
+                            self.enqueue_indexer_topk_solo(
+                                self.kv.dsa_idx_k[di].ptr,
+                                self.sc.idx_row_ends.ptr,
+                                m,
+                                score_stride,
+                                idx_topk,
+                            )?;
                             self.k
                                 .check("sparse_mqa_fp8_verify_sparse_devpos", unsafe {
                                     (self.k.sparse_mqa_fp8_verify_sparse_devpos)(
@@ -1826,29 +1963,13 @@ impl NemoChonkModel {
                                         self.stream,
                                     )
                                 })?;
-                                self.k.check("indexer_mqa_logits_prefill", unsafe {
-                                    (self.k.indexer_mqa_logits_prefill)(
-                                        self.sc.idx_scores.ptr,
-                                        self.sc.idx_q_fp8.ptr,
-                                        self.sc.idx_w_f32.ptr,
-                                        self.kv.dsa_idx_k[di].ptr,
-                                        self.sc.idx_row_ends.ptr,
-                                        1,
-                                        score_stride,
-                                        self.stream,
-                                    )
-                                })?;
-                                self.k.check("dsa_radix_topk", unsafe {
-                                    (self.k.dsa_radix_topk)(
-                                        self.sc.idx_topk_ids.ptr,
-                                        self.sc.idx_scores.ptr,
-                                        self.sc.idx_row_ends.ptr,
-                                        1,
-                                        score_stride,
-                                        idx_topk,
-                                        self.stream,
-                                    )
-                                })?;
+                                self.enqueue_indexer_topk_solo(
+                                    self.kv.dsa_idx_k[di].ptr,
+                                    self.sc.idx_row_ends.ptr,
+                                    1,
+                                    score_stride,
+                                    idx_topk,
+                                )?;
                                 self.k
                                     .check("sparse_mqa_fp8_verify_sparse_devpos", unsafe {
                                         (self.k.sparse_mqa_fp8_verify_sparse_devpos)(
@@ -1865,7 +1986,7 @@ impl NemoChonkModel {
                                         )
                                     })?;
                             }
-                        } else {
+                        } else if seq_kv <= idx_topk {
                             self.k.check("kv_dequant_fp8_to_bf16", unsafe {
                                 (self.k.kv_dequant_fp8_to_bf16)(
                                     self.sc.kv_bf16_ws.ptr,
@@ -1874,91 +1995,73 @@ impl NemoChonkModel {
                                     self.stream,
                                 )
                             })?;
-                            if seq_kv <= idx_topk {
-                                self.k.check("mqa_bf16_prefill_causal", unsafe {
-                                    (self.k.mqa_bf16_prefill_causal)(
-                                        mqa_out,
-                                        self.sc.mqa_q.ptr,
-                                        self.sc.kv_bf16_ws.ptr,
-                                        start_pos as i32,
-                                        m_i,
-                                        hq,
-                                        seq_kv,
-                                        sm_scale,
-                                        self.stream,
-                                    )
-                                })?;
-                            } else {
-                                self.k.check("indexer_q_ln", unsafe {
-                                    (self.k.layer_norm_bf16)(
-                                        self.sc.idx_q_in.ptr,
-                                        self.sc.norm_x.ptr,
-                                        dw.indexer.q_input_norm_w.ptr,
-                                        dw.indexer.q_input_norm_b.ptr,
-                                        m_i,
-                                        h,
-                                        idx_eps,
-                                        self.stream,
-                                    )
-                                })?;
-                                self.linear_mxfp8(
-                                    self.sc.idx_q.ptr,
-                                    self.sc.idx_q_in.ptr,
-                                    &dw.indexer.wq_b,
+                            self.k.check("mqa_bf16_prefill_causal", unsafe {
+                                (self.k.mqa_bf16_prefill_causal)(
+                                    mqa_out,
+                                    self.sc.mqa_q.ptr,
+                                    self.sc.kv_bf16_ws.ptr,
+                                    start_pos as i32,
                                     m_i,
-                                )?;
-                                self.k.check("indexer_q_quant_scale", unsafe {
-                                    (self.k.indexer_q_quant_scale)(
-                                        self.sc.idx_q_fp8.ptr,
-                                        self.sc.idx_w_f32.ptr,
-                                        self.sc.idx_q.ptr,
-                                        self.sc.idx_kw.ptr + (idx_d as u64) * 2,
-                                        m_i,
-                                        idx_h,
-                                        idx_kw_dim,
-                                        weights_scale,
-                                        1e-10,
-                                        self.stream,
-                                    )
-                                })?;
-                                self.k.check("indexer_mqa_logits_prefill", unsafe {
-                                    (self.k.indexer_mqa_logits_prefill)(
-                                        self.sc.idx_scores.ptr,
-                                        self.sc.idx_q_fp8.ptr,
-                                        self.sc.idx_w_f32.ptr,
-                                        self.kv.dsa_idx_k[di].ptr,
-                                        self.sc.idx_row_ends.ptr,
-                                        m_i,
-                                        seq_kv,
-                                        self.stream,
-                                    )
-                                })?;
-                                self.k.check("dsa_radix_topk", unsafe {
-                                    (self.k.dsa_radix_topk)(
-                                        self.sc.idx_topk_ids.ptr,
-                                        self.sc.idx_scores.ptr,
-                                        self.sc.idx_row_ends.ptr,
-                                        m_i,
-                                        seq_kv,
-                                        idx_topk,
-                                        self.stream,
-                                    )
-                                })?;
-                                self.k.check("mqa_bf16_prefill_sparse", unsafe {
-                                    (self.k.mqa_bf16_prefill_sparse)(
-                                        mqa_out,
-                                        self.sc.mqa_q.ptr,
-                                        self.sc.kv_bf16_ws.ptr,
-                                        self.sc.idx_topk_ids.ptr,
-                                        m_i,
-                                        hq,
-                                        seq_kv,
-                                        idx_topk,
-                                        sm_scale,
-                                        self.stream,
-                                    )
-                                })?;
-                            }
+                                    hq,
+                                    seq_kv,
+                                    sm_scale,
+                                    self.stream,
+                                )
+                            })?;
+                        } else {
+                            self.k.check("indexer_q_ln", unsafe {
+                                (self.k.layer_norm_bf16)(
+                                    self.sc.idx_q_in.ptr,
+                                    self.sc.norm_x.ptr,
+                                    dw.indexer.q_input_norm_w.ptr,
+                                    dw.indexer.q_input_norm_b.ptr,
+                                    m_i,
+                                    h,
+                                    idx_eps,
+                                    self.stream,
+                                )
+                            })?;
+                            self.linear_mxfp8(
+                                self.sc.idx_q.ptr,
+                                self.sc.idx_q_in.ptr,
+                                &dw.indexer.wq_b,
+                                m_i,
+                            )?;
+                            self.k.check("indexer_q_quant_scale", unsafe {
+                                (self.k.indexer_q_quant_scale)(
+                                    self.sc.idx_q_fp8.ptr,
+                                    self.sc.idx_w_f32.ptr,
+                                    self.sc.idx_q.ptr,
+                                    self.sc.idx_kw.ptr + (idx_d as u64) * 2,
+                                    m_i,
+                                    idx_h,
+                                    idx_kw_dim,
+                                    weights_scale,
+                                    1e-10,
+                                    self.stream,
+                                )
+                            })?;
+                            self.enqueue_indexer_topk_solo(
+                                self.kv.dsa_idx_k[di].ptr,
+                                self.sc.idx_row_ends.ptr,
+                                m,
+                                seq_kv,
+                                idx_topk,
+                            )?;
+                            self.k.check("sparse_mqa_fp8_prefill_direct", unsafe {
+                                (self.k.sparse_mqa_fp8_verify_sparse_devpos)(
+                                    mqa_out,
+                                    self.sc.mqa_q.ptr,
+                                    self.kv.dsa_kv[di].ptr,
+                                    pos_ptr,
+                                    self.sc.idx_topk_ids.ptr,
+                                    m_i,
+                                    hq,
+                                    idx_topk,
+                                    sm_scale,
+                                    self.stream,
+                                )
+                            })?;
                         }
                         self.linear_mxfp8(self.sc.proj_out.ptr, mqa_out, &dw.wo, m_i)?;
                     }
@@ -2469,29 +2572,13 @@ impl NemoChonkModel {
                     (self.k.pos_plus_one)(self.sc.idx_row_ends.ptr, pos_ptr, m_i, self.stream)
                 })?;
             }
-            self.k.check("mtp_indexer_mqa_logits_prefill", unsafe {
-                (self.k.indexer_mqa_logits_prefill)(
-                    self.sc.idx_scores.ptr,
-                    self.sc.idx_q_fp8.ptr,
-                    self.sc.idx_w_f32.ptr,
-                    mtp_ik,
-                    self.sc.idx_row_ends.ptr,
-                    m_i,
-                    score_stride,
-                    self.stream,
-                )
-            })?;
-            self.k.check("mtp_dsa_radix_topk", unsafe {
-                (self.k.dsa_radix_topk)(
-                    self.sc.idx_topk_ids.ptr,
-                    self.sc.idx_scores.ptr,
-                    self.sc.idx_row_ends.ptr,
-                    m_i,
-                    score_stride,
-                    idx_topk,
-                    self.stream,
-                )
-            })?;
+            self.enqueue_indexer_topk_solo(
+                mtp_ik,
+                self.sc.idx_row_ends.ptr,
+                m,
+                score_stride,
+                idx_topk,
+            )?;
             if is_sparse_devpos {
                 self.k.check("mtp_mqa_bf16_verify_sparse_devpos", unsafe {
                     (self.k.mqa_bf16_verify_sparse_devpos)(
@@ -4379,16 +4466,16 @@ impl NemoChonkModel {
 
                         if is_prefill && num_seqs == 1 && m > 32 && single_seq_bt_ptr != 0 {
                             let start_pos = max_seq_kv.saturating_sub(m) as i32;
-                            self.k.check("kv_dequant_fp8_paged", unsafe {
-                                (self.k.kv_dequant_fp8_to_bf16_paged)(
-                                    self.sc.kv_bf16_ws.ptr,
-                                    self.kv.dsa_kv[di].ptr,
-                                    single_seq_bt_ptr,
-                                    seq_kv,
-                                    self.stream,
-                                )
-                            })?;
                             if seq_kv <= idx_topk {
+                                self.k.check("kv_dequant_fp8_paged", unsafe {
+                                    (self.k.kv_dequant_fp8_to_bf16_paged)(
+                                        self.sc.kv_bf16_ws.ptr,
+                                        self.kv.dsa_kv[di].ptr,
+                                        single_seq_bt_ptr,
+                                        seq_kv,
+                                        self.stream,
+                                    )
+                                })?;
                                 self.k.check("paged_mqa_bf16_pf_causal", unsafe {
                                     (self.k.mqa_bf16_prefill_causal)(
                                         mqa_out,
@@ -4435,42 +4522,28 @@ impl NemoChonkModel {
                                         self.stream,
                                     )
                                 })?;
-                                self.k.check("paged_idx_mqa_logits_pf", unsafe {
-                                    (self.k.indexer_mqa_logits_paged)(
-                                        self.sc.idx_scores.ptr,
-                                        self.sc.idx_q_fp8.ptr,
-                                        self.sc.idx_w_f32.ptr,
-                                        self.kv.dsa_idx_k[di].ptr,
-                                        tok_seq_ptr,
-                                        row_ends_ptr,
-                                        bt_ptr,
-                                        MAX_BLOCKS_PER_SEQ as i32,
-                                        m_i,
-                                        seq_kv,
-                                        self.stream,
-                                    )
-                                })?;
-                                self.k.check("paged_dsa_radix_topk_pf", unsafe {
-                                    (self.k.dsa_radix_topk)(
-                                        self.sc.idx_topk_ids.ptr,
-                                        self.sc.idx_scores.ptr,
-                                        row_ends_ptr,
-                                        m_i,
-                                        seq_kv,
-                                        idx_topk,
-                                        self.stream,
-                                    )
-                                })?;
-                                self.k.check("paged_mqa_bf16_pf_sparse", unsafe {
-                                    (self.k.mqa_bf16_prefill_sparse)(
+                                self.enqueue_indexer_topk_paged(
+                                    self.kv.dsa_idx_k[di].ptr,
+                                    tok_seq_ptr,
+                                    row_ends_ptr,
+                                    bt_ptr,
+                                    m,
+                                    seq_kv,
+                                    idx_topk,
+                                )?;
+                                self.k.check("sparse_mqa_fp8_prefill_paged", unsafe {
+                                    (self.k.sparse_mqa_fp8_decode_paged)(
                                         mqa_out,
                                         q_ptr,
-                                        self.sc.kv_bf16_ws.ptr,
+                                        self.kv.dsa_kv[di].ptr,
+                                        tok_seq_ptr,
+                                        pos_ptr,
+                                        bt_ptr,
+                                        MAX_BLOCKS_PER_SEQ as i32,
                                         self.sc.idx_topk_ids.ptr,
+                                        idx_topk,
                                         m_i,
                                         hq,
-                                        seq_kv,
-                                        idx_topk,
                                         sm_scale,
                                         self.stream,
                                     )
@@ -4527,32 +4600,15 @@ impl NemoChonkModel {
                                     self.stream,
                                 )
                             })?;
-                            self.k.check("paged_idx_mqa_logits_dec", unsafe {
-                                (self.k.indexer_mqa_logits_paged)(
-                                    self.sc.idx_scores.ptr,
-                                    self.sc.idx_q_fp8.ptr,
-                                    self.sc.idx_w_f32.ptr,
-                                    self.kv.dsa_idx_k[di].ptr,
-                                    tok_seq_ptr,
-                                    row_ends_ptr,
-                                    bt_ptr,
-                                    MAX_BLOCKS_PER_SEQ as i32,
-                                    m_i,
-                                    seq_kv,
-                                    self.stream,
-                                )
-                            })?;
-                            self.k.check("paged_dsa_radix_topk_dec", unsafe {
-                                (self.k.dsa_radix_topk)(
-                                    self.sc.idx_topk_ids.ptr,
-                                    self.sc.idx_scores.ptr,
-                                    row_ends_ptr,
-                                    m_i,
-                                    seq_kv,
-                                    idx_topk,
-                                    self.stream,
-                                )
-                            })?;
+                            self.enqueue_indexer_topk_paged(
+                                self.kv.dsa_idx_k[di].ptr,
+                                tok_seq_ptr,
+                                row_ends_ptr,
+                                bt_ptr,
+                                m,
+                                seq_kv,
+                                idx_topk,
+                            )?;
                             self.k.check("sparse_mqa_fp8_decode_paged_sp", unsafe {
                                 (self.k.sparse_mqa_fp8_decode_paged)(
                                     mqa_out,
@@ -5017,32 +5073,15 @@ impl NemoChonkModel {
                     self.stream,
                 )
             })?;
-            self.k.check("pmtp_idx_mqa_logits", unsafe {
-                (self.k.indexer_mqa_logits_paged)(
-                    self.sc.idx_scores.ptr,
-                    self.sc.idx_q_fp8.ptr,
-                    self.sc.idx_w_f32.ptr,
-                    mtp_ik,
-                    tok_seq_ptr,
-                    row_ends_ptr,
-                    bt_ptr,
-                    MAX_BLOCKS_PER_SEQ as i32,
-                    m_i,
-                    max_seq_kv as i32,
-                    self.stream,
-                )
-            })?;
-            self.k.check("pmtp_dsa_radix_topk", unsafe {
-                (self.k.dsa_radix_topk)(
-                    self.sc.idx_topk_ids.ptr,
-                    self.sc.idx_scores.ptr,
-                    row_ends_ptr,
-                    m_i,
-                    max_seq_kv as i32,
-                    idx_topk,
-                    self.stream,
-                )
-            })?;
+            self.enqueue_indexer_topk_paged(
+                mtp_ik,
+                tok_seq_ptr,
+                row_ends_ptr,
+                bt_ptr,
+                m,
+                max_seq_kv as i32,
+                idx_topk,
+            )?;
             self.k.check("pmtp_mqa_bf16_paged_sp", unsafe {
                 (self.k.mqa_bf16_decode_paged)(
                     mqa_out,

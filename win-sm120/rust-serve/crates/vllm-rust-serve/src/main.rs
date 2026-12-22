@@ -1652,6 +1652,7 @@ struct CliConfig {
     max_context: u64,
     max_context_explicit: bool,
     max_model_len: Option<usize>,
+    gpu_memory_utilization: f64,
     max_slots: u64,
     web_dir: PathBuf,
     docs_dir: Option<PathBuf>,
@@ -1675,7 +1676,8 @@ fn print_help() {
            --gpu INDEX               GPU index for WDDM/NVML status (default: 0)\n  \
            --model-name NAME         Served model name (default: NemoChonk-Nano-95B-A7B-Preview)\n  \
            --max-context N           Context length shown in dashboard (default: 1048576 proxy, max_seq_len native)\n  \
-           --max-model-len N         Max context tokens for --mode native (default: 131072)\n  \
+           --max-model-len N         Max context tokens for --mode native (default: 1048576)\n  \
+           --gpu-memory-utilization F VRAM fraction for native KV auto-sizing (default: 0.97)\n  \
            --max-slots N             Concurrency slots shown in dashboard (default: 64)\n  \
            --web-dir PATH            Path to aiko_dashboard/web static assets\n  \
            --docs-dir PATH           Repo root for /api/docs/search & read\n  \
@@ -1701,6 +1703,7 @@ fn parse_args() -> CliConfig {
         max_context: 1_048_576,
         max_context_explicit: false,
         max_model_len: None,
+        gpu_memory_utilization: 0.97,
         max_slots: 64,
         web_dir: PathBuf::from("vllm/entrypoints/serve/aiko_dashboard/web"),
         docs_dir: Some(PathBuf::from(".")),
@@ -1763,6 +1766,12 @@ fn parse_args() -> CliConfig {
             "--max-model-len" => {
                 if let Some(v) = args.next() {
                     cfg.max_model_len = Some(v.parse().expect("invalid --max-model-len"));
+                }
+            }
+            "--gpu-memory-utilization" => {
+                if let Some(v) = args.next() {
+                    cfg.gpu_memory_utilization =
+                        v.parse().expect("invalid --gpu-memory-utilization");
                 }
             }
             "--max-slots" => {
@@ -1863,11 +1872,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         });
         let native_max_seq_len = cfg
             .max_model_len
-            .unwrap_or(aiko_infer::model::TOTAL_KV_SLOTS)
-            .clamp(2048, aiko_infer::model::TOTAL_KV_SLOTS);
+            .unwrap_or(aiko_infer::model::DEFAULT_MAX_SEQ_LEN)
+            .clamp(
+                2048,
+                aiko_infer::model::MAX_BLOCKS_PER_SEQ * aiko_infer::model::KV_BLOCK_SIZE,
+            );
+        let wddm_pre = query_wddm_memory(cfg.gpu_index);
+        let local_budget = (wddm_pre.status == 0 && wddm_pre.local_budget_bytes > 0)
+            .then_some(wddm_pre.local_budget_bytes);
         eprintln!(
-            "[vllm-rust-serve] Loading ZERO-PYTHON native engine from {:?} using {:?} (max_seq_len={})",
-            model_dir, dll_path, native_max_seq_len
+            "[vllm-rust-serve] Loading ZERO-PYTHON native engine from {:?} using {:?} (max_seq_len={}, gpu_mem_util={:.2})",
+            model_dir, dll_path, native_max_seq_len, cfg.gpu_memory_utilization
         );
         let eng = AikoNativeEngine::load(
             &model_dir,
@@ -1875,6 +1890,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             cfg.gpu_index,
             native_max_seq_len,
             8192,
+            cfg.gpu_memory_utilization,
+            local_budget,
         )?;
         let served_label = if cfg.model_name_explicit {
             &cfg.model_name
@@ -1882,8 +1899,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             &eng.model_name
         };
         eprintln!(
-            "[vllm-rust-serve] Native engine READY: {} (vocab={}, max_seq_len={}, ZERO Python)",
-            served_label, eng.vocab_size, eng.max_seq_len
+            "[vllm-rust-serve] Native engine READY: {} (vocab={}, max_seq_len={}, kv_tokens={} ({} blks), ZERO Python)",
+            served_label, eng.vocab_size, eng.max_seq_len, eng.total_kv_slots, eng.num_kv_blocks
         );
         Some(eng)
     } else {
