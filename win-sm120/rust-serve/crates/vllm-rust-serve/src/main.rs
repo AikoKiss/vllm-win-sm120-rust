@@ -333,9 +333,10 @@ fn format_native_sse_usage(
     is_chat: bool,
     prompt_tokens: usize,
     completion_tokens: usize,
+    cached_tokens: usize,
 ) -> String {
     use std::fmt::Write as _;
-    let mut s = String::with_capacity(192 + rid.len() + model_id.len());
+    let mut s = String::with_capacity(256 + rid.len() + model_id.len());
     s.push_str("data: {\"id\":\"");
     push_json_escaped(&mut s, rid);
     s.push_str(if is_chat {
@@ -346,10 +347,11 @@ fn format_native_sse_usage(
     push_json_escaped(&mut s, model_id);
     let _ = write!(
         s,
-        "\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
+        "\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}\n\n",
         prompt_tokens,
         completion_tokens,
-        prompt_tokens + completion_tokens
+        prompt_tokens + completion_tokens,
+        cached_tokens
     );
     s
 }
@@ -1196,6 +1198,7 @@ vllm:dynamic_mtp_k {}\n",
                                         true,
                                         chunk.prompt_tokens,
                                         chunk.completion_tokens,
+                                        chunk.cached_tokens,
                                     );
                                     let _ = tx.send(Ok(Frame::data(Bytes::from(usage_line))));
                                 }
@@ -1254,6 +1257,7 @@ vllm:dynamic_mtp_k {}\n",
                                         false,
                                         chunk.prompt_tokens,
                                         chunk.completion_tokens,
+                                        chunk.cached_tokens,
                                     );
                                     let _ = tx.send(Ok(Frame::data(Bytes::from(usage_line))));
                                 }
@@ -1295,11 +1299,13 @@ vllm:dynamic_mtp_k {}\n",
                     let mut content = String::new();
                     let mut tool_calls: Vec<ChatToolCall> = Vec::new();
                     let mut events = Vec::new();
+                    let mut cached_toks = 0usize;
                     let res = eng_c.generate_text_with_logprobs(
                         prompt_tokens,
                         &sp,
                         logprobs_k,
                         |chunk| {
+                            cached_toks = chunk.cached_tokens;
                             if !ttft_ns.swap(true, Ordering::AcqRel) {
                                 metrics_ns.record_ttft(req_t0.elapsed().as_secs_f64() * 1000.0);
                             }
@@ -1373,11 +1379,11 @@ vllm:dynamic_mtp_k {}\n",
                             true
                         },
                     );
-                    res.map(|(_, pt, ct, _)| (reasoning, content, tool_calls, pt, ct))
+                    res.map(|(_, pt, ct, _)| (reasoning, content, tool_calls, pt, ct, cached_toks))
                 })
                 .await;
                 return match out {
-                    Ok(Ok((reasoning, content, tool_calls, pt, ct))) => {
+                    Ok(Ok((reasoning, content, tool_calls, pt, ct, cached_toks))) => {
                         state.dash.finish_request(&rid, 200, None);
                         let has_tools = !tool_calls.is_empty();
                         let finish_reason = if ct >= max_tokens {
@@ -1423,7 +1429,7 @@ vllm:dynamic_mtp_k {}\n",
                                 "message": serde_json::Value::Object(msg_obj),
                                 "finish_reason": finish_reason,
                             }],
-                            "usage": { "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct }
+                            "usage": { "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": { "cached_tokens": cached_toks } }
                         });
                         Ok(full_json(StatusCode::OK, resp_json.to_string()))
                     }
@@ -1451,7 +1457,9 @@ vllm:dynamic_mtp_k {}\n",
             let ttft_ns = Arc::clone(&ttft_recorded);
             let rid_ns = rid.clone();
             let out = tokio::task::spawn_blocking(move || {
-                eng_c.generate_text_with_logprobs(prompt_tokens, &sp, logprobs_k, |chunk| {
+                let mut cached_toks = 0usize;
+                let res = eng_c.generate_text_with_logprobs(prompt_tokens, &sp, logprobs_k, |chunk| {
+                    cached_toks = chunk.cached_tokens;
                     if !ttft_ns.swap(true, Ordering::AcqRel) {
                         metrics_ns.record_ttft(req_t0.elapsed().as_secs_f64() * 1000.0);
                     }
@@ -1463,11 +1471,12 @@ vllm:dynamic_mtp_k {}\n",
                         chunk.completion_tokens,
                     );
                     true
-                })
+                });
+                res.map(|(text, pt, ct, top_lps)| (text, pt, ct, top_lps, cached_toks))
             })
             .await;
             return match out {
-                Ok(Ok((text, pt, ct, top_lps))) => {
+                Ok(Ok((text, pt, ct, top_lps, cached_toks))) => {
                     state.dash.finish_request(&rid, 200, None);
                     let finish_reason = if ct >= max_tokens { "length" } else { "stop" };
                     let lp_json = if logprobs_k > 0 {
@@ -1495,7 +1504,7 @@ vllm:dynamic_mtp_k {}\n",
                             "logprobs": lp_json,
                             "finish_reason": finish_reason,
                         }],
-                        "usage": { "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct }
+                        "usage": { "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": { "cached_tokens": cached_toks } }
                     });
                     Ok(full_json(StatusCode::OK, resp_json.to_string()))
                 }

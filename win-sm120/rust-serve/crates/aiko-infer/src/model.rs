@@ -15,6 +15,7 @@ use crate::kernels_ffi::{
     PinnedBuf,
 };
 use crate::loader::{LoadedWeights, MtpWeights, MxFp8Linear};
+use crate::prefix_cache::PendingGdpSnap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -618,6 +619,75 @@ impl NemoChonkModel {
             self.drv
                 .memset_zero(st.ptr + (s * ssm_stride) as u64, ssm_stride, self.stream)?;
         }
+        Ok(())
+    }
+
+    /// Snapshot all GDP layers' conv + SSM state for `slot` from GPU -> host RAM (~0.6 ms on PCIe Gen5).
+    pub fn save_gdp_snapshot(&self, slot: i32) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let s = slot as usize;
+        let conv_stride = self.w.cfg.gdp_qkv_dim() * 3 * 2;
+        let ssm_stride = self.w.cfg.gdp.n_v_heads * self.w.cfg.gdp.v_head_dim * 128 * 4;
+        let n_gdp = self.kv.gdp_conv.len();
+        let mut conv_bytes = vec![0u8; n_gdp * conv_stride];
+        let mut ssm_bytes = vec![0u8; n_gdp * ssm_stride];
+        for (i, c) in self.kv.gdp_conv.iter().enumerate() {
+            let off = i * conv_stride;
+            self.drv.dtoh(
+                &mut conv_bytes[off..off + conv_stride],
+                c.ptr + (s * conv_stride) as u64,
+                self.stream,
+            )?;
+        }
+        for (i, st) in self.kv.gdp_ssm.iter().enumerate() {
+            let off = i * ssm_stride;
+            self.drv.dtoh(
+                &mut ssm_bytes[off..off + ssm_stride],
+                st.ptr + (s * ssm_stride) as u64,
+                self.stream,
+            )?;
+        }
+        self.drv.sync_stream(self.stream)?;
+        Ok((conv_bytes, ssm_bytes))
+    }
+
+    /// Restore a previously saved host-RAM GDP snapshot into GPU `slot`.
+    pub fn restore_gdp_snapshot(
+        &self,
+        slot: i32,
+        conv_bytes: &[u8],
+        ssm_bytes: &[u8],
+    ) -> Result<(), String> {
+        let s = slot as usize;
+        let conv_stride = self.w.cfg.gdp_qkv_dim() * 3 * 2;
+        let ssm_stride = self.w.cfg.gdp.n_v_heads * self.w.cfg.gdp.v_head_dim * 128 * 4;
+        let n_gdp = self.kv.gdp_conv.len();
+        if conv_bytes.len() != n_gdp * conv_stride || ssm_bytes.len() != n_gdp * ssm_stride {
+            return Err(format!(
+                "GDP snapshot size mismatch: conv={}/{} ssm={}/{}",
+                conv_bytes.len(),
+                n_gdp * conv_stride,
+                ssm_bytes.len(),
+                n_gdp * ssm_stride
+            ));
+        }
+        for (i, c) in self.kv.gdp_conv.iter().enumerate() {
+            let off = i * conv_stride;
+            self.drv.htod(
+                c.ptr + (s * conv_stride) as u64,
+                &conv_bytes[off..off + conv_stride],
+                self.stream,
+            )?;
+        }
+        for (i, st) in self.kv.gdp_ssm.iter().enumerate() {
+            let off = i * ssm_stride;
+            self.drv.htod(
+                st.ptr + (s * ssm_stride) as u64,
+                &ssm_bytes[off..off + ssm_stride],
+                self.stream,
+            )?;
+        }
+        // Ensure all async H2D DMAs complete before caller drops host snapshot Vec<u8>s.
+        self.drv.sync_stream(self.stream)?;
         Ok(())
     }
 
@@ -2706,6 +2776,27 @@ impl NemoChonkModel {
         min_p: f32,
         seed: i64,
     ) -> Result<(), String> {
+        let total = prompt_tokens.len();
+        let c_start = total - total.min(self.sc.max_t);
+        self.forward_mtp_prefill_screened_at(
+            prompt_tokens,
+            c_start,
+            first_sampled_tok,
+            temperature,
+            min_p,
+            seed,
+        )
+    }
+
+    pub fn forward_mtp_prefill_screened_at(
+        &mut self,
+        prompt_tokens: &[u32],
+        start_pos: usize,
+        first_sampled_tok: u32,
+        temperature: f32,
+        min_p: f32,
+        seed: i64,
+    ) -> Result<(), String> {
         let Some(ref mtp_ref) = self.w.mtp else {
             return Ok(());
         };
@@ -2722,8 +2813,8 @@ impl NemoChonkModel {
             .ptr;
 
         let total = prompt_tokens.len();
-        let c_len = total.min(self.sc.max_t);
-        let c_start = total - c_len;
+        let c_start = start_pos.max(total.saturating_sub(self.sc.max_t));
+        let c_len = total - c_start;
         let mut shifted_ids = Vec::with_capacity(c_len);
         shifted_ids.extend_from_slice(&prompt_tokens[c_start + 1..]);
         shifted_ids.push(first_sampled_tok);
@@ -3433,34 +3524,85 @@ impl NemoChonkModel {
         inv_temp: f32,
         min_p_logit_cutoff: f32,
     ) -> Result<Option<AikoSampleFilterOut>, String> {
+        self.forward_prefill_for_mtp_cached(
+            tokens,
+            0,
+            false,
+            None,
+            None,
+            inv_temp,
+            min_p_logit_cutoff,
+        )
+        .map(|(f, _)| f)
+    }
+
+    /// Prefill `tokens[start_pos..]` for solo BS=1 MTP mode, optionally restoring a prefix
+    /// snapshot (`has_init_first = true`) and snapshotting GDP + `last_hidden_bf16` at
+    /// `save_boundary` (must be a multiple of `KV_BLOCK_SIZE`, `start_pos < save_boundary < tokens.len()`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn forward_prefill_for_mtp_cached(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        has_init_first: bool,
+        save_boundary: Option<usize>,
+        cached_last_h: Option<&[u8]>,
+        inv_temp: f32,
+        min_p_logit_cutoff: f32,
+    ) -> Result<
+        (
+            Option<AikoSampleFilterOut>,
+            Option<(usize, Vec<u8>, Vec<u8>, Vec<u8>)>,
+        ),
+        String,
+    > {
         let m = tokens.len();
-        if m == 0 || m > self.kv.max_seq_len {
+        if m == 0 || m > self.kv.max_seq_len || start_pos >= m {
             return Err(format!(
-                "invalid prefill length {m} (max_seq_len={})",
+                "invalid prefill length {m} start_pos={start_pos} (max_seq_len={})",
                 self.kv.max_seq_len
             ));
         }
         let h = self.w.cfg.dim;
         let vocab = self.w.cfg.vocab_size as i32;
         let chunk_cap = self.sc.max_t;
-        let mut offset = 0usize;
+        let suffix_len = m - start_pos;
+        let save_with_cached_h = cached_last_h.is_some() && suffix_len < chunk_cap;
+        if save_with_cached_h {
+            let lh = cached_last_h.unwrap();
+            self.drv
+                .htod(self.sc.target_hidden_save.ptr, lh, self.stream)?;
+        }
+        let mut hidden_cursor = if save_with_cached_h { 1usize } else { 0usize };
+        let mut saved_gdp: Option<PendingGdpSnap> = None;
+        let mut offset = start_pos;
+        let mut ids_bytes: Vec<u8> = Vec::with_capacity(chunk_cap * 4);
+        let mut pos_bytes: Vec<u8> = Vec::with_capacity(chunk_cap * 4);
+        let mut row_ends_bytes: Vec<u8> = Vec::with_capacity(chunk_cap * 4);
+        let sidx_bytes: [u8; 4] = 0i32.to_le_bytes();
+
         while offset < m {
-            let c_len = (m - offset).min(chunk_cap);
+            let mut c_len = (m - offset).min(chunk_cap);
+            // Stop cleanly at `save_boundary` so GDP + last_hidden are snapshotted at exact block boundary.
+            let mut do_save = false;
+            if let Some(sb) = save_boundary {
+                if sb > offset && sb <= offset + c_len {
+                    c_len = sb - offset;
+                    do_save = true;
+                }
+            }
             let is_last = offset + c_len == m;
             let chunk_toks = &tokens[offset..offset + c_len];
-            let ids_bytes: Vec<u8> = chunk_toks
-                .iter()
-                .flat_map(|&t| (t as i32).to_le_bytes())
-                .collect();
-            let pos_bytes: Vec<u8> = (0..c_len)
-                .flat_map(|i| ((offset + i) as i32).to_le_bytes())
-                .collect();
-            let row_ends_bytes: Vec<u8> = (0..c_len)
-                .flat_map(|i| ((offset + i + 1) as i32).to_le_bytes())
-                .collect();
+            ids_bytes.clear();
+            pos_bytes.clear();
+            row_ends_bytes.clear();
+            for (i, &t) in chunk_toks.iter().enumerate() {
+                ids_bytes.extend_from_slice(&(t as i32).to_le_bytes());
+                pos_bytes.extend_from_slice(&((offset + i) as i32).to_le_bytes());
+                row_ends_bytes.extend_from_slice(&((offset + i + 1) as i32).to_le_bytes());
+            }
             let qsl_bytes: [u8; 8] = unsafe { std::mem::transmute([0i32, c_len as i32]) };
-            let sidx_bytes: [u8; 4] = 0i32.to_le_bytes();
-            let has_init: [u8; 1] = [u8::from(offset > 0)];
+            let has_init: [u8; 1] = [u8::from(offset > start_pos || has_init_first)];
             self.drv
                 .htod(self.sc.ids_i32.ptr, &ids_bytes, self.stream)?;
             self.drv
@@ -3474,13 +3616,28 @@ impl NemoChonkModel {
             self.drv
                 .htod(self.sc.has_init_u8.ptr, &has_init, self.stream)?;
             self.enqueue_forward_body(c_len, offset, 0, is_last, false)?;
-            if is_last {
+            if save_with_cached_h {
+                self.drv.dtod(
+                    self.sc.target_hidden_save.ptr + (hidden_cursor * h * 2) as u64,
+                    self.sc.norm_x.ptr,
+                    c_len * h * 2,
+                    self.stream,
+                )?;
+                hidden_cursor += c_len;
+            } else if is_last {
                 self.drv.dtod(
                     self.sc.target_hidden_save.ptr,
                     self.sc.norm_x.ptr,
                     c_len * h * 2,
                     self.stream,
                 )?;
+            }
+            if do_save {
+                let mut last_h_bf16 = vec![0u8; h * 2];
+                let last_row_ptr = self.sc.norm_x.ptr + ((c_len - 1) as u64) * (h as u64) * 2;
+                self.drv.dtoh(&mut last_h_bf16, last_row_ptr, self.stream)?;
+                let (conv_b, ssm_b) = self.save_gdp_snapshot(0)?;
+                saved_gdp = Some((offset + c_len, conv_b, ssm_b, last_h_bf16));
             }
             offset += c_len;
         }
@@ -3496,7 +3653,10 @@ impl NemoChonkModel {
                 self.stream,
             )
         })?;
-        Ok(self.read_filtered_batch(1)?.into_iter().next().flatten())
+        Ok((
+            self.read_filtered_batch(1)?.into_iter().next().flatten(),
+            saved_gdp,
+        ))
     }
 
     pub fn forward_mtp_prefill(
@@ -5210,15 +5370,36 @@ impl NemoChonkModel {
             total_toks += r.prompt_tokens.len();
             max_len = max_len.max(r.prompt_tokens.len());
         }
+        let mut saved_gdps: Vec<Option<PendingGdpSnap>> =
+            (0..b_cnt).map(|_| None).collect();
         let filtered_outs: Vec<Option<AikoSampleFilterOut>> = if b_cnt == 1 {
             let r = &reqs[0];
             let m = r.prompt_tokens.len();
             let bt_refs: [&[i32]; 1] = [r.block_table];
             self.upload_block_tables(&bt_refs)?;
             let chunk_cap = self.sc.max_t;
-            let mut offset = 0usize;
+            let suffix_len = m - r.start_pos;
+            let save_with_cached_h =
+                run_mtp && r.cached_last_h.is_some() && suffix_len < chunk_cap;
+            if save_with_cached_h {
+                self.drv.htod(
+                    self.sc.target_hidden_save.ptr,
+                    r.cached_last_h.unwrap(),
+                    self.stream,
+                )?;
+            }
+            let mut hidden_cursor = if save_with_cached_h { 1usize } else { 0usize };
+            let mut offset = r.start_pos;
+            let mut last_chunk_len = 1usize;
             while offset < m {
-                let c_len = (m - offset).min(chunk_cap);
+                let mut c_len = (m - offset).min(chunk_cap);
+                let mut do_save = false;
+                if let Some(sb) = r.save_boundary {
+                    if sb > offset && sb <= offset + c_len {
+                        c_len = sb - offset;
+                        do_save = true;
+                    }
+                }
                 let ids: Vec<i32> = r.prompt_tokens[offset..offset + c_len]
                     .iter()
                     .map(|&t| t as i32)
@@ -5241,7 +5422,7 @@ impl NemoChonkModel {
                 self.upload_i32_slice(self.sc.batch_prev_slot_i32.ptr, &[r.gdp_slot])?;
                 self.drv.htod(
                     self.sc.batch_has_init_u8.ptr,
-                    &[u8::from(offset > 0)],
+                    &[u8::from(offset > r.start_pos || r.has_init_first)],
                     self.stream,
                 )?;
                 self.enqueue_forward_body_paged(
@@ -5263,7 +5444,15 @@ impl NemoChonkModel {
                         has_init: self.sc.batch_has_init_u8.ptr,
                     },
                 )?;
-                if run_mtp && offset + c_len == m {
+                if save_with_cached_h {
+                    self.drv.dtod(
+                        self.sc.target_hidden_save.ptr + (hidden_cursor * h * 2) as u64,
+                        self.sc.norm_x.ptr,
+                        c_len * h * 2,
+                        self.stream,
+                    )?;
+                    hidden_cursor += c_len;
+                } else if run_mtp && offset + c_len == m {
                     self.drv.dtod(
                         self.sc.target_hidden_save.ptr,
                         self.sc.norm_x.ptr,
@@ -5271,9 +5460,17 @@ impl NemoChonkModel {
                         self.stream,
                     )?;
                 }
+                if do_save {
+                    let mut last_h_bf16 = vec![0u8; h * 2];
+                    let last_row_ptr = self.sc.norm_x.ptr + ((c_len - 1) as u64) * (h as u64) * 2;
+                    self.drv.dtoh(&mut last_h_bf16, last_row_ptr, self.stream)?;
+                    let (conv_b, ssm_b) = self.save_gdp_snapshot(r.gdp_slot)?;
+                    saved_gdps[0] = Some((offset + c_len, conv_b, ssm_b, last_h_bf16));
+                }
+                last_chunk_len = c_len;
                 offset += c_len;
             }
-            let last_h = self.sc.norm_x.ptr + (((m - 1) % chunk_cap) as u64) * (h as u64) * 2;
+            let last_h = self.sc.norm_x.ptr + ((last_chunk_len - 1) as u64) * (h as u64) * 2;
             self.lm_head(last_h, vocab, h as i32)?;
             self.k.check("pp_sample_filter_1", unsafe {
                 (self.k.sample_filter_f32)(
@@ -5390,9 +5587,11 @@ impl NemoChonkModel {
 
         Ok(filtered_outs
             .into_iter()
-            .map(|f| PagedPrefillOut {
+            .zip(saved_gdps)
+            .map(|(f, saved_gdp)| PagedPrefillOut {
                 filtered: f,
                 draft_0: None,
+                saved_gdp,
             })
             .collect())
     }
@@ -5454,8 +5653,8 @@ impl NemoChonkModel {
         let hidden_src_ptr = if b_cnt == 1 {
             let r = &reqs[0];
             let total = r.prompt_tokens.len();
-            let c_len = total.min(chunk_cap);
-            let c_start = total - c_len;
+            let c_start = r.start_pos.max(total.saturating_sub(chunk_cap));
+            let c_len = total - c_start;
             for &t in &r.prompt_tokens[c_start + 1..] {
                 ids.push(t as i32);
             }
@@ -6454,6 +6653,10 @@ pub struct PagedPrefillReq<'a> {
     pub prompt_tokens: &'a [u32],
     pub block_table: &'a [i32],
     pub gdp_slot: i32,
+    pub start_pos: usize,
+    pub has_init_first: bool,
+    pub save_boundary: Option<usize>,
+    pub cached_last_h: Option<&'a [u8]>,
     pub inv_temp: f32,
     pub min_p_cutoff: f32,
 }
@@ -6461,6 +6664,7 @@ pub struct PagedPrefillReq<'a> {
 pub struct PagedPrefillOut {
     pub filtered: Option<AikoSampleFilterOut>,
     pub draft_0: Option<u32>,
+    pub saved_gdp: Option<PendingGdpSnap>,
 }
 
 pub struct PagedMtpPrefillReq<'a> {
@@ -6471,6 +6675,7 @@ pub struct PagedMtpPrefillReq<'a> {
     pub min_p: f32,
     pub seed: i64,
     pub hidden_offset: usize,
+    pub start_pos: usize,
 }
 
 pub struct PagedDecodeSeq<'a> {

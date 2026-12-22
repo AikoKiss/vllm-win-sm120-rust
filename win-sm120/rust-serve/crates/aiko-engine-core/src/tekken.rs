@@ -197,33 +197,51 @@ impl TekkenTokenizer {
         out
     }
 
-    /// Exact tiktoken-style byte-pair merge loop (minimum rank pair merged first).
+    /// Exact tiktoken-style byte-pair merge loop (minimum rank pair merged first),
+    /// caching per-pair ranks so each merge only re-hashes the two adjacent pairs (`O(L)` lookups).
     fn bpe_encode_piece(&self, piece: &[u8], offset: u32, out: &mut Vec<u32>) {
-        if piece.len() == 1 {
+        let len = piece.len();
+        if len == 0 {
+            return;
+        }
+        if len == 1 {
             if let Some(&r) = self.ranks.get(piece) {
                 out.push(r + offset);
             }
             return;
         }
-        // `parts` stores boundaries of current byte segments on the stack for typical pieces.
-        let mut parts: smallvec::SmallVec<[usize; 64]> = (0..=piece.len()).collect();
-        loop {
+        let mut parts: smallvec::SmallVec<[usize; 64]> = (0..=len).collect();
+        let mut pair_ranks: smallvec::SmallVec<[u32; 64]> = smallvec::SmallVec::with_capacity(len);
+        for i in 0..len - 1 {
+            pair_ranks.push(self.ranks.get(&piece[i..i + 2]).copied().unwrap_or(u32::MAX));
+        }
+        while !pair_ranks.is_empty() {
             let mut min_rank = u32::MAX;
             let mut min_idx = usize::MAX;
-            for i in 0..parts.len().saturating_sub(2) {
-                if let Some(&r) = self.ranks.get(&piece[parts[i]..parts[i + 2]]) {
-                    if r < min_rank {
-                        min_rank = r;
-                        min_idx = i;
-                    }
+            for (i, &r) in pair_ranks.iter().enumerate() {
+                if r < min_rank {
+                    min_rank = r;
+                    min_idx = i;
                 }
             }
             if min_idx == usize::MAX {
                 break;
             }
             parts.remove(min_idx + 1);
-            if parts.len() <= 2 {
-                break;
+            pair_ranks.remove(min_idx);
+            if min_idx > 0 && min_idx - 1 < pair_ranks.len() {
+                pair_ranks[min_idx - 1] = self
+                    .ranks
+                    .get(&piece[parts[min_idx - 1]..parts[min_idx + 1]])
+                    .copied()
+                    .unwrap_or(u32::MAX);
+            }
+            if min_idx < pair_ranks.len() {
+                pair_ranks[min_idx] = self
+                    .ranks
+                    .get(&piece[parts[min_idx]..parts[min_idx + 2]])
+                    .copied()
+                    .unwrap_or(u32::MAX);
             }
         }
         for i in 0..parts.len().saturating_sub(1) {

@@ -8,6 +8,8 @@ pub mod engine;
 pub mod kernels_ffi;
 pub mod loader;
 pub mod model;
+pub mod prefix_cache;
 
 pub use config::ModelConfig;
 pub use engine::{AikoNativeEngine, EngineTelemetrySnapshot, GenerationChunk};
+pub use prefix_cache::PrefixCache;
