@@ -312,7 +312,11 @@ impl AikoDashboard {
     }
 
     pub fn begin_request(&self, path: &str, req_json: &Value) -> String {
-        let model = req_json.get("model").and_then(|v| v.as_str());
+        let model = if self.engine_mode == "native" {
+            Some(self.model_name.as_str())
+        } else {
+            req_json.get("model").and_then(|v| v.as_str())
+        };
         let stream = req_json
             .get("stream")
             .and_then(|v| v.as_bool())
@@ -422,8 +426,9 @@ impl AikoDashboard {
         let decode_ms = ttft_ms
             .map(|t| (elapsed_ms - t).max(1.0))
             .unwrap_or(elapsed_ms.max(1.0));
-        let tok_s = if r.output_tokens_est > 0 {
-            (r.output_tokens_est as f64) * 1000.0 / decode_ms
+        let decode_toks = r.output_tokens_est.saturating_sub(1);
+        let tok_s = if decode_toks > 0 && ttft_ms.is_some() {
+            (decode_toks as f64) * 1000.0 / decode_ms
         } else {
             0.0
         };
@@ -439,7 +444,7 @@ impl AikoDashboard {
             g.totals.prompt_ms += t;
         }
         g.totals.decode_ms += decode_ms;
-        if tok_s > 0.0 && g.best_tok_s.is_none_or(|b| tok_s > b) {
+        if decode_toks >= 8 && decode_ms >= 10.0 && g.best_tok_s.is_none_or(|b| tok_s > b) {
             g.best_tok_s = Some((tok_s * 10.0).round() / 10.0);
         }
         if let Some(ps) = prefill_s {
@@ -512,8 +517,11 @@ impl AikoDashboard {
         let mut pre_s = 0.0;
         for r in g.live_reqs.values() {
             if let Some(ft) = r.first_token_at {
-                let d = ft.elapsed().as_secs_f64().max(0.05);
-                tok_s += (r.output_tokens_est as f64) / d;
+                let dec_toks = r.output_tokens_est.saturating_sub(1);
+                if dec_toks > 0 {
+                    let d = ft.elapsed().as_secs_f64().max(0.05);
+                    tok_s += (dec_toks as f64) / d;
+                }
             } else {
                 let e = r.started.elapsed().as_secs_f64().max(0.05);
                 pre_s += (r.prompt_tokens_est as f64) / e;

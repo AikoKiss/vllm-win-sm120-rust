@@ -260,8 +260,8 @@ pub struct NemoChonkModel {
     pub decode_graph: Option<DecodeGraphCache>,
     pub verify_graphs: [Option<DecodeGraphCache>; MAX_VERIFY_M],
     pub mtp_graphs: [Option<DecodeGraphCache>; MAX_VERIFY_M],
-    pub mtp_update_graphs: HashMap<(usize, bool), CudaGraphExec>,
-    pub mtp_draft_verify_graphs: HashMap<(usize, bool, bool, bool), CudaGraphExec>,
+    pub mtp_update_graphs: HashMap<(usize, bool, u8), CudaGraphExec>,
+    pub mtp_draft_verify_graphs: HashMap<(usize, bool, bool, u8), CudaGraphExec>,
     pub batch_decode_graphs: HashMap<(usize, usize, bool, bool, bool), CudaGraphExec>,
     pub batch_mtp_update_graphs: HashMap<(usize, usize, usize), CudaGraphExec>,
     pub graph_disabled: bool,
@@ -1691,6 +1691,86 @@ impl NemoChonkModel {
                                         self.stream,
                                     )
                                 })?;
+                        } else if meta_mode == 2 {
+                            let score_stride = self.kv.max_seq_len as i32;
+                            self.k.check("pos_plus_one", unsafe {
+                                (self.k.pos_plus_one)(
+                                    self.sc.idx_row_ends.ptr,
+                                    pos_ptr,
+                                    m_i,
+                                    self.stream,
+                                )
+                            })?;
+                            self.k.check("indexer_q_ln", unsafe {
+                                (self.k.layer_norm_bf16)(
+                                    self.sc.idx_q_in.ptr,
+                                    self.sc.norm_x.ptr,
+                                    dw.indexer.q_input_norm_w.ptr,
+                                    dw.indexer.q_input_norm_b.ptr,
+                                    m_i,
+                                    h,
+                                    idx_eps,
+                                    self.stream,
+                                )
+                            })?;
+                            self.linear_mxfp8(
+                                self.sc.idx_q.ptr,
+                                self.sc.idx_q_in.ptr,
+                                &dw.indexer.wq_b,
+                                m_i,
+                            )?;
+                            self.k.check("indexer_q_quant_scale", unsafe {
+                                (self.k.indexer_q_quant_scale)(
+                                    self.sc.idx_q_fp8.ptr,
+                                    self.sc.idx_w_f32.ptr,
+                                    self.sc.idx_q.ptr,
+                                    self.sc.idx_kw.ptr + (idx_d as u64) * 2,
+                                    m_i,
+                                    idx_h,
+                                    idx_kw_dim,
+                                    weights_scale,
+                                    1e-10,
+                                    self.stream,
+                                )
+                            })?;
+                            self.k.check("indexer_mqa_logits_prefill", unsafe {
+                                (self.k.indexer_mqa_logits_prefill)(
+                                    self.sc.idx_scores.ptr,
+                                    self.sc.idx_q_fp8.ptr,
+                                    self.sc.idx_w_f32.ptr,
+                                    self.kv.dsa_idx_k[di].ptr,
+                                    self.sc.idx_row_ends.ptr,
+                                    m_i,
+                                    score_stride,
+                                    self.stream,
+                                )
+                            })?;
+                            self.k.check("dsa_radix_topk", unsafe {
+                                (self.k.dsa_radix_topk)(
+                                    self.sc.idx_topk_ids.ptr,
+                                    self.sc.idx_scores.ptr,
+                                    self.sc.idx_row_ends.ptr,
+                                    m_i,
+                                    score_stride,
+                                    idx_topk,
+                                    self.stream,
+                                )
+                            })?;
+                            self.k
+                                .check("sparse_mqa_fp8_verify_sparse_devpos", unsafe {
+                                    (self.k.sparse_mqa_fp8_verify_sparse_devpos)(
+                                        mqa_out,
+                                        self.sc.mqa_q.ptr,
+                                        self.kv.dsa_kv[di].ptr,
+                                        pos_ptr,
+                                        self.sc.idx_topk_ids.ptr,
+                                        m_i,
+                                        hq,
+                                        idx_topk,
+                                        sm_scale,
+                                        self.stream,
+                                    )
+                                })?;
                         } else if m == 1 {
                             if seq_kv <= idx_topk {
                                 self.k.check("sparse_mqa_fp8_decode_devpos", unsafe {
@@ -1705,6 +1785,15 @@ impl NemoChonkModel {
                                     )
                                 })?;
                             } else {
+                                let score_stride = self.kv.max_seq_len as i32;
+                                self.k.check("pos_plus_one", unsafe {
+                                    (self.k.pos_plus_one)(
+                                        self.sc.idx_row_ends.ptr,
+                                        pos_ptr,
+                                        1,
+                                        self.stream,
+                                    )
+                                })?;
                                 self.k.check("indexer_q_ln", unsafe {
                                     (self.k.layer_norm_bf16)(
                                         self.sc.idx_q_in.ptr,
@@ -1745,7 +1834,7 @@ impl NemoChonkModel {
                                         self.kv.dsa_idx_k[di].ptr,
                                         self.sc.idx_row_ends.ptr,
                                         1,
-                                        seq_kv,
+                                        score_stride,
                                         self.stream,
                                     )
                                 })?;
@@ -1755,30 +1844,26 @@ impl NemoChonkModel {
                                         self.sc.idx_scores.ptr,
                                         self.sc.idx_row_ends.ptr,
                                         1,
-                                        seq_kv,
+                                        score_stride,
                                         idx_topk,
                                         self.stream,
                                     )
                                 })?;
-                                self.k.check("sparse_mqa_fp8_decode", unsafe {
-                                    (self.k.sparse_mqa_fp8_decode)(
-                                        mqa_out,
-                                        self.sc.mqa_lse.ptr,
-                                        self.sc.mqa_pout.ptr,
-                                        self.sc.mqa_plse.ptr,
-                                        q_ptr,
-                                        self.kv.dsa_kv[di].ptr,
-                                        self.sc.idx_topk_ids.ptr,
-                                        0,
-                                        1,
-                                        hq,
-                                        seq_kv,
-                                        idx_topk,
-                                        sm_scale,
-                                        4,
-                                        self.stream,
-                                    )
-                                })?;
+                                self.k
+                                    .check("sparse_mqa_fp8_verify_sparse_devpos", unsafe {
+                                        (self.k.sparse_mqa_fp8_verify_sparse_devpos)(
+                                            mqa_out,
+                                            q_ptr,
+                                            self.kv.dsa_kv[di].ptr,
+                                            pos_ptr,
+                                            self.sc.idx_topk_ids.ptr,
+                                            1,
+                                            hq,
+                                            idx_topk,
+                                            sm_scale,
+                                            self.stream,
+                                        )
+                                    })?;
                             }
                         } else {
                             self.k.check("kv_dequant_fp8_to_bf16", unsafe {
@@ -2373,6 +2458,17 @@ impl NemoChonkModel {
                     self.stream,
                 )
             })?;
+            let is_sparse_devpos = use_devpos_attn && m <= MAX_VERIFY_M;
+            let score_stride = if is_sparse_devpos {
+                self.kv.max_seq_len as i32
+            } else {
+                seq_kv
+            };
+            if is_sparse_devpos {
+                self.k.check("mtp_pos_plus_one", unsafe {
+                    (self.k.pos_plus_one)(self.sc.idx_row_ends.ptr, pos_ptr, m_i, self.stream)
+                })?;
+            }
             self.k.check("mtp_indexer_mqa_logits_prefill", unsafe {
                 (self.k.indexer_mqa_logits_prefill)(
                     self.sc.idx_scores.ptr,
@@ -2381,7 +2477,7 @@ impl NemoChonkModel {
                     mtp_ik,
                     self.sc.idx_row_ends.ptr,
                     m_i,
-                    seq_kv,
+                    score_stride,
                     self.stream,
                 )
             })?;
@@ -2391,25 +2487,42 @@ impl NemoChonkModel {
                     self.sc.idx_scores.ptr,
                     self.sc.idx_row_ends.ptr,
                     m_i,
-                    seq_kv,
+                    score_stride,
                     idx_topk,
                     self.stream,
                 )
             })?;
-            self.k.check("mtp_mqa_bf16_prefill_sparse", unsafe {
-                (self.k.mqa_bf16_prefill_sparse)(
-                    mqa_out,
-                    mtp_q_ptr,
-                    mtp_kv,
-                    self.sc.idx_topk_ids.ptr,
-                    m_i,
-                    hq,
-                    seq_kv,
-                    idx_topk,
-                    sm_scale,
-                    self.stream,
-                )
-            })?;
+            if is_sparse_devpos {
+                self.k.check("mtp_mqa_bf16_verify_sparse_devpos", unsafe {
+                    (self.k.mqa_bf16_verify_sparse_devpos)(
+                        mqa_out,
+                        mtp_q_ptr,
+                        mtp_kv,
+                        pos_ptr,
+                        self.sc.idx_topk_ids.ptr,
+                        m_i,
+                        hq,
+                        idx_topk,
+                        sm_scale,
+                        self.stream,
+                    )
+                })?;
+            } else {
+                self.k.check("mtp_mqa_bf16_prefill_sparse", unsafe {
+                    (self.k.mqa_bf16_prefill_sparse)(
+                        mqa_out,
+                        mtp_q_ptr,
+                        mtp_kv,
+                        self.sc.idx_topk_ids.ptr,
+                        m_i,
+                        hq,
+                        seq_kv,
+                        idx_topk,
+                        sm_scale,
+                        self.stream,
+                    )
+                })?;
+            }
         }
         self.linear_mxfp8(self.sc.proj_out.ptr, mqa_out, &mtp.dsa.wo, m_i)?;
 
@@ -2715,13 +2828,24 @@ impl NemoChonkModel {
         let ids_ptr = self.sc.mtp_meta_dev.ptr;
         let pos_ptr = self.sc.mtp_meta_dev.ptr + 24;
         let last_h = self.sc.mtp_h_out.ptr + ((m - 1) as u64) * (h as u64) * 2;
-        let can_graph = (start_pos + m) <= self.w.cfg.dsa.topk && !self.graph_disabled;
+        let ctx_mode: u8 = if (start_pos + m) > self.w.cfg.dsa.topk {
+            2
+        } else if start_pos >= 320 {
+            1
+        } else {
+            0
+        };
+        let mqa_splits = if ctx_mode > 0 { 8 } else { 1 };
+        let can_graph = !self.graph_disabled;
 
         if can_graph {
-            let key = (m, greedy);
+            let key = (m, greedy, ctx_mode);
             if !self.mtp_update_graphs.contains_key(&key)
                 && self.drv.begin_capture(self.stream).is_ok()
             {
+                unsafe {
+                    let _ = (self.k.set_mqa_splits_override)(mqa_splits);
+                }
                 let body_res = unsafe {
                     self.enqueue_mtp_body(
                         &*mtp,
@@ -2785,9 +2909,12 @@ impl NemoChonkModel {
                     })
                 });
                 let end_res = self.drv.end_capture_instantiate(self.stream);
+                unsafe {
+                    let _ = (self.k.set_mqa_splits_override)(0);
+                }
                 match (body_res, end_res) {
                     (Ok(()), Ok(exec)) => {
-                        eprintln!("[aiko-infer] Captured screened MTP update CUDA graph (M={m}, greedy={greedy})");
+                        eprintln!("[aiko-infer] Captured screened MTP update CUDA graph (M={m}, greedy={greedy}, ctx_mode={ctx_mode})");
                         self.mtp_update_graphs.insert(key, exec);
                     }
                     (e1, e2) => {
@@ -3119,12 +3246,20 @@ impl NemoChonkModel {
             Ok(())
         };
 
-        let long_ctx = target_pos >= 320;
-        let mqa_splits = if long_ctx { 8 } else { 1 };
-        let can_graph = (target_pos + m) <= self.w.cfg.dsa.topk && !self.graph_disabled;
+        let idx_topk = self.w.cfg.dsa.topk;
+        let ctx_mode: u8 = if (target_pos + m) > idx_topk {
+            2
+        } else if target_pos >= 320 {
+            1
+        } else {
+            0
+        };
+        let mqa_splits = if ctx_mode > 0 { 8 } else { 1 };
+        let can_graph =
+            !(self.graph_disabled || (target_pos <= idx_topk && target_pos + m > idx_topk));
         let mut launched_graph = false;
         if can_graph {
-            let key = (k, greedy, use_block_verif, long_ctx);
+            let key = (k, greedy, use_block_verif, ctx_mode);
             if !self.mtp_draft_verify_graphs.contains_key(&key)
                 && self.drv.begin_capture(self.stream).is_ok()
             {
@@ -3138,7 +3273,7 @@ impl NemoChonkModel {
                 let end_res = self.drv.end_capture_instantiate(self.stream);
                 match (body_res, end_res) {
                     (Ok(()), Ok(exec)) => {
-                        eprintln!("[aiko-infer] Captured FUSED MTP draft+verify CUDA graph (k={k}, M={m}, greedy={greedy}, block_verif={use_block_verif}, long_ctx={long_ctx})");
+                        eprintln!("[aiko-infer] Captured FUSED MTP draft+verify CUDA graph (k={k}, M={m}, greedy={greedy}, block_verif={use_block_verif}, ctx_mode={ctx_mode})");
                         self.mtp_draft_verify_graphs.insert(key, exec);
                     }
                     (e1, e2) => {

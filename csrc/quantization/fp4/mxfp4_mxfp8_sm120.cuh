@@ -2366,7 +2366,6 @@ wide_write_read_rms_norm_sm120_kernel(
   const int h_u4 = H >> 3;
 
   vllm::pdl::pdl_wait();
-  vllm::pdl::pdl_launch_dependents();
 
   float w_f[3], ret_f[3], r1_f[3], r2_f[3];
 #pragma unroll
@@ -2506,9 +2505,11 @@ wide_write_read_rms_norm_sm120_kernel(
         }
         *reinterpret_cast<uint4*>(out2 + static_cast<int64_t>(row) * out2_s0 + i * 8) = ov2;
       }
+      vllm::pdl::pdl_launch_dependents();
       return;
     }
   }
+  vllm::pdl::pdl_launch_dependents();
 }
 
 template <typename ActT, typename IdxT>
@@ -2698,12 +2699,12 @@ __global__ void __launch_bounds__(128)
   const float w0 = scalar_to_f32<WeightT>(weight[col0]);
   const float w1 = scalar_to_f32<WeightT>(weight[col1]);
 
-  vllm::pdl::pdl_launch_dependents();
-
   out[static_cast<int64_t>(tok) * o_s0 + col0] =
       float_to_act<ActT>(z0 * inv_rms * w0);
   out[static_cast<int64_t>(tok) * o_s0 + col1] =
       float_to_act<ActT>(z1 * inv_rms * w1);
+
+  vllm::pdl::pdl_launch_dependents();
 }
 
 // ============================================================================

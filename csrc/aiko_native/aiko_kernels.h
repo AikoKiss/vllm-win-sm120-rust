@@ -454,6 +454,21 @@ AIKO_API int32_t aiko_stage_batch_draft0_from_dev(
     const int64_t* out_draft_tok_i64, int32_t b_cnt, int32_t stride,
     uint64_t stream);
 
+/* CUDA-graph-safe row_ends[i] = pos_i32[i] + 1 for sparse long-context solo verify */
+AIKO_API int32_t aiko_pos_plus_one(
+    int32_t* out_ends, const int32_t* pos_i32, int32_t num_tokens, uint64_t stream);
+
+/* Direct FP8/BF16 sparse Split-KV MMA MQA verify (zero full-KV dequant, graph-safe) */
+AIKO_API int32_t aiko_sparse_mqa_fp8_verify_sparse_devpos(
+    void* out_bf16, const void* q_bf16, const uint8_t* kv_528b,
+    const int32_t* dev_pos_arr, const int32_t* topk_indices,
+    int32_t num_tokens, int32_t H, int32_t index_topk, float sm_scale, uint64_t stream);
+
+AIKO_API int32_t aiko_mqa_bf16_verify_sparse_devpos(
+    void* out_bf16, const void* q_bf16, const void* kv_bf16_512,
+    const int32_t* dev_pos_arr, const int32_t* topk_indices,
+    int32_t num_tokens, int32_t H, int32_t index_topk, float sm_scale, uint64_t stream);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

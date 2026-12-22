@@ -1176,6 +1176,8 @@ vllm:dynamic_mtp_k {}\n",
             }
             if is_chat {
                 let tok_ns = Arc::clone(&eng_c.tokenizer);
+                let dash_ns = Arc::clone(&state.dash);
+                let rid_ns = rid.clone();
                 let out = tokio::task::spawn_blocking(move || {
                     let mut parser = MistralOutputParser::new();
                     let mut reasoning = String::new();
@@ -1194,11 +1196,40 @@ vllm:dynamic_mtp_k {}\n",
                             if chunk.finish_reason.is_some() {
                                 parser.finish(&mut events);
                             }
+                            let mut emitted = false;
                             for ev in events.drain(..) {
                                 match ev {
-                                    MistralParsedEvent::Reasoning(s) => reasoning.push_str(&s),
-                                    MistralParsedEvent::Content(s) => content.push_str(&s),
+                                    MistralParsedEvent::Reasoning(s) => {
+                                        emitted = true;
+                                        dash_ns.record_native_token(
+                                            &rid_ns,
+                                            "",
+                                            &s,
+                                            chunk.prompt_tokens,
+                                            chunk.completion_tokens,
+                                        );
+                                        reasoning.push_str(&s);
+                                    }
+                                    MistralParsedEvent::Content(s) => {
+                                        emitted = true;
+                                        dash_ns.record_native_token(
+                                            &rid_ns,
+                                            &s,
+                                            "",
+                                            chunk.prompt_tokens,
+                                            chunk.completion_tokens,
+                                        );
+                                        content.push_str(&s);
+                                    }
                                     MistralParsedEvent::ToolCallStart { index, id, name } => {
+                                        emitted = true;
+                                        dash_ns.record_native_token(
+                                            &rid_ns,
+                                            "",
+                                            "",
+                                            chunk.prompt_tokens,
+                                            chunk.completion_tokens,
+                                        );
                                         while tool_calls.len() <= index {
                                             tool_calls.push(ChatToolCall {
                                                 id: String::new(),
@@ -1216,6 +1247,15 @@ vllm:dynamic_mtp_k {}\n",
                                     }
                                 }
                             }
+                            if !emitted {
+                                dash_ns.record_native_token(
+                                    &rid_ns,
+                                    "",
+                                    "",
+                                    chunk.prompt_tokens,
+                                    chunk.completion_tokens,
+                                );
+                            }
                             true
                         },
                     );
@@ -1224,9 +1264,6 @@ vllm:dynamic_mtp_k {}\n",
                 .await;
                 return match out {
                     Ok(Ok((reasoning, content, tool_calls, pt, ct))) => {
-                        state
-                            .dash
-                            .record_native_token(&rid, &content, &reasoning, pt, ct);
                         state.dash.finish_request(&rid, 200, None);
                         let has_tools = !tool_calls.is_empty();
                         let finish_reason = if ct >= max_tokens {
@@ -1293,13 +1330,23 @@ vllm:dynamic_mtp_k {}\n",
                     }
                 };
             }
+            let dash_ns = Arc::clone(&state.dash);
+            let rid_ns = rid.clone();
             let out = tokio::task::spawn_blocking(move || {
-                eng_c.generate_text_with_logprobs(prompt_tokens, &sp, logprobs_k, |_| true)
+                eng_c.generate_text_with_logprobs(prompt_tokens, &sp, logprobs_k, |chunk| {
+                    dash_ns.record_native_token(
+                        &rid_ns,
+                        &chunk.text,
+                        "",
+                        chunk.prompt_tokens,
+                        chunk.completion_tokens,
+                    );
+                    true
+                })
             })
             .await;
             return match out {
                 Ok(Ok((text, pt, ct, top_lps))) => {
-                    state.dash.record_native_token(&rid, &text, "", pt, ct);
                     state.dash.finish_request(&rid, 200, None);
                     let finish_reason = if ct >= max_tokens { "length" } else { "stop" };
                     let lp_json = if logprobs_k > 0 {

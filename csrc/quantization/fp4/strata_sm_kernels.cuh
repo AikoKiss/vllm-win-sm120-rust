@@ -1883,6 +1883,7 @@ __global__ void __launch_bounds__(NUM_WARPS * 32)
   }
 
   __shared__ uint64_t warp_best[NUM_WARPS];
+  __shared__ uint64_t round_best;
   __shared__ int32_t sel_ids[32];
   __shared__ float sel_w[32];
 
@@ -1908,7 +1909,7 @@ __global__ void __launch_bounds__(NUM_WARPS * 32)
       for (int w = 0; w < NUM_WARPS; ++w) {
         if (warp_best[w] > best) best = warp_best[w];
       }
-      warp_best[0] = best;
+      round_best = best;
       int32_t best_id = static_cast<int32_t>(
           num_experts - 1 - static_cast<int>(best & 0xFFFFFFFFULL));
       sel_ids[k] = best_id;
@@ -1916,7 +1917,7 @@ __global__ void __launch_bounds__(NUM_WARPS * 32)
       sel_w[k] = 1.0f / (1.0f + expf(-wl));
     }
     __syncthreads();
-    best = warp_best[0];
+    best = round_best;
     for (int i = 0; i < n_items; ++i) {
       if (my_keys[i] == best) my_keys[i] = 0ULL;
     }

@@ -841,6 +841,11 @@ pub struct AikoKernels {
     pub split_qkv_pack_fp8_kv: unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, u64) -> i32,
     pub split_qkv_write_bf16_kv: unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, u64) -> i32,
     pub set_mqa_splits_override: unsafe extern "C" fn(i32) -> i32,
+    pub pos_plus_one: unsafe extern "C" fn(u64, u64, i32, u64) -> i32,
+    pub sparse_mqa_fp8_verify_sparse_devpos:
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, f32, u64) -> i32,
+    pub mqa_bf16_verify_sparse_devpos:
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, f32, u64) -> i32,
     pub gather_rows_bf16: unsafe extern "C" fn(u64, u64, u64, i32, i32, u64) -> i32,
     pub sparse_mqa_fp8_decode_paged: unsafe extern "C" fn(
         u64,
@@ -1087,6 +1092,13 @@ impl AikoKernels {
                     .map_err(|e| e.to_string())?,
                 set_mqa_splits_override: *lib
                     .get(b"aiko_set_mqa_splits_override\0")
+                    .map_err(|e| e.to_string())?,
+                pos_plus_one: *lib.get(b"aiko_pos_plus_one\0").map_err(|e| e.to_string())?,
+                sparse_mqa_fp8_verify_sparse_devpos: *lib
+                    .get(b"aiko_sparse_mqa_fp8_verify_sparse_devpos\0")
+                    .map_err(|e| e.to_string())?,
+                mqa_bf16_verify_sparse_devpos: *lib
+                    .get(b"aiko_mqa_bf16_verify_sparse_devpos\0")
                     .map_err(|e| e.to_string())?,
                 gather_rows_bf16: *lib
                     .get(b"aiko_gather_rows_bf16\0")

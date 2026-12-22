@@ -2160,6 +2160,8 @@ indexer_mqa_logits_prefill_kernel(
   if (tok >= num_tokens) return;
   int32_t end = row_ends[tok];
   if (end > score_stride) end = score_stride;
+  int32_t k_start = static_cast<int32_t>(blockIdx.y) * 64;
+  if (k_start >= end) return;
   int32_t tid = threadIdx.x;
   __shared__ float smem_q[4][128];
   __shared__ float smem_w[4];
@@ -2184,7 +2186,7 @@ indexer_mqa_logits_prefill_kernel(
   const int d0 = sub * 32;
   float* out_row = out_scores + static_cast<int64_t>(tok) * score_stride;
 
-  for (int base = 0; base < end; base += 64) {
+  for (int base = k_start; base < end; base += static_cast<int>(gridDim.y) * 64) {
     int pos = base + ki_off;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     const uint8_t* k_row = nullptr;
@@ -3258,7 +3260,10 @@ AIKO_API int32_t aiko_indexer_mqa_logits_prefill(
         num_tokens, score_stride);
     return check_cuda(cudaGetLastError(), "indexer_mqa_logits_prefill_mma");
   }
-  indexer_mqa_logits_prefill_kernel<<<num_tokens, 256, 0, st>>>(
+  int32_t k_splits = (num_tokens < 16 && score_stride >= 1024)
+      ? std::min<int32_t>(64, std::max<int32_t>(1, 160 / num_tokens))
+      : 1;
+  indexer_mqa_logits_prefill_kernel<<<dim3(num_tokens, k_splits), 256, 0, st>>>(
       out_scores, q_fp8, weights_f32, idx_k_cache_132b, row_ends,
       num_tokens, score_stride);
   return check_cuda(cudaGetLastError(), "indexer_mqa_logits_prefill");
@@ -3660,6 +3665,46 @@ AIKO_API int32_t aiko_sparse_mqa_fp8_verify_causal_devpos(
       static_cast<const __nv_bfloat16*>(q_bf16),
       kv_528b, dev_pos_arr, M, H, sm_log2);
   return check_cuda(cudaGetLastError(), "sparse_mqa_fp8_verify_causal_devpos");
+}
+
+__global__ void pos_plus_one_kernel(
+    int32_t* __restrict__ out_ends,
+    const int32_t* __restrict__ pos_i32,
+    int32_t num_tokens) {
+  int32_t i = static_cast<int32_t>(threadIdx.x);
+  if (i < num_tokens) out_ends[i] = pos_i32[i] + 1;
+}
+
+AIKO_API int32_t aiko_pos_plus_one(
+    int32_t* out_ends, const int32_t* pos_i32, int32_t num_tokens, uint64_t stream) {
+  if (num_tokens <= 0) return 0;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+  int32_t threads = (num_tokens < 32) ? 32 : ((num_tokens + 31) & ~31);
+  if (threads > 1024) threads = 1024;
+  pos_plus_one_kernel<<<1, threads, 0, st>>>(out_ends, pos_i32, num_tokens);
+  return check_cuda(cudaGetLastError(), "pos_plus_one");
+}
+
+AIKO_API int32_t aiko_sparse_mqa_fp8_verify_sparse_devpos(
+    void* out_bf16, const void* q_bf16, const uint8_t* kv_528b,
+    const int32_t* dev_pos_arr, const int32_t* topk_indices,
+    int32_t num_tokens, int32_t H, int32_t index_topk, float sm_scale, uint64_t stream) {
+  if (num_tokens <= 0 || H <= 0 || index_topk <= 0) return 0;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+  return launch_mqa_mma_dispatch<true, false, true>(
+      out_bf16, q_bf16, kv_528b, nullptr, nullptr, dev_pos_arr, nullptr, 0,
+      topk_indices, index_topk, num_tokens, H, sm_scale, st);
+}
+
+AIKO_API int32_t aiko_mqa_bf16_verify_sparse_devpos(
+    void* out_bf16, const void* q_bf16, const void* kv_bf16_512,
+    const int32_t* dev_pos_arr, const int32_t* topk_indices,
+    int32_t num_tokens, int32_t H, int32_t index_topk, float sm_scale, uint64_t stream) {
+  if (num_tokens <= 0 || H <= 0 || index_topk <= 0) return 0;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+  return launch_mqa_mma_dispatch<false, false, true>(
+      out_bf16, q_bf16, nullptr, kv_bf16_512, nullptr, dev_pos_arr, nullptr, 0,
+      topk_indices, index_topk, num_tokens, H, sm_scale, st);
 }
 
 AIKO_API int32_t aiko_gdp_conv1d_spec_state_write(
@@ -5733,6 +5778,8 @@ indexer_mqa_logits_paged_kernel(
   const int32_t* bt = block_tables + static_cast<int64_t>(seq) * max_blocks_per_seq;
   int32_t end = row_ends[tok];
   if (end > score_stride) end = score_stride;
+  int32_t k_start = static_cast<int32_t>(blockIdx.y) * 64;
+  if (k_start >= end) return;
   int32_t tid = threadIdx.x;
   __shared__ float smem_q[4][128];
   __shared__ float smem_w[4];
@@ -5757,7 +5804,7 @@ indexer_mqa_logits_paged_kernel(
   const int d0 = sub * 32;
   float* out_row = out_scores + static_cast<int64_t>(tok) * score_stride;
 
-  for (int base = 0; base < end; base += 64) {
+  for (int base = k_start; base < end; base += static_cast<int>(gridDim.y) * 64) {
     int pos = base + ki_off;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     const uint8_t* k_row = nullptr;
@@ -6472,7 +6519,10 @@ AIKO_API int32_t aiko_indexer_mqa_logits_paged(
         row_ends, block_tables, max_blocks_per_seq, num_tokens, score_stride);
     return check_cuda(cudaGetLastError(), "indexer_mqa_logits_paged_mma");
   }
-  indexer_mqa_logits_paged_kernel<<<num_tokens, 256, 0, st>>>(
+  int32_t k_splits = (num_tokens < 16 && score_stride >= 1024)
+      ? std::min<int32_t>(64, std::max<int32_t>(1, 160 / num_tokens))
+      : 1;
+  indexer_mqa_logits_paged_kernel<<<dim3(num_tokens, k_splits), 256, 0, st>>>(
       out_scores, q_fp8, weights_f32, idx_k_cache_132b, tok_seq_ids,
       row_ends, block_tables, max_blocks_per_seq, num_tokens, score_stride);
   return check_cuda(cudaGetLastError(), "indexer_mqa_logits_paged");
