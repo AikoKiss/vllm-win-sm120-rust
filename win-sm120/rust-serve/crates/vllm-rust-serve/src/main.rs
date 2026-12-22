@@ -100,6 +100,7 @@ struct AppState {
     backend_host: String,
     backend_port: u16,
     gpu_index: i32,
+    served_model_name: String,
     client: Client<HttpConnector, BoxBody<Bytes, hyper::Error>>,
     metrics: Metrics,
     dash: Arc<AikoDashboard>,
@@ -817,7 +818,7 @@ vllm:dynamic_mtp_k {}\n",
             let body = serde_json::json!({
                 "object": "list",
                 "data": [{
-                    "id": eng.model_name,
+                    "id": state.served_model_name,
                     "object": "model",
                     "owned_by": "aiko-super-inference-engine-rust"
                 }]
@@ -972,7 +973,7 @@ vllm:dynamic_mtp_k {}\n",
                 seed,
                 stop: Vec::new(),
             };
-            let model_id = eng.model_name.clone();
+            let model_id = state.served_model_name.clone();
             let eng_c = Arc::clone(eng);
             let dash_c = Arc::clone(&state.dash);
             let rid_c = rid.clone();
@@ -1467,6 +1468,7 @@ struct CliConfig {
     backend_port: u16,
     gpu_index: i32,
     model_name: String,
+    model_name_explicit: bool,
     max_context: u64,
     max_slots: u64,
     web_dir: PathBuf,
@@ -1512,6 +1514,7 @@ fn parse_args() -> CliConfig {
         backend_port: 8107,
         gpu_index: 0,
         model_name: "NemoChonk-Nano-95B-A7B-Preview".to_string(),
+        model_name_explicit: false,
         max_context: 1_048_576,
         max_slots: 64,
         web_dir: PathBuf::from("vllm/entrypoints/serve/aiko_dashboard/web"),
@@ -1563,6 +1566,7 @@ fn parse_args() -> CliConfig {
             "--model-name" => {
                 if let Some(v) = args.next() {
                     cfg.model_name = v;
+                    cfg.model_name_explicit = true;
                 }
             }
             "--max-context" => {
@@ -1712,9 +1716,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             model_dir, dll_path
         );
         let eng = AikoNativeEngine::load(&model_dir, &dll_path, cfg.gpu_index, 32768, 8192)?;
+        let served_label = if cfg.model_name_explicit {
+            &cfg.model_name
+        } else {
+            &eng.model_name
+        };
         eprintln!(
             "[vllm-rust-serve] Native engine READY: {} (vocab={}, ZERO Python)",
-            eng.model_name, eng.vocab_size
+            served_label, eng.vocab_size
         );
         let tel_eng = Arc::clone(&eng);
         let tel_dash = Arc::clone(&dash);
@@ -1747,10 +1756,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         None
     };
 
+    let served_model_name = match (&native_engine, cfg.model_name_explicit) {
+        (Some(_), true) | (None, _) => cfg.model_name.clone(),
+        (Some(eng), false) => eng.model_name.clone(),
+    };
+
     let state = Arc::new(AppState {
         backend_host: cfg.backend_host.clone(),
         backend_port: cfg.backend_port,
         gpu_index: cfg.gpu_index,
+        served_model_name,
         client,
         metrics: Metrics::new(),
         dash,
