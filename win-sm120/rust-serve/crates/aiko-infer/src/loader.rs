@@ -25,8 +25,8 @@ pub struct GdpLayerWeights {
     pub wqkv_c12: Option<GpuBuf>,
     pub wo_gate: GpuBuf,
     pub wo_gate_c12: Option<GpuBuf>,
-    pub w_beta: GpuBuf,
-    pub w_decay: GpuBuf,
+    pub w_decay_beta: GpuBuf,
+    pub w_decay_beta_c12: Option<GpuBuf>,
     pub wo: GpuBuf,
     pub wo_c12: Option<GpuBuf>,
     pub conv_w: GpuBuf, // stacked [qkv_dim, 4] BF16
@@ -35,11 +35,22 @@ pub struct GdpLayerWeights {
     pub o_norm: GpuBuf,
 }
 
+pub struct DsaIndexerWeights {
+    pub q_input_norm_w: GpuBuf,
+    pub q_input_norm_b: GpuBuf,
+    pub wq_b: MxFp8Linear,
+    pub wk_weights_proj: GpuBuf, // stacked [128 + 4, 3072] BF16
+    pub k_norm_w: GpuBuf,
+    pub k_norm_b: GpuBuf,
+}
+
 pub struct DsaLayerWeights {
-    pub wq: MxFp8Linear,
-    pub wk: MxFp8Linear,
-    pub wv: MxFp8Linear,
+    pub wqkv: MxFp8Linear,
+    pub nq: usize,
+    pub nk: usize,
+    pub nv: usize,
     pub wo: MxFp8Linear,
+    pub indexer: DsaIndexerWeights,
 }
 
 pub struct DenseFfnWeights {
@@ -51,6 +62,7 @@ pub struct MoeFfnWeights {
     pub shortcut_read_logit_f32: GpuBuf,
     pub shortcut_pre_norm: GpuBuf,
     pub gate_bf16: GpuBuf,
+    pub gate_c12: Option<GpuBuf>,
     pub router_biases_f32: GpuBuf,
     pub down_proj: GpuBuf,
     pub down_proj_c12: Option<GpuBuf>,
@@ -84,14 +96,55 @@ pub struct BlockWeights {
     pub moe: Option<MoeFfnWeights>,
 }
 
+pub struct MtpWeights {
+    pub norm_e: GpuBuf,
+    pub norm_h: GpuBuf,
+    pub norm: GpuBuf,
+    pub eagle_linear: MxFp8Linear,
+    pub attn_norm: GpuBuf,
+    pub dsa: DsaLayerWeights,
+    pub ffn_norm: GpuBuf,
+    pub shortcut_pre_norm: GpuBuf,
+    pub gate_bf16: GpuBuf,
+    pub gate_c12: Option<GpuBuf>,
+    pub router_biases_f32: GpuBuf,
+    pub down_proj: GpuBuf,
+    pub down_proj_c12: Option<GpuBuf>,
+    pub routed_norm: GpuBuf,
+    pub up_proj: GpuBuf,
+    pub up_proj_c12: Option<GpuBuf>,
+    pub experts_w1_fp4: GpuBuf,
+    pub experts_w1_sf: GpuBuf,
+    pub experts_w2_fp4: GpuBuf,
+    pub experts_w2_sf: GpuBuf,
+    pub experts_sf_swizzled: bool,
+    pub shared_w1: MxFp8Linear,
+    pub shared_w2: MxFp8Linear,
+}
+
+pub struct ScreenedLmHeadWeights {
+    pub w_q8: GpuBuf,
+    pub w_scale_g32: GpuBuf,
+    pub w_res_norm_g32: GpuBuf,
+    pub w_q8_norm_g32: GpuBuf,
+    pub w_q6_lo: GpuBuf,
+    pub w_q6_hi: GpuBuf,
+    pub w_scale_g64: GpuBuf,
+    pub w_res_norm_int6: GpuBuf,
+    pub w_had1bit: GpuBuf,
+    pub w_had1bit_alpha: GpuBuf,
+}
+
 pub struct LoadedWeights {
     pub cfg: ModelConfig,
     pub tok_embeddings: GpuBuf,
     pub output_weight: Option<GpuBuf>,
     pub output_c12: Option<GpuBuf>,
+    pub screened_lm_head: Option<ScreenedLmHeadWeights>,
     pub final_norm: GpuBuf,
     pub readout_logit_f32: GpuBuf,
     pub blocks: Vec<BlockWeights>,
+    pub mtp: Option<MtpWeights>,
     pub total_vram_bytes: u64,
 }
 
@@ -310,6 +363,343 @@ fn load_wide_conn(
     })
 }
 
+fn concat_mxfp8_qkv(
+    drv: &CudaDriver,
+    stream: CuStream,
+    wq: MxFp8Linear,
+    wk: MxFp8Linear,
+    wv: MxFp8Linear,
+) -> Result<(MxFp8Linear, usize, usize, usize), String> {
+    if !wq.n.is_multiple_of(128)
+        || !wk.n.is_multiple_of(128)
+        || !wv.n.is_multiple_of(128)
+        || wq.k != wk.k
+        || wq.k != wv.k
+    {
+        return Err(format!(
+            "cannot fuse DSA wqkv: shapes ({},{}) ({},{}) ({},{})",
+            wq.n, wq.k, wk.n, wk.k, wv.n, wv.k
+        ));
+    }
+    let nq = wq.n;
+    let nk = wk.n;
+    let nv = wv.n;
+    let kk = wq.k;
+    let w_fp8 = drv.alloc(wq.w_fp8.bytes + wk.w_fp8.bytes + wv.w_fp8.bytes)?;
+    drv.dtod(w_fp8.ptr, wq.w_fp8.ptr, wq.w_fp8.bytes, stream)?;
+    drv.dtod(
+        w_fp8.ptr + wq.w_fp8.bytes as u64,
+        wk.w_fp8.ptr,
+        wk.w_fp8.bytes,
+        stream,
+    )?;
+    drv.dtod(
+        w_fp8.ptr + (wq.w_fp8.bytes + wk.w_fp8.bytes) as u64,
+        wv.w_fp8.ptr,
+        wv.w_fp8.bytes,
+        stream,
+    )?;
+    let w_sf = drv.alloc(wq.w_sf.bytes + wk.w_sf.bytes + wv.w_sf.bytes)?;
+    drv.dtod(w_sf.ptr, wq.w_sf.ptr, wq.w_sf.bytes, stream)?;
+    drv.dtod(
+        w_sf.ptr + wq.w_sf.bytes as u64,
+        wk.w_sf.ptr,
+        wk.w_sf.bytes,
+        stream,
+    )?;
+    drv.dtod(
+        w_sf.ptr + (wq.w_sf.bytes + wk.w_sf.bytes) as u64,
+        wv.w_sf.ptr,
+        wv.w_sf.bytes,
+        stream,
+    )?;
+    drv.sync_stream(stream)?;
+    drop(wq);
+    drop(wk);
+    drop(wv);
+    Ok((
+        MxFp8Linear {
+            w_fp8,
+            w_sf,
+            n: nq + nk + nv,
+            k: kk,
+        },
+        nq,
+        nk,
+        nv,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_dsa_layer(
+    drv: &CudaDriver,
+    k: &AikoKernels,
+    stream: CuStream,
+    cache: &ShardCache,
+    idx: &CheckpointIndex,
+    lp: &str,
+    total_vram: &mut u64,
+) -> Result<DsaLayerWeights, String> {
+    let (b_iwk, _) = cache.tensor_bytes(idx, &format!("{lp}.attention.indexer.wk.weight"))?;
+    let (b_iwp, _) =
+        cache.tensor_bytes(idx, &format!("{lp}.attention.indexer.weights_proj.weight"))?;
+    let wk_weights_proj = drv.alloc(b_iwk.len() + b_iwp.len())?;
+    drv.htod(wk_weights_proj.ptr, b_iwk, stream)?;
+    drv.htod(wk_weights_proj.ptr + b_iwk.len() as u64, b_iwp, stream)?;
+    *total_vram += wk_weights_proj.bytes as u64;
+    let indexer = DsaIndexerWeights {
+        q_input_norm_w: upload_raw(
+            drv,
+            stream,
+            cache,
+            idx,
+            &format!("{lp}.attention.indexer.q_input_norm.weight"),
+            total_vram,
+        )?,
+        q_input_norm_b: upload_raw(
+            drv,
+            stream,
+            cache,
+            idx,
+            &format!("{lp}.attention.indexer.q_input_norm.bias"),
+            total_vram,
+        )?,
+        wq_b: load_mxfp8_linear(
+            drv,
+            k,
+            stream,
+            cache,
+            idx,
+            &format!("{lp}.attention.indexer.wq_b"),
+            total_vram,
+        )?,
+        wk_weights_proj,
+        k_norm_w: upload_raw(
+            drv,
+            stream,
+            cache,
+            idx,
+            &format!("{lp}.attention.indexer.k_norm.weight"),
+            total_vram,
+        )?,
+        k_norm_b: upload_raw(
+            drv,
+            stream,
+            cache,
+            idx,
+            &format!("{lp}.attention.indexer.k_norm.bias"),
+            total_vram,
+        )?,
+    };
+    let wq = load_mxfp8_linear(
+        drv,
+        k,
+        stream,
+        cache,
+        idx,
+        &format!("{lp}.attention.wq"),
+        total_vram,
+    )?;
+    let wk = load_mxfp8_linear(
+        drv,
+        k,
+        stream,
+        cache,
+        idx,
+        &format!("{lp}.attention.wk"),
+        total_vram,
+    )?;
+    let wv = load_mxfp8_linear(
+        drv,
+        k,
+        stream,
+        cache,
+        idx,
+        &format!("{lp}.attention.wv"),
+        total_vram,
+    )?;
+    let (wqkv, nq, nk, nv) = concat_mxfp8_qkv(drv, stream, wq, wk, wv)?;
+    Ok(DsaLayerWeights {
+        wqkv,
+        nq,
+        nk,
+        nv,
+        wo: load_mxfp8_linear(
+            drv,
+            k,
+            stream,
+            cache,
+            idx,
+            &format!("{lp}.attention.wo"),
+            total_vram,
+        )?,
+        indexer,
+    })
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn load_moe_experts(
+    drv: &CudaDriver,
+    k: &AikoKernels,
+    stream: CuStream,
+    cache: &ShardCache,
+    idx: &CheckpointIndex,
+    lp: &str,
+    cfg: &ModelConfig,
+    total_vram: &mut u64,
+) -> Result<
+    (
+        GpuBuf,
+        Option<GpuBuf>,
+        GpuBuf,
+        GpuBuf,
+        Option<GpuBuf>,
+        GpuBuf,
+        GpuBuf,
+        Option<GpuBuf>,
+        GpuBuf,
+        GpuBuf,
+        GpuBuf,
+        GpuBuf,
+        MxFp8Linear,
+        MxFp8Linear,
+    ),
+    String,
+> {
+    let e_cnt = cfg.moe.num_experts;
+    let e_h = cfg.moe.expert_hidden_dim;
+    let e_l = cfg.moe.expert_latent_dim;
+    let w1_eb = e_h * (e_l / 2);
+    let w1_sfb = e_h * (e_l / 32);
+    let w2_eb = e_l * (e_h / 2);
+    let w2_sfb = e_l * (e_h / 32);
+    let ew1 = drv.alloc(e_cnt * w1_eb)?;
+    let ew1_sf_raw = drv.alloc(e_cnt * w1_sfb)?;
+    let ew2 = drv.alloc(e_cnt * w2_eb)?;
+    let ew2_sf_raw = drv.alloc(e_cnt * w2_sfb)?;
+    for e in 0..e_cnt {
+        let (b1, _) = cache.tensor_bytes(idx, &format!("{lp}.experts.{e}.w1.weight"))?;
+        let (s1, _) = cache.tensor_bytes(idx, &format!("{lp}.experts.{e}.w1.weight_scale"))?;
+        let (b2, _) = cache.tensor_bytes(idx, &format!("{lp}.experts.{e}.w2.weight"))?;
+        let (s2, _) = cache.tensor_bytes(idx, &format!("{lp}.experts.{e}.w2.weight_scale"))?;
+        drv.htod(ew1.ptr + (e * w1_eb) as u64, b1, stream)?;
+        drv.htod(ew1_sf_raw.ptr + (e * w1_sfb) as u64, s1, stream)?;
+        drv.htod(ew2.ptr + (e * w2_eb) as u64, b2, stream)?;
+        drv.htod(ew2_sf_raw.ptr + (e * w2_sfb) as u64, s2, stream)?;
+    }
+    drv.sync_stream(stream)?;
+    let k_blk1 = e_l / 32;
+    let k_pad1 = k_blk1.div_ceil(4) * 4;
+    let n_pad1 = e_h.div_ceil(128) * 128;
+    let ew1_sf = drv.alloc(e_cnt * n_pad1 * k_pad1)?;
+    k.check("mxfp4_swizzle_w1", unsafe {
+        (k.mxfp4_swizzle_scales)(
+            ew1_sf.ptr,
+            ew1_sf_raw.ptr,
+            e_cnt as i32,
+            e_h as i32,
+            k_blk1 as i32,
+            stream,
+        )
+    })?;
+    let n_blk2 = e_h / 32;
+    let n_pad2 = n_blk2.div_ceil(4) * 4;
+    let k_pad2 = e_l.div_ceil(128) * 128;
+    let ew2_sf = drv.alloc(e_cnt * k_pad2 * n_pad2)?;
+    k.check("mxfp4_swizzle_w2", unsafe {
+        (k.mxfp4_swizzle_scales)(
+            ew2_sf.ptr,
+            ew2_sf_raw.ptr,
+            e_cnt as i32,
+            e_l as i32,
+            n_blk2 as i32,
+            stream,
+        )
+    })?;
+    drv.sync_stream(stream)?;
+    drop(ew1_sf_raw);
+    drop(ew2_sf_raw);
+    *total_vram += (ew1.bytes + ew1_sf.bytes + ew2.bytes + ew2_sf.bytes) as u64;
+
+    let gate_bf16 = upload_raw(
+        drv,
+        stream,
+        cache,
+        idx,
+        &format!("{lp}.gate.weight"),
+        total_vram,
+    )?;
+    let gate_c12 = try_encode_bf16_c12(drv, k, stream, &gate_bf16, e_cnt, cfg.dim, total_vram)?;
+    let router_biases_f32 = upload_raw(
+        drv,
+        stream,
+        cache,
+        idx,
+        &format!("{lp}.router_biases"),
+        total_vram,
+    )?;
+    let down_proj = upload_raw(
+        drv,
+        stream,
+        cache,
+        idx,
+        &format!("{lp}.routed_expert_down_proj.weight"),
+        total_vram,
+    )?;
+    let down_proj_c12 = try_encode_bf16_c12(drv, k, stream, &down_proj, e_l, cfg.dim, total_vram)?;
+    let routed_norm = upload_raw(
+        drv,
+        stream,
+        cache,
+        idx,
+        &format!("{lp}.routed_expert_norm.weight"),
+        total_vram,
+    )?;
+    let up_proj = upload_raw(
+        drv,
+        stream,
+        cache,
+        idx,
+        &format!("{lp}.routed_expert_up_proj.weight"),
+        total_vram,
+    )?;
+    let up_proj_c12 = try_encode_bf16_c12(drv, k, stream, &up_proj, cfg.dim, e_l, total_vram)?;
+    let shared_w1 = load_mxfp8_linear(
+        drv,
+        k,
+        stream,
+        cache,
+        idx,
+        &format!("{lp}.shared_experts.w1"),
+        total_vram,
+    )?;
+    let shared_w2 = load_mxfp8_linear(
+        drv,
+        k,
+        stream,
+        cache,
+        idx,
+        &format!("{lp}.shared_experts.w2"),
+        total_vram,
+    )?;
+    Ok((
+        gate_bf16,
+        gate_c12,
+        router_biases_f32,
+        down_proj,
+        down_proj_c12,
+        routed_norm,
+        up_proj,
+        up_proj_c12,
+        ew1,
+        ew1_sf,
+        ew2,
+        ew2_sf,
+        shared_w1,
+        shared_w2,
+    ))
+}
+
 pub fn load_model_weights(
     model_dir: &Path,
     drv: Arc<CudaDriver>,
@@ -342,24 +732,99 @@ pub fn load_model_weights(
         "output.weight",
         &mut total_vram,
     )?;
-    let output_c12 = try_encode_bf16_c12(
-        &drv,
-        &k,
-        stream,
-        &output_raw,
-        cfg.vocab_size,
-        cfg.dim,
-        &mut total_vram,
-    )?;
-    let output_weight = if output_c12.is_some() {
-        total_vram -= output_raw.bytes as u64;
-        drop(output_raw);
+    let v = cfg.vocab_size;
+    let dim = cfg.dim;
+    let (output_weight, output_c12, screened_lm_head) = if dim % 1024 == 0 {
+        let w_q8 = drv.alloc(v * dim)?;
+        let w_scale_g32 = drv.alloc(v * (dim / 32) * 2)?;
+        let w_res_norm_g32 = drv.alloc(v * 4)?;
+        let w_q8_norm_g32 = drv.alloc(v * 4)?;
+        k.check("lm_head_prepare_screen_g32", unsafe {
+            (k.lm_head_prepare_screen_g32)(
+                output_raw.ptr,
+                w_q8.ptr,
+                w_scale_g32.ptr,
+                w_res_norm_g32.ptr,
+                w_q8_norm_g32.ptr,
+                v as i32,
+                dim as i32,
+                stream,
+            )
+        })?;
+        let w_q6_lo = drv.alloc(v * (dim / 2))?;
+        let w_q6_hi = drv.alloc(v * (dim / 4))?;
+        let w_scale_g64 = drv.alloc(v * (dim / 64) * 2)?;
+        let w_res_norm_int6 = drv.alloc(v * 4)?;
+        k.check("lm_head_prepare_screen_int6", unsafe {
+            (k.lm_head_prepare_screen_int6)(
+                output_raw.ptr,
+                w_q6_lo.ptr,
+                w_q6_hi.ptr,
+                w_scale_g64.ptr,
+                w_res_norm_int6.ptr,
+                v as i32,
+                dim as i32,
+                stream,
+            )
+        })?;
+        let w_had1bit = drv.alloc(v * (dim / 32) * 4)?;
+        let w_had1bit_alpha = drv.alloc(v * 2)?;
+        k.check("lm_head_prepare_had1bit", unsafe {
+            (k.lm_head_prepare_had1bit)(
+                output_raw.ptr,
+                w_had1bit.ptr,
+                w_had1bit_alpha.ptr,
+                v as i32,
+                dim as i32,
+                stream,
+            )
+        })?;
+        drv.sync_stream(stream)?;
+        let scr_bytes = (w_q8.bytes
+            + w_scale_g32.bytes
+            + w_res_norm_g32.bytes
+            + w_q8_norm_g32.bytes
+            + w_q6_lo.bytes
+            + w_q6_hi.bytes
+            + w_scale_g64.bytes
+            + w_res_norm_int6.bytes
+            + w_had1bit.bytes
+            + w_had1bit_alpha.bytes) as u64;
+        total_vram += scr_bytes;
         eprintln!(
-            "[aiko-infer]   output.weight losslessly compressed with bf16_c12 (freeing raw BF16)"
+            "[aiko-infer]   prepared 100% lossless screened BF16 LM head (INT8-g32 + INT6-g64 + Had1Bit: +{:.2} GiB VRAM)",
+            scr_bytes as f64 / (1024.0_f64).powi(3)
         );
-        None
+        (
+            Some(output_raw),
+            None,
+            Some(ScreenedLmHeadWeights {
+                w_q8,
+                w_scale_g32,
+                w_res_norm_g32,
+                w_q8_norm_g32,
+                w_q6_lo,
+                w_q6_hi,
+                w_scale_g64,
+                w_res_norm_int6,
+                w_had1bit,
+                w_had1bit_alpha,
+            }),
+        )
     } else {
-        Some(output_raw)
+        let output_c12 =
+            try_encode_bf16_c12(&drv, &k, stream, &output_raw, v, dim, &mut total_vram)?;
+        let output_weight = if output_c12.is_some() {
+            total_vram -= output_raw.bytes as u64;
+            drop(output_raw);
+            eprintln!(
+                "[aiko-infer]   output.weight losslessly compressed with bf16_c12 (freeing raw BF16)"
+            );
+            None
+        } else {
+            Some(output_raw)
+        };
+        (output_weight, output_c12, None)
     };
     let final_norm = upload_raw(&drv, stream, &shards, &idx, "norm.weight", &mut total_vram)?;
     let readout_logit_f32 = upload_bf16_as_f32(
@@ -463,27 +928,30 @@ pub fn load_model_weights(
                     cfg.gdp.n_v_heads * cfg.gdp.v_head_dim,
                     &mut total_vram,
                 )?;
+                let (b_decay, _) =
+                    shards.tensor_bytes(&idx, &format!("{lp}.attention.w_decay.weight"))?;
+                let (b_beta, _) =
+                    shards.tensor_bytes(&idx, &format!("{lp}.attention.w_beta.weight"))?;
+                let w_decay_beta = drv.alloc(b_decay.len() + b_beta.len())?;
+                drv.htod(w_decay_beta.ptr, b_decay, stream)?;
+                drv.htod(w_decay_beta.ptr + b_decay.len() as u64, b_beta, stream)?;
+                total_vram += w_decay_beta.bytes as u64;
+                let w_decay_beta_c12 = try_encode_bf16_c12(
+                    &drv,
+                    &k,
+                    stream,
+                    &w_decay_beta,
+                    cfg.gdp.n_v_heads * (1 + cfg.gdp.num_householder),
+                    cfg.dim,
+                    &mut total_vram,
+                )?;
                 let gw = GdpLayerWeights {
                     wqkv,
                     wqkv_c12,
                     wo_gate,
                     wo_gate_c12,
-                    w_beta: upload_raw(
-                        &drv,
-                        stream,
-                        &shards,
-                        &idx,
-                        &format!("{lp}.attention.w_beta.weight"),
-                        &mut total_vram,
-                    )?,
-                    w_decay: upload_raw(
-                        &drv,
-                        stream,
-                        &shards,
-                        &idx,
-                        &format!("{lp}.attention.w_decay.weight"),
-                        &mut total_vram,
-                    )?,
+                    w_decay_beta,
+                    w_decay_beta_c12,
                     wo,
                     wo_c12,
                     conv_w,
@@ -534,34 +1002,91 @@ pub fn load_model_weights(
                     &format!("{lp}.attention_connection"),
                     &mut total_vram,
                 )?;
+                let (b_iwk, _) =
+                    shards.tensor_bytes(&idx, &format!("{lp}.attention.indexer.wk.weight"))?;
+                let (b_iwp, _) = shards
+                    .tensor_bytes(&idx, &format!("{lp}.attention.indexer.weights_proj.weight"))?;
+                let wk_weights_proj = drv.alloc(b_iwk.len() + b_iwp.len())?;
+                drv.htod(wk_weights_proj.ptr, b_iwk, stream)?;
+                drv.htod(wk_weights_proj.ptr + b_iwk.len() as u64, b_iwp, stream)?;
+                total_vram += wk_weights_proj.bytes as u64;
+                let indexer = DsaIndexerWeights {
+                    q_input_norm_w: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.indexer.q_input_norm.weight"),
+                        &mut total_vram,
+                    )?,
+                    q_input_norm_b: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.indexer.q_input_norm.bias"),
+                        &mut total_vram,
+                    )?,
+                    wq_b: load_mxfp8_linear(
+                        &drv,
+                        &k,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.indexer.wq_b"),
+                        &mut total_vram,
+                    )?,
+                    wk_weights_proj,
+                    k_norm_w: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.indexer.k_norm.weight"),
+                        &mut total_vram,
+                    )?,
+                    k_norm_b: upload_raw(
+                        &drv,
+                        stream,
+                        &shards,
+                        &idx,
+                        &format!("{lp}.attention.indexer.k_norm.bias"),
+                        &mut total_vram,
+                    )?,
+                };
+                let wq = load_mxfp8_linear(
+                    &drv,
+                    &k,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.attention.wq"),
+                    &mut total_vram,
+                )?;
+                let wk = load_mxfp8_linear(
+                    &drv,
+                    &k,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.attention.wk"),
+                    &mut total_vram,
+                )?;
+                let wv = load_mxfp8_linear(
+                    &drv,
+                    &k,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.attention.wv"),
+                    &mut total_vram,
+                )?;
+                let (wqkv, nq, nk, nv) = concat_mxfp8_qkv(&drv, stream, wq, wk, wv)?;
                 let dw = DsaLayerWeights {
-                    wq: load_mxfp8_linear(
-                        &drv,
-                        &k,
-                        stream,
-                        &shards,
-                        &idx,
-                        &format!("{lp}.attention.wq"),
-                        &mut total_vram,
-                    )?,
-                    wk: load_mxfp8_linear(
-                        &drv,
-                        &k,
-                        stream,
-                        &shards,
-                        &idx,
-                        &format!("{lp}.attention.wk"),
-                        &mut total_vram,
-                    )?,
-                    wv: load_mxfp8_linear(
-                        &drv,
-                        &k,
-                        stream,
-                        &shards,
-                        &idx,
-                        &format!("{lp}.attention.wv"),
-                        &mut total_vram,
-                    )?,
+                    wqkv,
+                    nq,
+                    nk,
+                    nv,
                     wo: load_mxfp8_linear(
                         &drv,
                         &k,
@@ -571,6 +1096,7 @@ pub fn load_model_weights(
                         &format!("{lp}.attention.wo"),
                         &mut total_vram,
                     )?,
+                    indexer,
                 };
                 (Some(an), Some(ac), None, Some(dw))
             }
@@ -718,6 +1244,23 @@ pub fn load_model_weights(
                 let up_proj_c12 =
                     try_encode_bf16_c12(&drv, &k, stream, &up_proj, cfg.dim, e_l, &mut total_vram)?;
 
+                let gate_bf16 = upload_raw(
+                    &drv,
+                    stream,
+                    &shards,
+                    &idx,
+                    &format!("{lp}.gate.weight"),
+                    &mut total_vram,
+                )?;
+                let gate_c12 = try_encode_bf16_c12(
+                    &drv,
+                    &k,
+                    stream,
+                    &gate_bf16,
+                    e_cnt,
+                    cfg.dim,
+                    &mut total_vram,
+                )?;
                 let mw = MoeFfnWeights {
                     shortcut_read_logit_f32: upload_bf16_as_f32(
                         &drv,
@@ -736,14 +1279,8 @@ pub fn load_model_weights(
                         &format!("{lp}.shortcut_moe_pre_norm.weight"),
                         &mut total_vram,
                     )?,
-                    gate_bf16: upload_raw(
-                        &drv,
-                        stream,
-                        &shards,
-                        &idx,
-                        &format!("{lp}.gate.weight"),
-                        &mut total_vram,
-                    )?,
+                    gate_bf16,
+                    gate_c12,
                     router_biases_f32: upload_raw(
                         &drv,
                         stream,
@@ -814,15 +1351,125 @@ pub fn load_model_weights(
         }
     }
 
+    let mut mtp: Option<MtpWeights> = None;
+    if cfg.mtp.is_some() && idx.weight_map.contains_key("mtp_linear.weight") {
+        let lp = "mtp_layers.0";
+        let norm_e = upload_raw(
+            &drv,
+            stream,
+            &shards,
+            &idx,
+            "mtp_norm_e.weight",
+            &mut total_vram,
+        )?;
+        let norm_h = upload_raw(
+            &drv,
+            stream,
+            &shards,
+            &idx,
+            "mtp_norm_h.weight",
+            &mut total_vram,
+        )?;
+        let norm = upload_raw(
+            &drv,
+            stream,
+            &shards,
+            &idx,
+            "mtp_norm.weight",
+            &mut total_vram,
+        )?;
+        let eagle_linear = load_mxfp8_linear(
+            &drv,
+            &k,
+            stream,
+            &shards,
+            &idx,
+            "mtp_linear",
+            &mut total_vram,
+        )?;
+        let attn_norm = upload_raw(
+            &drv,
+            stream,
+            &shards,
+            &idx,
+            &format!("{lp}.attention_norm.weight"),
+            &mut total_vram,
+        )?;
+        let dsa = load_dsa_layer(&drv, &k, stream, &shards, &idx, lp, &mut total_vram)?;
+        let ffn_norm = upload_raw(
+            &drv,
+            stream,
+            &shards,
+            &idx,
+            &format!("{lp}.ffn_norm.weight"),
+            &mut total_vram,
+        )?;
+        let shortcut_pre_norm = upload_raw(
+            &drv,
+            stream,
+            &shards,
+            &idx,
+            &format!("{lp}.shortcut_moe_pre_norm.weight"),
+            &mut total_vram,
+        )?;
+        let (
+            gate_bf16,
+            gate_c12,
+            router_biases_f32,
+            down_proj,
+            down_proj_c12,
+            routed_norm,
+            up_proj,
+            up_proj_c12,
+            experts_w1_fp4,
+            experts_w1_sf,
+            experts_w2_fp4,
+            experts_w2_sf,
+            shared_w1,
+            shared_w2,
+        ) = load_moe_experts(&drv, &k, stream, &shards, &idx, lp, &cfg, &mut total_vram)?;
+        eprintln!(
+            "[aiko-infer]   loaded MTP draft layer mtp_layers.0 ({:.2} GiB total VRAM, BF16 KV cache)",
+            total_vram as f64 / (1024.0_f64).powi(3)
+        );
+        mtp = Some(MtpWeights {
+            norm_e,
+            norm_h,
+            norm,
+            eagle_linear,
+            attn_norm,
+            dsa,
+            ffn_norm,
+            shortcut_pre_norm,
+            gate_bf16,
+            gate_c12,
+            router_biases_f32,
+            down_proj,
+            down_proj_c12,
+            routed_norm,
+            up_proj,
+            up_proj_c12,
+            experts_w1_fp4,
+            experts_w1_sf,
+            experts_w2_fp4,
+            experts_w2_sf,
+            experts_sf_swizzled: true,
+            shared_w1,
+            shared_w2,
+        });
+    }
+
     Ok((
         LoadedWeights {
             cfg,
             tok_embeddings,
             output_weight,
             output_c12,
+            screened_lm_head,
             final_norm,
             readout_logit_f32,
             blocks,
+            mtp,
             total_vram_bytes: total_vram,
         },
         specs,

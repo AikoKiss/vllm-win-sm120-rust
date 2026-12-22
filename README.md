@@ -202,24 +202,46 @@ All three Python shim layers have been ported to pure Rust + standalone C-ABI CU
 | **Standalone C-ABI CUDA Kernels** | `csrc/aiko_native/aiko_kernels.{h,cu}` → `aiko_kernels.dll` | Built via `win-sm120/build_aiko_native_kernels.bat` (`sm_120a, sm_89, sm_86`). `dumpbin /dependents` confirms **zero LibTorch/Python dependencies** (only `cublasLt64_13.dll`, `KERNEL32.dll`, CRT). Parity verified: `aiko_gemv_bf16` FP32 `cos=1.000000` (`max_diff=0.000001`), `aiko_gemv_mxfp8` (real `layers.12.attention.wq`) `cos=0.999637`, `aiko_sparse_mqa_fp8_decode` `cos=1.000000`, `aiko_sigmoid_bias_topk` `40/40` exact. |
 | **Pure-Rust + CUDA Engine** | `crates/aiko-infer` (`config.rs`, `kernels_ffi.rs`, `loader.rs`, `model.rs`, `engine.rs`) | Directly mmaps safetensors shards into GPU VRAM (**`52.80 GiB`**, `12.2 GiB` less than PyTorch's `65.02 GiB`), loads all 44/44 NemoChonk blocks (14,336 MXFP4 experts + MXFP8/BF16 trunk), **zero Python processes on GPU 0**. |
 
-#### Measured Comparison: `--mode native` vs `--mode proxy` (RTX PRO 6000 Blackwell `cuda:0`)
+#### Measured Comparison: `--mode native` (Pure Rust, ZERO Python) vs `--mode proxy` (Python + MTP)
+All benchmarks measured **all-cold (`0%` prefix hits), non-greedy (`T=1.0, top_p=1.0, min_p=0.005`)** on **RTX PRO 6000 Blackwell (`cuda:0`, `sm_120`, 96 GB, MCDM)** with `NemoChonk-Nano-95B-A7B-Preview` (`vllm-rust-serve.exe --mode native` on `0.0.0.0:8105` + `[::]:8105`; `nvidia-smi` confirms **ZERO Python / PyTorch / LibTorch on GPU 0**).
 
-| Mode | Python on GPU 0 | Model VRAM | BS=1 Decode (`T=1.0, top_p=1.0, min_p=0.005`, all-cold) | Prefill | TTFT |
-|---|---|---|---|---|---|
-| **`--mode native` (baseline)** | **ZERO** | `52.80 GiB` | `96.4–97.7 tok/s` (eager) | `349.3 tok/s` (`769` tok) | `126.4 ms` |
-| **`--mode native` (optimized: `bf16_c12`, fused `wqkv`, chained wide-res, swizzled MoE, coalesced MXFP8, GPU `sample_filter_f32`, 44-block `M=1` CUDA graph)** | **ZERO** | **`55.52 GiB`** (`57.01 GiB` WDDM, `-9.5 GiB` vs PyTorch) | **`182.7–183.5 tok/s`** (**`1.90×`**, **no MTP!** `~1,213 GB/s` effective DRAM BW) | **`2,192.2 tok/s`** (`1,524` tok, **`6.28×`**) | **`46.1 ms`** (**`-65%`**) |
-| **`--mode proxy` (optimized: `-C target-cpu=native`, single-GIL `vllm-rust-driver`, zero-DOM SSE/proxy, dual-stack IPv4+IPv6)** | Backend only (`:8107`) | `89.9 GiB` total w/ KV & graphs | **`385.4 tok/s`** avg (`prose 375.8`, `code 385.1`, `json 395.4`); `BS=2` `481.3`, `BS=4` `698.0` agg | **`16,555–22,401 tok/s`** | **`90.7 ms`** (`BS=1` cold) / **`97.8 ms`** (`~1.6K`) |
+**Cold Prefill (`512..16384` tokens, warmup + 3 trials):**
 
-- **Rust Core Microbenchmarks (`-C target-cpu=native`, `test_rust_core_diff.py` 100% PASS):**
-  - `DynamicMTP select+observe`: `3.10 → 0.13 µs` (**`23.06×`**)
-  - `parse_sse_data_line` (zero-DOM typed `SseFrame<'a>`): `2.44 → 0.68 µs` (**`3.57×`**, `2.06×` faster than prior Rust DOM parser)
-  - `Prefix SHA-256` (`64×16` tok): `109.65 → 14.66 µs` (**`7.48×`**; `XXH3-128`: `10.5 µs` = **`10.4×`**)
-  - `Hetero PP` (`balanced+lw`): `11.47 → 1.72 µs` (**`6.68×`**)
-- **WebUI & Ergonomics Fixes:** Dual-stack IPv4 + IPv6 (`[::]:8105`), `/dashboard` & `/console` aliases, `Cache-Control: no-cache` on `/web/*`, mtime-cached `/api/aiko/ssd-budget`, and exact `console-panes.js` fields in `history_reqs` (fixed `NaN:NaN:NaN` and blank columns in Requests tab).
-- **Greedy parity (`--mode native` vs Python reference, `T=0.0, max_tokens=16`):**
-  - `prose`: **16/16 exact match** (`' Paris. It is the largest city in France and one of the most visited cities'`)
-  - `code`: **16/16 exact match** (`' fibonacci(n-1) + fibonacci(n-2)\n\nprint(fib'`)
-  - `json`: **coherent continuation** (`'gamma"], "count": 3, "active": true}'`)
+| Prompt Length | Pure Rust (`--mode native`) | Python (`--mode proxy` w/ MTP) | Delta |
+|---:|---:|---:|---:|
+| **`512`** | **`11,111.0 tok/s`** (`48.5 ms`) | `7,354 tok/s` (`73.7 ms`) | **`+51.1%`** |
+| **`2,048`** | **`19,413.0 tok/s`** (`99.1 ms`) | `19,185 tok/s` (`100.5 ms`) | **`+1.2%`** |
+| **`4,096`** | **`24,114.1 tok/s`** (`157.4 ms`) | `20,615 tok/s` (`183.9 ms`) | **`+17.0%`** |
+| **`8,192`** | **`24,815.9 tok/s`** (`301.9 ms`) | `22,117 tok/s` (`339.2 ms`) | **`+12.2%`** |
+| **`16,384`** | **`24,315.9 tok/s`** (`613.4 ms`) | `22,578 tok/s` | **`+7.7%`** |
+
+**All-Cold Non-Greedy Decode & Continuous-Batching Concurrency (`256` output tok):**
+
+| Batch Size | Pure Rust Decode (`tok/s`) | Python Decode (`tok/s`) | Decode Delta | Pure Rust TTFT (`ms`) | Python TTFT (`ms`) |
+|---:|---:|---:|---:|---:|---:|
+| **`BS= 1`** (`4-cat × 3`) | **`377.6`** (`math 420.7`) | `367.3` | **`+2.8%`** | **`48.5`** | `57.4` |
+| **`BS= 2`** (dynamic `k=1..2`) | **`546.7–554.0` AVG3** (`568.4–575.8` AVG4) | `552.6` AVG3 | **`-1.1% / +0.2%`** (`+4.2%` AVG4) | **`60.0`** | `130.6` (**`-54.1%`**) |
+| **`BS= 4`** (`k=1`) | **`799.5` AVG3** (`820.8` AVG4) | `726.1` AVG3 | **`+10.1%`** (`+13.0%` AVG4) | **`72.7`** | `113.4` (**`-35.9%`**) |
+| **`BS= 8`** (`k=1`) | **`1,142.8`** (`11.56 ms/step`) | `950.6` | **`+20.2%`** | **`89.6`** | `136.6` (**`-34.4%`**) |
+| **`BS=12`** (`k=1`) | **`1,392.4`** (`14.60 ms/step`) | `1,212.0` | **`+14.9%`** | **`107.4`** | `145.6` (**`-26.2%`**) |
+| **`BS=16`** (`k=1`) | **`1,586.9`** (`16.89 ms/step`) | `1,345.7` | **`+17.9%`** | **`122.9`** | `148.8` (**`-17.4%`**) |
+| **`BS=32`** (`k=1`) | **`1,931.5`** (`27.51 ms/step`) | `1,784.6` | **`+8.2%`** | **`164.6`** | `225.8` (**`-27.1%`**) |
+| **`BS=64`** (`k=0`) | **`2,478.3`** (`~25.2 ms/step`) | `2,371.4` | **`+4.5%`** | **`276.3`** | `441.1` (**`-37.4%`**) |
+
+- **Lossless Parity & Determinism (`--mode native`):**
+  - Solo 48-tok greedy parity vs Python ref: **`3/3` bit-exact (`prose`, `code`, `json`)**
+  - Solo 5-way 128-tok greedy determinism: **`ALL_5_IDENTICAL: True` (`[654]×5`)**
+  - Batched `BS=4` greedy parity: **`3/3` bit-exact (`prose`, `code`, `json`)**
+  - Batched `BS=2` 3-way greedy determinism: **`True`** (`prose`/`json` bit-exact; `code` matches through `print(fibonacci(10))` then tie-breaks by 1 BF16 ULP `# 55` vs `# fibonacci(10) = 55`)
+- **Key Pure-Rust + SM120a CUDA Upgrades:**
+  - `csrc/aiko_native/aiko_cutlass_moe_sm120.cu`: standalone SM120a CUTLASS MXFP8×MXFP4 grouped MoE (ZERO LibTorch)
+  - SM120 Tensor-Core MMA BF16 MQA prefill, multi-head paged FP8/BF16 MQA decode (`mma.sync.m16n8k16`), and FP8 Tensor-Core indexer MMA
+  - Lossless screened BF16 LM head (INT8-g32 + INT6-g64 + Had1Bit draft) with `cublasLt` BF16→FP32 fast path for **`M > 8`**, side-stream routed MoE overlap, and empirical SM120 GEMV/GEMM cutoffs (`moe_decode_t1_max_m=6`, `linear_mxfp8` `16`/`12`, `linear_mxfp8_pair_clamped_relu2` `12` + hybrid `12..16`, `MoE_dual` `12`, `GDP_triple` `8`)
+  - Continuous batching (`2,048` paged KV blocks = `131,072` tok, `128` GDP slots, `BS=1..64`), bucket-padded CUDA graphs for both decode and async MTP update (keyed by `(b_pad, verify_stride, m_upd_pad)`), `HashMap`-keyed solo MTP graphs (zero greedy/non-greedy eviction), graphed `stage_batch_draft0_from_dev` (zero host sync), single-DMA non-greedy `dtoh`, and dynamic `BS=2` MTP (`k=1..2` via `DynamicMtpController`)
+- **Verified Live WebUI Benchmark Modal (`http://127.0.0.1:8105/`):**
+  - Chat Drawer `"hi"` → `"Hi! How can I help you today?"` (`66 tok · 465.6 tok/s · TTFT 28 ms`), zero `chat_template` or empty-content errors
+  - Benchmark Modal (`Model: NemoChonk-Nano-95B-A7B-Preview`, `GPU` populated): `Conversation` **`361.9 tok/s`** (`TTFT 33ms`), `Structured JSON` **`490.3 tok/s`** (`TTFT 34ms`), `Prose` **`366.1 tok/s`** (`TTFT 30ms`), `Prefill (16K)` **`23,218 tok/s`** (`TTFT 605ms`)
+- **Quality Gate:** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS, `cargo test --workspace --release` **28/28 PASS**, `dumpbin /dependents` confirms **ZERO Python / PyTorch / LibTorch** DLLs.
 
 ---
 

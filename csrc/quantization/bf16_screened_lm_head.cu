@@ -29,9 +29,13 @@
 #include <cmath>
 #include <cstdint>
 
+#ifndef AIKO_NO_TORCH
 #include "../torch_utils.h"
+#endif
 #include "../core/pdl.cuh"
+#ifndef AIKO_NO_TORCH
 #include <torch/csrc/stable/library.h>
+#endif
 
 namespace vllm::basalt_lmhead {
 
@@ -3676,6 +3680,7 @@ __global__ void __launch_bounds__(256)
 
 }  // namespace vllm::basalt_lmhead
 
+#ifndef AIKO_NO_TORCH
 // ============================================================================
 // C++ Entry Points
 // ============================================================================
@@ -5220,3 +5225,4 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, m) {
   m.impl("fast_topk_sm120", TORCH_BOX(&fast_topk_sm120));
   m.impl("cluster_argmax_sm120", TORCH_BOX(&cluster_argmax_sm120));
 }
+#endif  // AIKO_NO_TORCH

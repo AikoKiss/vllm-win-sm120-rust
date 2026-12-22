@@ -10,4 +10,4 @@ pub mod loader;
 pub mod model;
 
 pub use config::ModelConfig;
-pub use engine::{AikoNativeEngine, GenerationChunk};
+pub use engine::{AikoNativeEngine, EngineTelemetrySnapshot, GenerationChunk};

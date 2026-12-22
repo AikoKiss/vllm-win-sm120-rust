@@ -22,6 +22,18 @@ pub struct ModelConfig {
     pub moe: MoeConfig,
     pub gdp: GdpConfig,
     pub residual: ResidualConfig,
+    #[serde(default)]
+    pub mtp: Option<MtpConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MtpConfig {
+    pub n_layers: usize,
+    pub depth: usize,
+    pub norm_strategy: String,
+    pub is_moe: bool,
+    pub shortcut_moe: bool,
+    pub dsa: DsaConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]

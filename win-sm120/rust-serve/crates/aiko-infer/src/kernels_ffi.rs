@@ -10,6 +10,7 @@ pub type CuStream = u64;
 const CUDA_SUCCESS: i32 = 0;
 const CUDA_ERROR_NOT_READY: i32 = 600;
 const CU_EVENT_DISABLE_TIMING: u32 = 0x02;
+const CU_STREAM_NON_BLOCKING: u32 = 0x01;
 const CU_MEMHOSTALLOC_DEFAULT: u32 = 0x00;
 const CU_STREAM_CAPTURE_MODE_GLOBAL: i32 = 0;
 
@@ -26,6 +27,7 @@ pub struct CudaDriver {
     cu_memset_d8_async: unsafe extern "C" fn(CuDevicePtr, u8, usize, CuStream) -> i32,
     cu_stream_create: unsafe extern "C" fn(*mut CuStream, u32) -> i32,
     cu_stream_synchronize: unsafe extern "C" fn(CuStream) -> i32,
+    cu_stream_wait_event: unsafe extern "C" fn(CuStream, *mut c_void, u32) -> i32,
     cu_event_create: unsafe extern "C" fn(*mut *mut c_void, u32) -> i32,
     cu_event_destroy_v2: unsafe extern "C" fn(*mut c_void) -> i32,
     cu_event_record: unsafe extern "C" fn(*mut c_void, CuStream) -> i32,
@@ -75,6 +77,9 @@ impl CudaDriver {
                 cu_stream_create: *lib.get(b"cuStreamCreate\0").map_err(|e| e.to_string())?,
                 cu_stream_synchronize: *lib
                     .get(b"cuStreamSynchronize\0")
+                    .map_err(|e| e.to_string())?,
+                cu_stream_wait_event: *lib
+                    .get(b"cuStreamWaitEvent\0")
                     .map_err(|e| e.to_string())?,
                 cu_event_create: *lib.get(b"cuEventCreate\0").map_err(|e| e.to_string())?,
                 cu_event_destroy_v2: *lib.get(b"cuEventDestroy_v2\0").map_err(|e| e.to_string())?,
@@ -145,11 +150,20 @@ impl CudaDriver {
 
     pub fn create_stream(&self) -> Result<CuStream, String> {
         let mut st: CuStream = 0;
-        let rc = unsafe { (self.cu_stream_create)(&mut st, 0) };
+        let rc = unsafe { (self.cu_stream_create)(&mut st, CU_STREAM_NON_BLOCKING) };
         if rc != 0 {
             return Err(format!("cuStreamCreate failed: {rc}"));
         }
         Ok(st)
+    }
+
+    #[inline]
+    pub fn stream_wait_event(&self, stream: CuStream, ev: &CuEvent) -> Result<(), String> {
+        let rc = unsafe { (self.cu_stream_wait_event)(stream, ev.handle, 0) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuStreamWaitEvent failed: {rc}"));
+        }
+        Ok(())
     }
 
     pub fn htod(&self, dst: CuDevicePtr, src: &[u8], stream: CuStream) -> Result<(), String> {
@@ -454,6 +468,7 @@ pub struct AikoKernels {
     last_error_str: unsafe extern "C" fn() -> *const c_char,
     pub device_sync: unsafe extern "C" fn() -> i32,
     pub gemm_bf16: unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, i32, u64) -> i32,
+    pub gemm_bf16_ws: unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, i32, u64, u64, u64) -> i32,
     pub gemm_mxfp8:
         unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, u64, u64, u64) -> i32,
     pub quantize_bf16_to_mxfp8_swizzled: unsafe extern "C" fn(u64, u64, u64, i32, i32, u64) -> i32,
@@ -465,7 +480,28 @@ pub struct AikoKernels {
     pub mxfp4_swizzle_scales: unsafe extern "C" fn(u64, u64, i32, i32, i32, u64) -> i32,
     pub bf16_c12_encode: unsafe extern "C" fn(u64, u64, u64, i32, i32, u64) -> i32,
     pub bf16_c12_gemv: unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, i32, i32, u64) -> i32,
+    pub bf16_c12_dual_gemv:
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32, u64) -> i32,
+    pub bf16_c12_triple_gemv: unsafe extern "C" fn(
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        u64,
+    ) -> i32,
     pub l2_persist_set_limit: unsafe extern "C" fn(i32, i64) -> i32,
+    pub l2_persist_set_window: unsafe extern "C" fn(u64, u64, i64, i32) -> i32,
     pub gemv_bf16: unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, i32, i32, u64) -> i32,
     pub gemv_mxfp8: unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, f32, u64) -> i32,
     pub embed_repeat_wide: unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32,
@@ -490,7 +526,63 @@ pub struct AikoKernels {
         u64,
     ) -> i32,
     pub rms_norm_bf16: unsafe extern "C" fn(u64, u64, u64, i32, i32, f32, u64) -> i32,
+    pub layer_norm_bf16: unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, f32, u64) -> i32,
     pub add_bf16: unsafe extern "C" fn(u64, u64, u64, i64, u64) -> i32,
+    pub add_rms_norm_bf16: unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, f32, u64) -> i32,
+    pub embed_gather_bf16: unsafe extern "C" fn(u64, u64, u64, i32, i32, u64) -> i32,
+    pub kv_write_bf16: unsafe extern "C" fn(u64, u64, u64, u64, i32, u64) -> i32,
+    pub mqa_bf16_decode_causal_devpos:
+        unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, f32, u64) -> i32,
+    pub sparse_mqa_fp8_verify_causal_devpos:
+        unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, f32, u64) -> i32,
+    pub gdp_conv1d_spec_state_write: unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, u64) -> i32,
+    pub gdp_conv1d_spec_qkv_prep_and_write: unsafe extern "C" fn(
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        u64,
+    ) -> i32,
+    pub gdp_spec_decode: unsafe extern "C" fn(
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        u64,
+    ) -> i32,
+    pub megatron_norm_concat:
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, i32, f32, u64) -> i32,
+    pub residual_add_two_rms_norm:
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, f32, u64) -> i32,
+    pub sample_filter_f32_batched:
+        unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, f32, f32, u64) -> i32,
     pub clamped_relu2_bf16: unsafe extern "C" fn(u64, u64, i64, f32, u64) -> i32,
     pub gdp_conv1d_qkv_prep: unsafe extern "C" fn(
         u64,
@@ -578,6 +670,18 @@ pub struct AikoKernels {
     ) -> i32,
     pub sparse_mqa_fp8_prefill_causal:
         unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, f32, u64) -> i32,
+    pub kv_dequant_fp8_to_bf16: unsafe extern "C" fn(u64, u64, i32, u64) -> i32,
+    pub mqa_bf16_prefill_causal:
+        unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, i32, f32, u64) -> i32,
+    pub mqa_bf16_prefill_sparse:
+        unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, i32, f32, u64) -> i32,
+    pub indexer_q_quant_scale:
+        unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, f32, f32, u64) -> i32,
+    pub indexer_k_norm_cache:
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, f32, f32, u64) -> i32,
+    pub indexer_mqa_logits_prefill:
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, u64) -> i32,
+    pub dsa_radix_topk: unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32,
     pub sparse_mqa_fp8_decode_causal_devpos:
         unsafe extern "C" fn(u64, u64, u64, u64, i32, f32, u64) -> i32,
     pub sample_filter_f32: unsafe extern "C" fn(u64, u64, u64, u64, i32, f32, f32, u64) -> i32,
@@ -605,7 +709,185 @@ pub struct AikoKernels {
         f32,
         u64,
     ) -> i32,
+    pub mxfp4_moe_prefill_cutlass_sm120: unsafe extern "C" fn(
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        f32,
+        u64,
+        f32,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+    ) -> i32,
     pub argmax_f32: unsafe extern "C" fn(u64, u64, i32, i32, u64) -> i32,
+    pub lm_head_prepare_screen_g32:
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, u64) -> i32,
+    pub lm_head_prepare_screen_int6:
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, u64) -> i32,
+    pub lm_head_prepare_had1bit: unsafe extern "C" fn(u64, u64, u64, i32, i32, u64) -> i32,
+    pub had1bit_sparse_draft: unsafe extern "C" fn(
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        f32,
+        f32,
+        u64,
+    ) -> i32,
+    pub screened_lm_head_minp_verify: unsafe extern "C" fn(
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        i32,
+        u64,
+        u64,
+        u64,
+        u64,
+        i32,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        i32,
+        i32,
+        i32,
+        i32,
+        u64,
+    ) -> i32,
+    pub screened_lm_head_argmax: unsafe extern "C" fn(
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        i32,
+        i32,
+        i32,
+        u64,
+    ) -> i32,
+    pub mtp_advance_draft_slot: unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, i32, u64) -> i32,
+    pub split_qkv_bf16: unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32,
+    pub gather_rows_bf16: unsafe extern "C" fn(u64, u64, u64, i32, i32, u64) -> i32,
+    pub sparse_mqa_fp8_decode_paged: unsafe extern "C" fn(
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        i32,
+        u64,
+        i32,
+        i32,
+        i32,
+        f32,
+        u64,
+    ) -> i32,
+    pub mqa_bf16_decode_paged: unsafe extern "C" fn(
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        i32,
+        u64,
+        i32,
+        i32,
+        i32,
+        f32,
+        u64,
+    ) -> i32,
+    pub kv_dequant_fp8_to_bf16_paged: unsafe extern "C" fn(u64, u64, u64, i32, u64) -> i32,
+    pub indexer_mqa_logits_paged:
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, u64) -> i32,
+    pub mtp_advance_draft_slot_batched: unsafe extern "C" fn(
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        i32,
+        i32,
+        i32,
+        i32,
+        u64,
+    ) -> i32,
+    pub stage_batch_draft0_from_dev: unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, u64) -> i32,
 }
 
 unsafe impl Send for AikoKernels {}
@@ -624,6 +906,7 @@ impl AikoKernels {
                     .map_err(|e| e.to_string())?,
                 device_sync: *lib.get(b"aiko_device_sync\0").map_err(|e| e.to_string())?,
                 gemm_bf16: *lib.get(b"aiko_gemm_bf16\0").map_err(|e| e.to_string())?,
+                gemm_bf16_ws: *lib.get(b"aiko_gemm_bf16_ws\0").map_err(|e| e.to_string())?,
                 gemm_mxfp8: *lib.get(b"aiko_gemm_mxfp8\0").map_err(|e| e.to_string())?,
                 quantize_bf16_to_mxfp8_swizzled: *lib
                     .get(b"aiko_quantize_bf16_to_mxfp8_swizzled\0")
@@ -644,8 +927,17 @@ impl AikoKernels {
                 bf16_c12_gemv: *lib
                     .get(b"aiko_bf16_c12_gemv\0")
                     .map_err(|e| e.to_string())?,
+                bf16_c12_dual_gemv: *lib
+                    .get(b"aiko_bf16_c12_dual_gemv\0")
+                    .map_err(|e| e.to_string())?,
+                bf16_c12_triple_gemv: *lib
+                    .get(b"aiko_bf16_c12_triple_gemv\0")
+                    .map_err(|e| e.to_string())?,
                 l2_persist_set_limit: *lib
                     .get(b"aiko_l2_persist_set_limit\0")
+                    .map_err(|e| e.to_string())?,
+                l2_persist_set_window: *lib
+                    .get(b"aiko_l2_persist_set_window\0")
                     .map_err(|e| e.to_string())?,
                 gemv_bf16: *lib.get(b"aiko_gemv_bf16\0").map_err(|e| e.to_string())?,
                 gemv_mxfp8: *lib.get(b"aiko_gemv_mxfp8\0").map_err(|e| e.to_string())?,
@@ -658,7 +950,43 @@ impl AikoKernels {
                 rms_norm_bf16: *lib
                     .get(b"aiko_rms_norm_bf16\0")
                     .map_err(|e| e.to_string())?,
+                layer_norm_bf16: *lib
+                    .get(b"aiko_layer_norm_bf16\0")
+                    .map_err(|e| e.to_string())?,
                 add_bf16: *lib.get(b"aiko_add_bf16\0").map_err(|e| e.to_string())?,
+                add_rms_norm_bf16: *lib
+                    .get(b"aiko_add_rms_norm_bf16\0")
+                    .map_err(|e| e.to_string())?,
+                embed_gather_bf16: *lib
+                    .get(b"aiko_embed_gather_bf16\0")
+                    .map_err(|e| e.to_string())?,
+                kv_write_bf16: *lib
+                    .get(b"aiko_kv_write_bf16\0")
+                    .map_err(|e| e.to_string())?,
+                mqa_bf16_decode_causal_devpos: *lib
+                    .get(b"aiko_mqa_bf16_decode_causal_devpos\0")
+                    .map_err(|e| e.to_string())?,
+                sparse_mqa_fp8_verify_causal_devpos: *lib
+                    .get(b"aiko_sparse_mqa_fp8_verify_causal_devpos\0")
+                    .map_err(|e| e.to_string())?,
+                gdp_conv1d_spec_state_write: *lib
+                    .get(b"aiko_gdp_conv1d_spec_state_write\0")
+                    .map_err(|e| e.to_string())?,
+                gdp_conv1d_spec_qkv_prep_and_write: *lib
+                    .get(b"aiko_gdp_conv1d_spec_qkv_prep_and_write\0")
+                    .map_err(|e| e.to_string())?,
+                gdp_spec_decode: *lib
+                    .get(b"aiko_gdp_spec_decode\0")
+                    .map_err(|e| e.to_string())?,
+                megatron_norm_concat: *lib
+                    .get(b"aiko_megatron_norm_concat\0")
+                    .map_err(|e| e.to_string())?,
+                residual_add_two_rms_norm: *lib
+                    .get(b"aiko_residual_add_two_rms_norm\0")
+                    .map_err(|e| e.to_string())?,
+                sample_filter_f32_batched: *lib
+                    .get(b"aiko_sample_filter_f32_batched\0")
+                    .map_err(|e| e.to_string())?,
                 clamped_relu2_bf16: *lib
                     .get(b"aiko_clamped_relu2_bf16\0")
                     .map_err(|e| e.to_string())?,
@@ -687,6 +1015,27 @@ impl AikoKernels {
                 sparse_mqa_fp8_prefill_causal: *lib
                     .get(b"aiko_sparse_mqa_fp8_prefill_causal\0")
                     .map_err(|e| e.to_string())?,
+                kv_dequant_fp8_to_bf16: *lib
+                    .get(b"aiko_kv_dequant_fp8_to_bf16\0")
+                    .map_err(|e| e.to_string())?,
+                mqa_bf16_prefill_causal: *lib
+                    .get(b"aiko_mqa_bf16_prefill_causal\0")
+                    .map_err(|e| e.to_string())?,
+                mqa_bf16_prefill_sparse: *lib
+                    .get(b"aiko_mqa_bf16_prefill_sparse\0")
+                    .map_err(|e| e.to_string())?,
+                indexer_q_quant_scale: *lib
+                    .get(b"aiko_indexer_q_quant_scale\0")
+                    .map_err(|e| e.to_string())?,
+                indexer_k_norm_cache: *lib
+                    .get(b"aiko_indexer_k_norm_cache\0")
+                    .map_err(|e| e.to_string())?,
+                indexer_mqa_logits_prefill: *lib
+                    .get(b"aiko_indexer_mqa_logits_prefill\0")
+                    .map_err(|e| e.to_string())?,
+                dsa_radix_topk: *lib
+                    .get(b"aiko_dsa_radix_topk\0")
+                    .map_err(|e| e.to_string())?,
                 sparse_mqa_fp8_decode_causal_devpos: *lib
                     .get(b"aiko_sparse_mqa_fp8_decode_causal_devpos\0")
                     .map_err(|e| e.to_string())?,
@@ -699,7 +1048,55 @@ impl AikoKernels {
                 mxfp4_w4a16_moe_clamped_relu2: *lib
                     .get(b"aiko_mxfp4_w4a16_moe_clamped_relu2\0")
                     .map_err(|e| e.to_string())?,
+                mxfp4_moe_prefill_cutlass_sm120: *lib
+                    .get(b"aiko_mxfp4_moe_prefill_cutlass_sm120\0")
+                    .map_err(|e| e.to_string())?,
                 argmax_f32: *lib.get(b"aiko_argmax_f32\0").map_err(|e| e.to_string())?,
+                lm_head_prepare_screen_g32: *lib
+                    .get(b"aiko_lm_head_prepare_screen_g32\0")
+                    .map_err(|e| e.to_string())?,
+                lm_head_prepare_screen_int6: *lib
+                    .get(b"aiko_lm_head_prepare_screen_int6\0")
+                    .map_err(|e| e.to_string())?,
+                lm_head_prepare_had1bit: *lib
+                    .get(b"aiko_lm_head_prepare_had1bit\0")
+                    .map_err(|e| e.to_string())?,
+                had1bit_sparse_draft: *lib
+                    .get(b"aiko_had1bit_sparse_draft\0")
+                    .map_err(|e| e.to_string())?,
+                screened_lm_head_minp_verify: *lib
+                    .get(b"aiko_screened_lm_head_minp_verify\0")
+                    .map_err(|e| e.to_string())?,
+                screened_lm_head_argmax: *lib
+                    .get(b"aiko_screened_lm_head_argmax\0")
+                    .map_err(|e| e.to_string())?,
+                mtp_advance_draft_slot: *lib
+                    .get(b"aiko_mtp_advance_draft_slot\0")
+                    .map_err(|e| e.to_string())?,
+                split_qkv_bf16: *lib
+                    .get(b"aiko_split_qkv_bf16\0")
+                    .map_err(|e| e.to_string())?,
+                gather_rows_bf16: *lib
+                    .get(b"aiko_gather_rows_bf16\0")
+                    .map_err(|e| e.to_string())?,
+                sparse_mqa_fp8_decode_paged: *lib
+                    .get(b"aiko_sparse_mqa_fp8_decode_paged\0")
+                    .map_err(|e| e.to_string())?,
+                mqa_bf16_decode_paged: *lib
+                    .get(b"aiko_mqa_bf16_decode_paged\0")
+                    .map_err(|e| e.to_string())?,
+                kv_dequant_fp8_to_bf16_paged: *lib
+                    .get(b"aiko_kv_dequant_fp8_to_bf16_paged\0")
+                    .map_err(|e| e.to_string())?,
+                indexer_mqa_logits_paged: *lib
+                    .get(b"aiko_indexer_mqa_logits_paged\0")
+                    .map_err(|e| e.to_string())?,
+                mtp_advance_draft_slot_batched: *lib
+                    .get(b"aiko_mtp_advance_draft_slot_batched\0")
+                    .map_err(|e| e.to_string())?,
+                stage_batch_draft0_from_dev: *lib
+                    .get(b"aiko_stage_batch_draft0_from_dev\0")
+                    .map_err(|e| e.to_string())?,
                 _lib: lib,
             };
             let rc = (k.init)(device_id);

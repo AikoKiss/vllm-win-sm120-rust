@@ -570,6 +570,51 @@ async fn handle_request(
         if method == Method::GET && path == "/health" {
             return Ok(empty_resp(StatusCode::OK));
         }
+        if method == Method::GET && path == "/metrics" {
+            let snap = eng.telemetry_snapshot();
+            let kv_pct = if snap.kv_blocks_total > 0 {
+                (snap.kv_blocks_used as f64) / (snap.kv_blocks_total as f64)
+            } else {
+                0.0
+            };
+            let body = format!(
+                "# TYPE vllm:prefix_cache_hits_total counter\n\
+vllm:prefix_cache_hits_total {}\n\
+# TYPE vllm:prefix_cache_queries_total counter\n\
+vllm:prefix_cache_queries_total {}\n\
+# TYPE vllm:spec_decode_num_drafts_total counter\n\
+vllm:spec_decode_num_drafts_total {}\n\
+# TYPE vllm:spec_decode_num_draft_tokens_total counter\n\
+vllm:spec_decode_num_draft_tokens_total {}\n\
+# TYPE vllm:spec_decode_num_accepted_tokens_total counter\n\
+vllm:spec_decode_num_accepted_tokens_total {}\n\
+# TYPE vllm:num_requests_running gauge\n\
+vllm:num_requests_running {}\n\
+# TYPE vllm:num_requests_waiting gauge\n\
+vllm:num_requests_waiting {}\n\
+# TYPE vllm:kv_cache_usage_perc gauge\n\
+vllm:kv_cache_usage_perc {:.6}\n\
+# TYPE vllm:dynamic_mtp_k gauge\n\
+vllm:dynamic_mtp_k {}\n",
+                snap.prefix_cache_hits,
+                snap.prefix_cache_queries,
+                snap.spec_drafts,
+                snap.spec_draft_tokens,
+                snap.spec_accepted_tokens,
+                snap.num_requests_running,
+                snap.num_requests_waiting,
+                kv_pct,
+                snap.dynamic_mtp_k,
+            );
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    hyper::header::CONTENT_TYPE,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                )
+                .body(Full::new(Bytes::from(body)).map_err(|e| match e {}).boxed())
+                .unwrap());
+        }
         if method == Method::GET && path == "/v1/models" {
             let body = serde_json::json!({
                 "object": "list",
@@ -591,6 +636,19 @@ async fn handle_request(
                 .get("stream")
                 .and_then(|x| x.as_bool())
                 .unwrap_or(false);
+            let include_usage = req_json
+                .get("stream_options")
+                .and_then(|o| o.get("include_usage"))
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let enable_thinking = req_json
+                .get("chat_template_kwargs")
+                .and_then(|o| o.get("enable_thinking"))
+                .and_then(|x| x.as_bool());
+            let reasoning_effort = req_json
+                .get("reasoning_effort")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
             let max_tokens = req_json
                 .get("max_tokens")
                 .and_then(|x| x.as_u64())
@@ -608,6 +666,11 @@ async fn handle_request(
                 .and_then(|x| x.as_f64())
                 .unwrap_or(0.005) as f32;
             let seed = req_json.get("seed").and_then(|x| x.as_u64());
+            let logprobs_k = req_json
+                .get("logprobs")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                .min(20) as usize;
             let sp = SamplingParams {
                 temperature,
                 top_p,
@@ -638,7 +701,7 @@ async fn handle_request(
                             .collect()
                     })
                     .unwrap_or_default();
-                eng.encode_chat(&msgs)
+                eng.encode_chat_opts(&msgs, reasoning_effort.as_deref(), enable_thinking)
             } else {
                 let p = req_json
                     .get("prompt")
@@ -682,6 +745,24 @@ async fn handle_request(
                         dash_c.feed_sse_chunk(&rid_c, line.as_bytes());
                         tx.blocking_send(Ok(Frame::data(Bytes::from(line)))).is_ok()
                     });
+                    if let Ok((_, pt, ct)) = &res {
+                        if include_usage {
+                            let usage_ev = serde_json::json!({
+                                "id": rid_c,
+                                "object": if is_chat { "chat.completion.chunk" } else { "text_completion" },
+                                "model": model_id,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": pt,
+                                    "completion_tokens": ct,
+                                    "total_tokens": pt + ct,
+                                }
+                            });
+                            let usage_line = format!("data: {usage_ev}\n\n");
+                            dash_c.feed_sse_chunk(&rid_c, usage_line.as_bytes());
+                            let _ = tx.blocking_send(Ok(Frame::data(Bytes::from(usage_line))));
+                        }
+                    }
                     let _ =
                         tx.blocking_send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
                     match res {
@@ -692,12 +773,13 @@ async fn handle_request(
                 return Ok(sse_stream_resp(rx));
             }
             let out = tokio::task::spawn_blocking(move || {
-                eng_c.generate_text(prompt_tokens, &sp, |_| true)
+                eng_c.generate_text_with_logprobs(prompt_tokens, &sp, logprobs_k, |_| true)
             })
             .await;
             return match out {
-                Ok(Ok((text, pt, ct))) => {
+                Ok(Ok((text, pt, ct, top_lps))) => {
                     state.dash.finish_request(&rid, 200, None);
+                    let finish_reason = if ct >= max_tokens { "length" } else { "stop" };
                     let resp_json = if is_chat {
                         serde_json::json!({
                             "id": rid,
@@ -706,11 +788,26 @@ async fn handle_request(
                             "choices": [{
                                 "index": 0,
                                 "message": { "role": "assistant", "content": text },
-                                "finish_reason": "stop",
+                                "finish_reason": finish_reason,
                             }],
                             "usage": { "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct }
                         })
                     } else {
+                        let lp_json = if logprobs_k > 0 {
+                            let arr: Vec<serde_json::Value> = top_lps
+                                .into_iter()
+                                .map(|step| {
+                                    let mut m = serde_json::Map::new();
+                                    for (tok, lp) in step {
+                                        m.insert(tok, serde_json::json!(lp));
+                                    }
+                                    serde_json::Value::Object(m)
+                                })
+                                .collect();
+                            serde_json::json!({ "top_logprobs": arr })
+                        } else {
+                            serde_json::Value::Null
+                        };
                         serde_json::json!({
                             "id": rid,
                             "object": "text_completion",
@@ -718,7 +815,8 @@ async fn handle_request(
                             "choices": [{
                                 "index": 0,
                                 "text": text,
-                                "finish_reason": "stop",
+                                "logprobs": lp_json,
+                                "finish_reason": finish_reason,
                             }],
                             "usage": { "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct }
                         })
@@ -1106,11 +1204,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "[vllm-rust-serve] Loading ZERO-PYTHON native engine from {:?} using {:?}",
             model_dir, dll_path
         );
-        let eng = AikoNativeEngine::load(&model_dir, &dll_path, cfg.gpu_index, 4096, 2048)?;
+        let eng = AikoNativeEngine::load(&model_dir, &dll_path, cfg.gpu_index, 32768, 4096)?;
         eprintln!(
             "[vllm-rust-serve] Native engine READY: {} (vocab={}, ZERO Python)",
             eng.model_name, eng.vocab_size
         );
+        let tel_eng = Arc::clone(&eng);
+        let tel_dash = Arc::clone(&dash);
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(std::time::Duration::from_millis(500));
+            loop {
+                iv.tick().await;
+                let s = tel_eng.telemetry_snapshot();
+                let kv_pct = if s.kv_blocks_total > 0 {
+                    (s.kv_blocks_used as f64) / (s.kv_blocks_total as f64)
+                } else {
+                    0.0
+                };
+                tel_dash.update_bench_metrics(dashboard::BenchMetrics {
+                    prefix_cache_hits: s.prefix_cache_hits as f64,
+                    prefix_cache_queries: s.prefix_cache_queries as f64,
+                    spec_drafts: s.spec_drafts as f64,
+                    spec_draft_tokens: s.spec_draft_tokens as f64,
+                    spec_accepted_tokens: s.spec_accepted_tokens as f64,
+                    dynamic_mtp_k: Some(s.dynamic_mtp_k as f64),
+                    num_requests_running: s.num_requests_running as f64,
+                    num_requests_waiting: s.num_requests_waiting as f64,
+                    kv_cache_usage_perc: kv_pct,
+                    num_preemptions: 0.0,
+                });
+            }
+        });
         Some(eng)
     } else {
         None

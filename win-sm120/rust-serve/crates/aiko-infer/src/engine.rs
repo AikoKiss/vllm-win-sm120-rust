@@ -1,13 +1,38 @@
-//! Thread-safe pure-Rust native inference engine (`AikoNativeEngine`).
-//! Connects `TekkenTokenizer` + CUDA-graphed `NemoChonkModel` + lossless GPU-filtered sampler.
+//! Thread-safe pure-Rust native inference engine (`AikoNativeEngine`) with
+//! continuous batching (`BS = 1..64`), paged KV/indexer blocks (`block_size = 64`),
+//! dynamic batched MTP speculative decoding, seamless solo BS=1 fast path, and live
+//! Prometheus-compatible telemetry.
 
 use crate::kernels_ffi::{AikoKernels, AikoSampleFilterOut, CudaDriver};
 use crate::loader::load_model_weights;
-use crate::model::NemoChonkModel;
+use crate::model::{
+    NemoChonkModel, PagedDecodeBatch, PagedDecodeSeq, PagedMtpPrefillReq, PagedMtpUpdate,
+    PagedPrefillReq, KV_BLOCK_SIZE, MAX_BATCH_M, MAX_BATCH_SEQS, MAX_BLOCKS_PER_SEQ, MAX_GDP_SLOTS,
+    MAX_SPEC_K, NUM_KV_BLOCKS,
+};
+use aiko_engine_core::dynamic_mtp::{DynamicMtpConfig, DynamicMtpController};
 use aiko_engine_core::sampler::{sample_logits_f32, SamplingParams, SplitMix64};
 use aiko_engine_core::tekken::{ChatMessage, TekkenTokenizer, Utf8TokenDecoder};
+use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static REQ_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
+const SOLO_GDP_SLOTS: usize = 6;
+
+fn fresh_request_seed() -> u64 {
+    let seq = REQ_SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0xA1C0_5EED_1234_5678);
+    let mut z = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
 
 #[derive(Debug, Clone)]
 pub struct GenerationChunk {
@@ -15,13 +40,87 @@ pub struct GenerationChunk {
     pub finish_reason: Option<String>,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
+    pub top_logprobs: Vec<(String, f32)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EngineTelemetrySnapshot {
+    pub prefix_cache_hits: u64,
+    pub prefix_cache_queries: u64,
+    pub spec_drafts: u64,
+    pub spec_draft_tokens: u64,
+    pub spec_accepted_tokens: u64,
+    pub dynamic_mtp_k: u64,
+    pub num_requests_running: u64,
+    pub num_requests_waiting: u64,
+    pub kv_blocks_used: u64,
+    pub kv_blocks_total: u64,
+}
+
+#[derive(Default)]
+pub struct EngineTelemetry {
+    pub prefix_cache_hits: AtomicU64,
+    pub prefix_cache_queries: AtomicU64,
+    pub spec_drafts: AtomicU64,
+    pub spec_draft_tokens: AtomicU64,
+    pub spec_accepted_tokens: AtomicU64,
+    pub dynamic_mtp_k: AtomicU64,
+    pub num_requests_running: AtomicU64,
+    pub num_requests_waiting: AtomicU64,
+    pub kv_blocks_used: AtomicU64,
+    pub kv_blocks_total: AtomicU64,
+}
+
+impl EngineTelemetry {
+    pub fn snapshot(&self) -> EngineTelemetrySnapshot {
+        EngineTelemetrySnapshot {
+            prefix_cache_hits: self.prefix_cache_hits.load(Ordering::Relaxed),
+            prefix_cache_queries: self.prefix_cache_queries.load(Ordering::Relaxed),
+            spec_drafts: self.spec_drafts.load(Ordering::Relaxed),
+            spec_draft_tokens: self.spec_draft_tokens.load(Ordering::Relaxed),
+            spec_accepted_tokens: self.spec_accepted_tokens.load(Ordering::Relaxed),
+            dynamic_mtp_k: self.dynamic_mtp_k.load(Ordering::Relaxed),
+            num_requests_running: self.num_requests_running.load(Ordering::Relaxed),
+            num_requests_waiting: self.num_requests_waiting.load(Ordering::Relaxed),
+            kv_blocks_used: self.kv_blocks_used.load(Ordering::Relaxed),
+            kv_blocks_total: self.kv_blocks_total.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct WorkerSubmit {
+    prompt_tokens: Vec<u32>,
+    params: SamplingParams,
+    top_logprobs_k: usize,
+    chunk_tx: mpsc::Sender<Result<GenerationChunk, String>>,
+}
+
+struct ActiveSeq {
+    prompt_len: usize,
+    params: SamplingParams,
+    req_seed: u64,
+    rng: SplitMix64,
+    dec: Utf8TokenDecoder,
+    block_table: Vec<i32>,
+    gdp_slot: i32,
+    last_tok: u32,
+    draft_0: u32,
+    target_pos: usize,
+    generated: usize,
+    mtp_synced: bool,
+    screened_ok: bool,
+    greedy: bool,
+    chunk_tx: mpsc::Sender<Result<GenerationChunk, String>>,
+    dead: bool,
 }
 
 pub struct AikoNativeEngine {
     pub tokenizer: Arc<TekkenTokenizer>,
     pub model_name: String,
     pub vocab_size: usize,
-    model: Mutex<NemoChonkModel>,
+    pub disable_mtp: bool,
+    pub telemetry: Arc<EngineTelemetry>,
+    req_tx: mpsc::Sender<WorkerSubmit>,
 }
 
 /// Lossless sample from the compact 2,064 B GPU-filtered candidate set (`temperature > 0`).
@@ -85,6 +184,1074 @@ fn sample_from_filtered(
     scratch[scratch.len() - 1].1
 }
 
+#[inline]
+fn is_screened_compatible(params: &SamplingParams) -> bool {
+    params.temperature <= 0.0 || (params.min_p > 0.0 && params.top_p >= 1.0 && params.top_k <= 0)
+}
+
+#[inline]
+fn blocks_needed(seq_len: usize) -> usize {
+    seq_len.div_ceil(KV_BLOCK_SIZE).max(1)
+}
+
+struct PoolState {
+    free_kv_blocks: Vec<i32>,
+    free_gdp_slots: Vec<i32>,
+}
+
+impl PoolState {
+    fn new() -> Self {
+        Self {
+            free_kv_blocks: (0..NUM_KV_BLOCKS as i32).rev().collect(),
+            free_gdp_slots: (0..MAX_GDP_SLOTS as i32).rev().collect(),
+        }
+    }
+
+    fn reset_if_idle(&mut self) {
+        self.free_kv_blocks.clear();
+        self.free_kv_blocks.extend((0..NUM_KV_BLOCKS as i32).rev());
+        self.free_gdp_slots.clear();
+        self.free_gdp_slots.extend((0..MAX_GDP_SLOTS as i32).rev());
+    }
+
+    fn kv_used(&self) -> u64 {
+        NUM_KV_BLOCKS.saturating_sub(self.free_kv_blocks.len()) as u64
+    }
+
+    fn alloc_kv(&mut self, count: usize) -> Option<Vec<i32>> {
+        if self.free_kv_blocks.len() < count {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.free_kv_blocks.pop().unwrap());
+        }
+        Some(out)
+    }
+
+    fn free_kv(&mut self, blocks: &[i32]) {
+        self.free_kv_blocks.extend_from_slice(blocks);
+    }
+
+    fn alloc_gdp(&mut self) -> Option<i32> {
+        self.free_gdp_slots.pop()
+    }
+
+    fn free_gdp(&mut self, slot: i32) {
+        self.free_gdp_slots.push(slot);
+    }
+}
+
+fn ensure_kv_blocks(seq: &mut ActiveSeq, target_tokens: usize, pools: &mut PoolState) -> bool {
+    let need = blocks_needed(target_tokens).min(MAX_BLOCKS_PER_SEQ);
+    if seq.block_table.len() >= need {
+        return true;
+    }
+    let add = need - seq.block_table.len();
+    if let Some(extra) = pools.alloc_kv(add) {
+        seq.block_table.extend(extra);
+        true
+    } else {
+        false
+    }
+}
+
+fn emit_tokens(tok: &TekkenTokenizer, seq: &mut ActiveSeq, emitted: &[u32]) -> (usize, bool) {
+    let rem = seq.params.max_tokens.saturating_sub(seq.generated);
+    let emit_len = emitted.len().min(rem);
+    let mut finished = false;
+    for &tid in &emitted[..emit_len] {
+        seq.generated += 1;
+        if tid == tok.eos_id {
+            let tail = seq.dec.flush();
+            let _ = seq.chunk_tx.send(Ok(GenerationChunk {
+                text: tail,
+                finish_reason: Some("stop".into()),
+                prompt_tokens: seq.prompt_len,
+                completion_tokens: seq.generated,
+                top_logprobs: Vec::new(),
+            }));
+            finished = true;
+            break;
+        }
+        let piece = seq.dec.push_token(tok, tid, true);
+        let is_last = seq.generated >= seq.params.max_tokens;
+        let ok = seq
+            .chunk_tx
+            .send(Ok(GenerationChunk {
+                text: piece,
+                finish_reason: if is_last { Some("length".into()) } else { None },
+                prompt_tokens: seq.prompt_len,
+                completion_tokens: seq.generated,
+                top_logprobs: Vec::new(),
+            }))
+            .is_ok();
+        if !ok || is_last {
+            finished = true;
+            break;
+        }
+    }
+    if finished || seq.generated >= seq.params.max_tokens {
+        seq.dead = true;
+        finished = true;
+    }
+    (emit_len, finished)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_non_mtp_request(
+    model: &mut NemoChonkModel,
+    tok: &TekkenTokenizer,
+    vocab_size: usize,
+    sub: WorkerSubmit,
+) -> Result<(), String> {
+    model.drv.ensure_current()?;
+    model.reset_sequence_state()?;
+    let prompt_len = sub.prompt_tokens.len();
+    let params = &sub.params;
+    let inv_temp = if params.temperature <= 0.0 {
+        1.0
+    } else {
+        1.0 / params.temperature
+    };
+    let min_p_cutoff = if params.temperature <= 0.0 {
+        0.0
+    } else if params.min_p > 0.0 {
+        params.min_p.max(f32::MIN_POSITIVE).ln()
+    } else {
+        -24.0
+    };
+    let mut logits_fallback: Option<Vec<f32>> = None;
+    let mut scratch = Vec::with_capacity(256);
+    let mut rng = SplitMix64::new(params.seed.unwrap_or_else(fresh_request_seed));
+    let mut dec = Utf8TokenDecoder::default();
+
+    let mut filtered = model.forward_filtered(&sub.prompt_tokens, 0, inv_temp, min_p_cutoff)?;
+    for (step, pos) in (0..params.max_tokens).zip(prompt_len..) {
+        let generated = step + 1;
+        let (token_id, top_lp) = if sub.top_logprobs_k > 0 {
+            let buf = logits_fallback.get_or_insert_with(|| vec![0.0_f32; vocab_size]);
+            model.read_full_logits(buf)?;
+            let out = sample_logits_f32(buf, params, &mut rng, &mut scratch, sub.top_logprobs_k);
+            let decoded_lp: Vec<(String, f32)> = out
+                .top_logprobs
+                .into_iter()
+                .map(|(tid, lp)| {
+                    let mut d = Utf8TokenDecoder::default();
+                    let s = d.push_token(tok, tid, true) + &d.flush();
+                    (s, lp)
+                })
+                .collect();
+            (out.token_id, decoded_lp)
+        } else if let Some(ref f) = filtered {
+            (
+                sample_from_filtered(f, inv_temp, params, &mut rng, &mut scratch),
+                Vec::new(),
+            )
+        } else {
+            let buf = logits_fallback.get_or_insert_with(|| vec![0.0_f32; vocab_size]);
+            model.read_full_logits(buf)?;
+            (
+                sample_logits_f32(buf, params, &mut rng, &mut scratch, 0).token_id,
+                Vec::new(),
+            )
+        };
+        if token_id == tok.eos_id {
+            let tail = dec.flush();
+            let _ = sub.chunk_tx.send(Ok(GenerationChunk {
+                text: tail,
+                finish_reason: Some("stop".into()),
+                prompt_tokens: prompt_len,
+                completion_tokens: generated,
+                top_logprobs: top_lp,
+            }));
+            break;
+        }
+        let piece = dec.push_token(tok, token_id, true);
+        let is_last = step + 1 == params.max_tokens;
+        let ok = sub
+            .chunk_tx
+            .send(Ok(GenerationChunk {
+                text: piece,
+                finish_reason: if is_last { Some("length".into()) } else { None },
+                prompt_tokens: prompt_len,
+                completion_tokens: generated,
+                top_logprobs: top_lp,
+            }))
+            .is_ok();
+        if !ok || is_last {
+            break;
+        }
+        filtered = model.forward_filtered(&[token_id], pos, inv_temp, min_p_cutoff)?;
+    }
+    Ok(())
+}
+
+/// Exact BS=1 fused CUDA-graph screened MTP fast path, with zero-cost mid-generation
+/// promotion to continuous batching if a second request arrives!
+#[allow(clippy::too_many_arguments)]
+fn run_solo_bs1_or_promote(
+    model: &mut NemoChonkModel,
+    tok: &TekkenTokenizer,
+    vocab_size: usize,
+    telemetry: &EngineTelemetry,
+    use_block_verif: bool,
+    pools: &mut PoolState,
+    rx: &mpsc::Receiver<WorkerSubmit>,
+    pending: &mut VecDeque<WorkerSubmit>,
+    sub: WorkerSubmit,
+) -> Result<Option<ActiveSeq>, String> {
+    model.drv.ensure_current()?;
+    model.reset_sequence_state()?;
+    pools.reset_if_idle();
+    let max_kv_need =
+        blocks_needed(sub.prompt_tokens.len() + sub.params.max_tokens + 8).min(MAX_BLOCKS_PER_SEQ);
+    let block_table = pools
+        .alloc_kv(max_kv_need)
+        .ok_or_else(|| "out of KV blocks for BS=1".to_string())?;
+    // Reserve slots 0..SOLO_GDP_SLOTS for the BS=1 6-slot rollback-free GDP pool.
+    for _ in 0..SOLO_GDP_SLOTS {
+        let _ = pools.alloc_gdp();
+    }
+
+    let prompt_len = sub.prompt_tokens.len();
+    let params = sub.params.clone();
+    let greedy = params.temperature <= 0.0;
+    let inv_temp = if greedy {
+        1.0
+    } else {
+        1.0 / params.temperature
+    };
+    let min_p_cutoff = if greedy {
+        0.0
+    } else if params.min_p > 0.0 {
+        params.min_p.max(f32::MIN_POSITIVE).ln()
+    } else {
+        -24.0
+    };
+    let req_seed = params.seed.unwrap_or_else(fresh_request_seed);
+    let mut rng = SplitMix64::new(req_seed);
+    let mut dec = Utf8TokenDecoder::default();
+    let mut logits_fallback: Option<Vec<f32>> = None;
+    let mut scratch = Vec::with_capacity(256);
+    let mut generated = 0usize;
+
+    telemetry.num_requests_running.store(1, Ordering::Relaxed);
+    telemetry
+        .kv_blocks_used
+        .store(pools.kv_used(), Ordering::Relaxed);
+
+    let mut mtp_ctrl = DynamicMtpController::new(DynamicMtpConfig {
+        max_k: MAX_SPEC_K as i64,
+        min_k: 1,
+        batch_size_caps: None,
+        ema_alpha: 0.25,
+        cooldown_steps: 4,
+        probe_steps: 8,
+        probe_threshold: 0.55,
+        hysteresis_margin: 0.02,
+        draft_cost_ratio: 0.055,
+        verify_cost_ratio: 0.14,
+        bs1_verify_cost_ratio: Some(0.028),
+        batch_verify_slope: 0.45,
+    })
+    .expect("valid DynamicMtpConfig");
+    mtp_ctrl.current_k = 5;
+
+    let pf_filt = model.forward_prefill_for_mtp(&sub.prompt_tokens, inv_temp, min_p_cutoff)?;
+    let mut last_tok = if let Some(ref f) = pf_filt {
+        sample_from_filtered(f, inv_temp, &params, &mut rng, &mut scratch)
+    } else {
+        let buf = logits_fallback.get_or_insert_with(|| vec![0.0_f32; vocab_size]);
+        model.read_full_logits(buf)?;
+        sample_logits_f32(buf, &params, &mut rng, &mut scratch, 0).token_id
+    };
+    generated += 1;
+    let mut stopped = last_tok == tok.eos_id;
+    if stopped {
+        let tail = dec.flush();
+        let _ = sub.chunk_tx.send(Ok(GenerationChunk {
+            text: tail,
+            finish_reason: Some("stop".into()),
+            prompt_tokens: prompt_len,
+            completion_tokens: generated,
+            top_logprobs: Vec::new(),
+        }));
+        pools.free_kv(&block_table);
+        for s in (0..SOLO_GDP_SLOTS as i32).rev() {
+            pools.free_gdp(s);
+        }
+        return Ok(None);
+    }
+    let piece = dec.push_token(tok, last_tok, true);
+    if sub
+        .chunk_tx
+        .send(Ok(GenerationChunk {
+            text: piece,
+            finish_reason: None,
+            prompt_tokens: prompt_len,
+            completion_tokens: generated,
+            top_logprobs: Vec::new(),
+        }))
+        .is_err()
+    {
+        pools.free_kv(&block_table);
+        for s in (0..SOLO_GDP_SLOTS as i32).rev() {
+            pools.free_gdp(s);
+        }
+        return Ok(None);
+    }
+
+    let mut target_pos = prompt_len;
+    let mut commit_slot: i32 = 0;
+    model.forward_mtp_prefill_screened(
+        &sub.prompt_tokens,
+        last_tok,
+        if greedy { 0.0 } else { params.temperature },
+        if greedy { 0.0 } else { params.min_p },
+        req_seed as i64,
+    )?;
+
+    let mut emitted: Vec<u32> = Vec::with_capacity(6);
+    let mut total_drafted = 0usize;
+    let mut total_accepted = 0usize;
+    let mut total_steps = 0usize;
+    let decode_t0 = Instant::now();
+
+    while generated < params.max_tokens && !stopped {
+        // Check if another request arrived; if so, seamlessly promote seq 0 to continuous batching!
+        while let Ok(new_req) = rx.try_recv() {
+            pending.push_back(new_req);
+        }
+        if !pending.is_empty() {
+            let draft_0 = model.read_last_draft_0()?;
+            model.promote_solo_to_batch_slot0()?;
+            // Free the 5 unused solo GDP slots; keep `commit_slot` for seq 0!
+            for s in 0..SOLO_GDP_SLOTS as i32 {
+                if s != commit_slot {
+                    pools.free_gdp(s);
+                }
+            }
+            telemetry
+                .num_requests_waiting
+                .store(pending.len() as u64, Ordering::Relaxed);
+            return Ok(Some(ActiveSeq {
+                prompt_len,
+                params,
+                req_seed,
+                rng,
+                dec,
+                block_table,
+                gdp_slot: commit_slot,
+                last_tok,
+                draft_0,
+                target_pos,
+                generated,
+                mtp_synced: true,
+                screened_ok: true,
+                greedy,
+                chunk_tx: sub.chunk_tx,
+                dead: false,
+            }));
+        }
+
+        let rem = params.max_tokens - generated;
+        let max_pos_rem = model.kv.max_seq_len.saturating_sub(target_pos + 1);
+        let k = (mtp_ctrl.select_k(1) as usize)
+            .min(rem)
+            .min(max_pos_rem)
+            .min(MAX_SPEC_K);
+        if k == 0 {
+            break;
+        }
+        let acc = model.forward_mtp_draft_and_verify_screened(
+            last_tok,
+            target_pos,
+            commit_slot,
+            k,
+            greedy,
+            use_block_verif,
+            &mut emitted,
+        )?;
+        mtp_ctrl.observe(k as i64, acc as i64);
+        total_drafted += k;
+        total_accepted += acc;
+        total_steps += 1;
+        telemetry.spec_drafts.fetch_add(1, Ordering::Relaxed);
+        telemetry
+            .spec_draft_tokens
+            .fetch_add(k as u64, Ordering::Relaxed);
+        telemetry
+            .spec_accepted_tokens
+            .fetch_add(acc as u64, Ordering::Relaxed);
+        telemetry
+            .dynamic_mtp_k
+            .store(mtp_ctrl.current_k as u64, Ordering::Relaxed);
+
+        let emit_len = emitted.len().min(rem);
+        let will_stop = emitted[..emit_len].contains(&tok.eos_id)
+            || (generated + emit_len >= params.max_tokens);
+        if !will_stop {
+            let n_committed = emitted.len();
+            commit_slot = acc as i32;
+            let update_start = target_pos;
+            target_pos += n_committed;
+            last_tok = emitted[n_committed - 1];
+            model.forward_mtp_update_screened(&emitted, update_start, greedy)?;
+        }
+        for &tid in &emitted[..emit_len] {
+            generated += 1;
+            if tid == tok.eos_id {
+                let tail = dec.flush();
+                let _ = sub.chunk_tx.send(Ok(GenerationChunk {
+                    text: tail,
+                    finish_reason: Some("stop".into()),
+                    prompt_tokens: prompt_len,
+                    completion_tokens: generated,
+                    top_logprobs: Vec::new(),
+                }));
+                stopped = true;
+                break;
+            }
+            let piece = dec.push_token(tok, tid, true);
+            let is_last = generated >= params.max_tokens;
+            let keep = sub
+                .chunk_tx
+                .send(Ok(GenerationChunk {
+                    text: piece,
+                    finish_reason: if is_last { Some("length".into()) } else { None },
+                    prompt_tokens: prompt_len,
+                    completion_tokens: generated,
+                    top_logprobs: Vec::new(),
+                }))
+                .is_ok();
+            if !keep || is_last {
+                stopped = true;
+                break;
+            }
+        }
+    }
+    if total_steps > 0 {
+        let elapsed_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+        let rate = 100.0 * (total_accepted as f64) / (total_drafted.max(1) as f64);
+        let avg_tok = (total_accepted + total_steps) as f64 / (total_steps as f64);
+        let avg_step_ms = elapsed_ms / (total_steps as f64);
+        eprintln!(
+            "[aiko-infer][MTP-SCR] steps={total_steps} drafted={total_drafted} accepted={total_accepted} ({rate:.1}%), avg_tok/step={avg_tok:.2}, avg_step_ms={avg_step_ms:.2}, final_k={}, bv={use_block_verif}",
+            mtp_ctrl.current_k
+        );
+    }
+    pools.free_kv(&block_table);
+    for s in 0..SOLO_GDP_SLOTS as i32 {
+        pools.free_gdp(s);
+    }
+    Ok(None)
+}
+
+fn gpu_worker_loop(
+    mut model: NemoChonkModel,
+    tok: Arc<TekkenTokenizer>,
+    vocab_size: usize,
+    disable_mtp: bool,
+    telemetry: Arc<EngineTelemetry>,
+    rx: mpsc::Receiver<WorkerSubmit>,
+) {
+    let use_block_verif = std::env::var("AIKO_MTP_BLOCK_VERIF")
+        .ok()
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let batch_k_bs2: usize = std::env::var("AIKO_BATCH_K_BS2")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let batch_k_bs4: usize = std::env::var("AIKO_BATCH_K_BS4")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let batch_k_bs8: usize = std::env::var("AIKO_BATCH_K_BS8")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let mut bs2_mtp_ctrl = DynamicMtpController::new(DynamicMtpConfig {
+        max_k: 2,
+        min_k: 1,
+        batch_size_caps: None,
+        ema_alpha: 0.25,
+        cooldown_steps: 4,
+        probe_steps: 24,
+        probe_threshold: 0.40,
+        hysteresis_margin: 0.03,
+        draft_cost_ratio: 0.06,
+        verify_cost_ratio: 0.14,
+        bs1_verify_cost_ratio: None,
+        batch_verify_slope: 0.0,
+    })
+    .expect("valid bs2 DynamicMtpConfig");
+    let mut pools = PoolState::new();
+    let mut pending: VecDeque<WorkerSubmit> = VecDeque::new();
+    let mut active: Vec<ActiveSeq> = Vec::new();
+    let mut scratch: Vec<(f32, u32)> = Vec::with_capacity(256);
+    let mut logits_fallback: Option<Vec<f32>> = None;
+    let mut bt_dirty = true;
+    let mut dev_draft0_ready = false;
+
+    loop {
+        if active.is_empty() && pending.is_empty() {
+            telemetry.num_requests_running.store(0, Ordering::Relaxed);
+            telemetry.num_requests_waiting.store(0, Ordering::Relaxed);
+            telemetry.kv_blocks_used.store(0, Ordering::Relaxed);
+            match rx.recv() {
+                Ok(sub) => {
+                    pending.push_back(sub);
+                }
+                Err(_) => break,
+            }
+        }
+        while let Ok(sub) = rx.try_recv() {
+            pending.push_back(sub);
+        }
+
+        // Fast solo BS=1 path (zero overhead, seamless promotion if a 2nd request arrives!)
+        if active.is_empty() && pending.len() == 1 {
+            let sub = pending.pop_front().unwrap();
+            let use_scr = model.has_screened_lm_head() && is_screened_compatible(&sub.params);
+            let use_solo_mtp = !disable_mtp
+                && sub.top_logprobs_k == 0
+                && model.w.mtp.is_some()
+                && sub.params.max_tokens > 1
+                && use_scr;
+            if use_solo_mtp {
+                match run_solo_bs1_or_promote(
+                    &mut model,
+                    &tok,
+                    vocab_size,
+                    &telemetry,
+                    use_block_verif,
+                    &mut pools,
+                    &rx,
+                    &mut pending,
+                    sub,
+                ) {
+                    Ok(Some(promoted)) => {
+                        active.push(promoted);
+                        bt_dirty = true;
+                        dev_draft0_ready = false;
+                    }
+                    Ok(None) => continue,
+                    Err(e) => {
+                        eprintln!("[aiko-infer] solo BS=1 error: {e}");
+                        pools.reset_if_idle();
+                        continue;
+                    }
+                }
+            } else if sub.top_logprobs_k > 0
+                || disable_mtp
+                || sub.params.max_tokens <= 1
+                || !use_scr
+            {
+                let tx_err = sub.chunk_tx.clone();
+                if let Err(e) = run_non_mtp_request(&mut model, &tok, vocab_size, sub) {
+                    let _ = tx_err.send(Err(e));
+                }
+                pools.reset_if_idle();
+                continue;
+            } else {
+                pending.push_front(sub);
+            }
+        }
+
+        // ---- Continuous Batching Prefill-First Admission ----
+        // Drain & prefill ALL ready pending prompts (across multiple chunks if > max_t)
+        // BEFORE stepping decode, eliminating wasted intermediate decode steps on burst arrivals.
+        if active.is_empty() {
+            pools.reset_if_idle();
+            bt_dirty = true;
+        }
+        while !pending.is_empty() && active.len() < MAX_BATCH_SEQS {
+            while let Ok(sub) = rx.try_recv() {
+                pending.push_back(sub);
+            }
+            let mut newly_admitted: Vec<WorkerSubmit> = Vec::new();
+            let mut admit_tok_sum = 0usize;
+            while active.len() + newly_admitted.len() < MAX_BATCH_SEQS && !pending.is_empty() {
+                let front_len = pending.front().unwrap().prompt_tokens.len();
+                if front_len > model.sc.max_t || front_len > MAX_BLOCKS_PER_SEQ * KV_BLOCK_SIZE {
+                    if active.is_empty() && newly_admitted.is_empty() {
+                        newly_admitted.push(pending.pop_front().unwrap());
+                    }
+                    break;
+                }
+                if !newly_admitted.is_empty()
+                    && (admit_tok_sum + front_len > model.sc.max_t || front_len > 2048)
+                {
+                    break;
+                }
+                if !newly_admitted.is_empty() && newly_admitted[0].prompt_tokens.len() > 2048 {
+                    break;
+                }
+                let need_blks = blocks_needed(front_len + 8);
+                if pools.free_kv_blocks.len() < need_blks || pools.free_gdp_slots.is_empty() {
+                    break;
+                }
+                let sub = pending.pop_front().unwrap();
+                admit_tok_sum += sub.prompt_tokens.len();
+                newly_admitted.push(sub);
+                if front_len > 2048 {
+                    break;
+                }
+            }
+            if newly_admitted.is_empty() {
+                break;
+            }
+            if let Err(e) = model.drv.ensure_current() {
+                for s in newly_admitted {
+                    let _ = s.chunk_tx.send(Err(e.clone()));
+                }
+                break;
+            }
+            let mut adm_blocks: Vec<Vec<i32>> = Vec::with_capacity(newly_admitted.len());
+            let mut adm_gdp: Vec<i32> = Vec::with_capacity(newly_admitted.len());
+            let mut adm_ok: Vec<WorkerSubmit> = Vec::with_capacity(newly_admitted.len());
+            for s in newly_admitted {
+                let nb = blocks_needed(s.prompt_tokens.len() + 8);
+                if let (Some(bt), Some(gs)) = (pools.alloc_kv(nb), pools.alloc_gdp()) {
+                    if let Err(e) = model.zero_gdp_slot(gs) {
+                        pools.free_kv(&bt);
+                        pools.free_gdp(gs);
+                        let _ = s.chunk_tx.send(Err(e));
+                        continue;
+                    }
+                    adm_blocks.push(bt);
+                    adm_gdp.push(gs);
+                    adm_ok.push(s);
+                } else {
+                    pending.push_front(s);
+                }
+            }
+            if adm_ok.is_empty() {
+                break;
+            }
+            let total_expected_bs = active.len() + adm_ok.len() + pending.len();
+            let all_short = adm_ok.iter().all(|s| s.prompt_tokens.len() <= 2048)
+                && adm_ok.iter().map(|s| s.prompt_tokens.len()).sum::<usize>() <= model.sc.max_t;
+            let can_mtp_pf = !disable_mtp
+                && model.w.mtp.is_some()
+                && model.has_screened_lm_head()
+                && adm_ok.len() <= 32
+                && total_expected_bs <= 32
+                && all_short
+                && adm_ok
+                    .iter()
+                    .all(|s| is_screened_compatible(&s.params) && s.top_logprobs_k == 0);
+            let pf_reqs: Vec<PagedPrefillReq<'_>> = adm_ok
+                .iter()
+                .zip(adm_blocks.iter())
+                .zip(adm_gdp.iter())
+                .map(|((s, bt), &gs)| PagedPrefillReq {
+                    prompt_tokens: &s.prompt_tokens,
+                    block_table: bt.as_slice(),
+                    gdp_slot: gs,
+                    inv_temp: if s.params.temperature <= 0.0 {
+                        1.0
+                    } else {
+                        1.0 / s.params.temperature
+                    },
+                    min_p_cutoff: if s.params.temperature <= 0.0 {
+                        0.0
+                    } else if s.params.min_p > 0.0 {
+                        s.params.min_p.max(f32::MIN_POSITIVE).ln()
+                    } else {
+                        -24.0
+                    },
+                })
+                .collect();
+            let pf_res = model.forward_prefill_paged_batch(&pf_reqs, can_mtp_pf);
+            match pf_res {
+                Ok(pf_outs) => {
+                    let mut first_toks = Vec::with_capacity(adm_ok.len());
+                    let mut rngs = Vec::with_capacity(adm_ok.len());
+                    let mut seeds = Vec::with_capacity(adm_ok.len());
+                    for (i, (sub, out)) in adm_ok.iter().zip(pf_outs.iter()).enumerate() {
+                        let seed = sub.params.seed.unwrap_or_else(fresh_request_seed);
+                        let mut rng = SplitMix64::new(seed);
+                        let inv_temp = pf_reqs[i].inv_temp;
+                        let tok0 = if let Some(ref f) = out.filtered {
+                            sample_from_filtered(f, inv_temp, &sub.params, &mut rng, &mut scratch)
+                        } else {
+                            let buf =
+                                logits_fallback.get_or_insert_with(|| vec![0.0_f32; vocab_size]);
+                            if model.read_logits_row(i, buf).is_ok() {
+                                sample_logits_f32(buf, &sub.params, &mut rng, &mut scratch, 0)
+                                    .token_id
+                            } else {
+                                tok.eos_id
+                            }
+                        };
+                        first_toks.push(tok0);
+                        rngs.push(rng);
+                        seeds.push(seed);
+                    }
+                    // Emit token 0 immediately (fast TTFT) and keep only surviving prompts for MTP prefill.
+                    let mut survivors: Vec<(ActiveSeq, Vec<u32>, usize)> = Vec::new();
+                    let mut hid_off = 0usize;
+                    let mut rng_iter = rngs.into_iter();
+                    for (i, ((sub, bt), gs)) in
+                        adm_ok.into_iter().zip(adm_blocks).zip(adm_gdp).enumerate()
+                    {
+                        let tok0 = first_toks[i];
+                        let prompt_len = sub.prompt_tokens.len();
+                        let cur_hid_off = hid_off;
+                        hid_off += prompt_len;
+                        let mut seq = ActiveSeq {
+                            prompt_len,
+                            greedy: sub.params.temperature <= 0.0,
+                            screened_ok: is_screened_compatible(&sub.params),
+                            params: sub.params,
+                            req_seed: seeds[i],
+                            rng: rng_iter.next().unwrap(),
+                            dec: Utf8TokenDecoder::default(),
+                            block_table: bt,
+                            gdp_slot: gs,
+                            last_tok: tok0,
+                            draft_0: 0,
+                            target_pos: prompt_len,
+                            generated: 0,
+                            mtp_synced: false,
+                            chunk_tx: sub.chunk_tx,
+                            dead: false,
+                        };
+                        let (_, fin) = emit_tokens(&tok, &mut seq, &[tok0]);
+                        if fin {
+                            pools.free_kv(&seq.block_table);
+                            pools.free_gdp(seq.gdp_slot);
+                        } else {
+                            survivors.push((seq, sub.prompt_tokens, cur_hid_off));
+                        }
+                    }
+                    if can_mtp_pf && !survivors.is_empty() {
+                        let base_req_state = active.len();
+                        let mtp_reqs: Vec<PagedMtpPrefillReq<'_>> = survivors
+                            .iter()
+                            .map(|(seq, ptoks, hoff)| PagedMtpPrefillReq {
+                                prompt_tokens: ptoks.as_slice(),
+                                block_table: seq.block_table.as_slice(),
+                                first_tok: seq.last_tok,
+                                temperature: if seq.greedy {
+                                    0.0
+                                } else {
+                                    seq.params.temperature
+                                },
+                                min_p: if seq.greedy { 0.0 } else { seq.params.min_p },
+                                seed: seq.req_seed as i64,
+                                hidden_offset: *hoff,
+                            })
+                            .collect();
+                        match model.forward_mtp_prefill_paged_batch(&mtp_reqs, base_req_state) {
+                            Ok(d0s) => {
+                                for ((seq, _, _), d0) in survivors.iter_mut().zip(d0s) {
+                                    seq.draft_0 = d0;
+                                    seq.mtp_synced = true;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[aiko-infer] batched MTP prefill skipped: {e}");
+                            }
+                        }
+                    }
+                    for (seq, _, _) in survivors {
+                        active.push(seq);
+                    }
+                    bt_dirty = true;
+                    dev_draft0_ready = false;
+                }
+                Err(e) => {
+                    eprintln!("[aiko-infer] batched prefill error: {e}");
+                    for (sub, (bt, gs)) in
+                        adm_ok.into_iter().zip(adm_blocks.into_iter().zip(adm_gdp))
+                    {
+                        pools.free_kv(&bt);
+                        pools.free_gdp(gs);
+                        let _ = sub.chunk_tx.send(Err(e.clone()));
+                    }
+                }
+            }
+        }
+
+        if active.is_empty() {
+            continue;
+        }
+
+        // ---- Batched Decode / Speculative Verify Step ----
+        let b_cnt = active.len();
+        let all_greedy = active.iter().all(|s| s.greedy);
+        let all_non_greedy_scr = active.iter().all(|s| !s.greedy && s.screened_ok);
+        let all_screened = model.has_screened_lm_head() && (all_greedy || all_non_greedy_scr);
+        let all_mtp_synced = active.iter().all(|s| s.mtp_synced);
+        let desired_k = if disable_mtp || !all_screened || !all_mtp_synced || model.w.mtp.is_none()
+        {
+            0
+        } else if b_cnt <= 2 {
+            if batch_k_bs2 == 0 {
+                if all_greedy {
+                    1
+                } else {
+                    bs2_mtp_ctrl.select_k(b_cnt as i64) as usize
+                }
+            } else {
+                batch_k_bs2
+            }
+        } else if b_cnt <= 4 {
+            batch_k_bs4
+        } else if b_cnt <= 8 {
+            batch_k_bs8
+        } else if b_cnt <= 32 {
+            1
+        } else {
+            0
+        };
+        let mut k = desired_k;
+        while k > 0 && (b_cnt * (k + 1) > MAX_BATCH_M || pools.free_gdp_slots.len() < b_cnt * k) {
+            k -= 1;
+        }
+        // Make sure every sequence has enough KV blocks for `target_pos + k + 1`.
+        for seq in &mut active {
+            let old_len = seq.block_table.len();
+            if !ensure_kv_blocks(seq, seq.target_pos + k + 2, &mut pools) {
+                seq.dead = true;
+            } else if seq.block_table.len() != old_len {
+                bt_dirty = true;
+            }
+        }
+        if active.iter().any(|s| s.dead) {
+            let mut keep = Vec::with_capacity(active.len());
+            for seq in active.drain(..) {
+                if seq.dead {
+                    pools.free_kv(&seq.block_table);
+                    pools.free_gdp(seq.gdp_slot);
+                    let _ = seq
+                        .chunk_tx
+                        .send(Err("KV block pool exhausted".to_string()));
+                } else {
+                    keep.push(seq);
+                }
+            }
+            active = keep;
+            bt_dirty = true;
+            if active.is_empty() {
+                continue;
+            }
+        }
+        let b_cnt = active.len();
+        while k > 0 && (b_cnt * (k + 1) > MAX_BATCH_M || pools.free_gdp_slots.len() < b_cnt * k) {
+            k -= 1;
+        }
+
+        // Allocate `k` temporary GDP slots per sequence (slot 0 = existing committed `gdp_slot`).
+        let mut dst_slots_all: Vec<Vec<i32>> = Vec::with_capacity(b_cnt);
+        for seq in &active {
+            let mut v = Vec::with_capacity(k + 1);
+            v.push(seq.gdp_slot);
+            for _ in 0..k {
+                v.push(pools.alloc_gdp().unwrap());
+            }
+            dst_slots_all.push(v);
+        }
+
+        let decode_seqs: Vec<PagedDecodeSeq<'_>> = active
+            .iter()
+            .zip(dst_slots_all.iter())
+            .map(|(s, ds)| PagedDecodeSeq {
+                last_tok: s.last_tok,
+                draft_0: s.draft_0,
+                target_pos: s.target_pos,
+                block_table: s.block_table.as_slice(),
+                dst_slots: ds.as_slice(),
+                temperature: if s.greedy { 0.0 } else { s.params.temperature },
+                min_p: if s.greedy { 0.0 } else { s.params.min_p },
+                seed: s.req_seed as i64,
+            })
+            .collect();
+        let batch = PagedDecodeBatch {
+            seqs: &decode_seqs,
+            k,
+            all_greedy,
+            all_screened,
+            use_block_verif,
+            upload_bt: bt_dirty,
+            use_dev_draft0: dev_draft0_ready && k >= 1,
+        };
+
+        telemetry
+            .num_requests_running
+            .store(b_cnt as u64, Ordering::Relaxed);
+        telemetry
+            .num_requests_waiting
+            .store(pending.len() as u64, Ordering::Relaxed);
+        telemetry
+            .kv_blocks_used
+            .store(pools.kv_used(), Ordering::Relaxed);
+        telemetry.dynamic_mtp_k.store(k as u64, Ordering::Relaxed);
+
+        let dec_res = model.forward_decode_paged_batch(&batch);
+        match dec_res {
+            Ok(outs) => {
+                bt_dirty = false;
+                let mut total_acc = 0u64;
+                let mut emitted_all: Vec<Vec<u32>> = Vec::with_capacity(b_cnt);
+                let mut will_cont: Vec<bool> = Vec::with_capacity(b_cnt);
+                let mut old_pos_all: Vec<usize> = Vec::with_capacity(b_cnt);
+
+                for (b, (seq, out)) in active.iter_mut().zip(outs).enumerate() {
+                    let ds = &dst_slots_all[b];
+                    let emitted = if all_screened {
+                        out.emitted
+                    } else if let Some(ref f) = out.filtered_fallback {
+                        let inv_t = if seq.greedy {
+                            1.0
+                        } else {
+                            1.0 / seq.params.temperature
+                        };
+                        vec![sample_from_filtered(
+                            f,
+                            inv_t,
+                            &seq.params,
+                            &mut seq.rng,
+                            &mut scratch,
+                        )]
+                    } else {
+                        let buf = logits_fallback.get_or_insert_with(|| vec![0.0_f32; vocab_size]);
+                        let t = if model.read_logits_row(b, buf).is_ok() {
+                            sample_logits_f32(buf, &seq.params, &mut seq.rng, &mut scratch, 0)
+                                .token_id
+                        } else {
+                            tok.eos_id
+                        };
+                        vec![t]
+                    };
+                    let acc = out.num_accepted.min(k);
+                    total_acc += acc as u64;
+                    let chosen_slot = ds[acc];
+                    for (j, &sl) in ds.iter().enumerate() {
+                        if j != acc {
+                            pools.free_gdp(sl);
+                        }
+                    }
+                    seq.gdp_slot = chosen_slot;
+                    let rem = seq.params.max_tokens.saturating_sub(seq.generated);
+                    let emit_len = emitted.len().min(rem);
+                    let cont = !emitted[..emit_len].contains(&tok.eos_id)
+                        && (seq.generated + emit_len < seq.params.max_tokens);
+                    old_pos_all.push(seq.target_pos);
+                    will_cont.push(cont);
+                    emitted_all.push(emitted);
+                }
+
+                // Launch bucket-graphed GPU MTP update asynchronously BEFORE CPU `emit_tokens`
+                // with ZERO host sync! Next decode step stages `draft_0` directly on the GPU.
+                let any_finished = will_cont.iter().any(|&c| !c);
+                let mut mtp_upd_launched = false;
+                let mut upd_orig_b: Vec<usize> = Vec::new();
+                if k >= 1 {
+                    let updates: Vec<PagedMtpUpdate<'_>> = active
+                        .iter()
+                        .enumerate()
+                        .filter(|(b, _)| will_cont[*b])
+                        .map(|(b, seq)| {
+                            upd_orig_b.push(b);
+                            PagedMtpUpdate {
+                                emitted: emitted_all[b].as_slice(),
+                                start_pos: old_pos_all[b],
+                                verify_row_idx: b,
+                                block_table: seq.block_table.as_slice(),
+                                temperature: if seq.greedy {
+                                    0.0
+                                } else {
+                                    seq.params.temperature
+                                },
+                                min_p: if seq.greedy { 0.0 } else { seq.params.min_p },
+                                seed: seq.req_seed as i64,
+                            }
+                        })
+                        .collect();
+                    if !updates.is_empty() {
+                        match model.launch_mtp_update_paged_batch(&updates, k + 1, any_finished) {
+                            Ok(()) => {
+                                mtp_upd_launched = true;
+                            }
+                            Err(e) => {
+                                eprintln!("[aiko-infer] batched MTP update launch error: {e}");
+                            }
+                        }
+                    }
+                    telemetry
+                        .spec_drafts
+                        .fetch_add(b_cnt as u64, Ordering::Relaxed);
+                    telemetry
+                        .spec_draft_tokens
+                        .fetch_add((b_cnt * k) as u64, Ordering::Relaxed);
+                    telemetry
+                        .spec_accepted_tokens
+                        .fetch_add(total_acc, Ordering::Relaxed);
+                }
+
+                // CPU detokenize & SSE streaming (overlaps 100% with GPU MTP update!).
+                let mut next_active = Vec::with_capacity(b_cnt);
+                let mut dropped_unexpected = false;
+                for (b, (mut seq, emitted)) in active.into_iter().zip(emitted_all).enumerate() {
+                    let (_, fin) = emit_tokens(&tok, &mut seq, &emitted);
+                    if fin {
+                        if will_cont[b] {
+                            dropped_unexpected = true;
+                        }
+                        pools.free_kv(&seq.block_table);
+                        pools.free_gdp(seq.gdp_slot);
+                    } else {
+                        seq.target_pos += emitted.len();
+                        seq.last_tok = *emitted.last().unwrap();
+                        if k == 0 {
+                            seq.mtp_synced = false;
+                        }
+                        next_active.push(seq);
+                    }
+                }
+                active = next_active;
+                if b_cnt <= 2 && batch_k_bs2 == 0 && !all_greedy && k >= 1 {
+                    let avg_acc = ((total_acc as f64) / (b_cnt as f64)).round() as i64;
+                    bs2_mtp_ctrl.observe(k as i64, avg_acc.clamp(0, k as i64));
+                }
+                if mtp_upd_launched && !dropped_unexpected {
+                    // Compacted block tables were already uploaded by `launch_mtp_update_paged_batch`!
+                    bt_dirty = false;
+                    dev_draft0_ready = true;
+                    for seq in &mut active {
+                        seq.mtp_synced = true;
+                    }
+                } else {
+                    if any_finished || dropped_unexpected {
+                        bt_dirty = true;
+                    }
+                    dev_draft0_ready = false;
+                    if k >= 1 {
+                        for seq in &mut active {
+                            seq.mtp_synced = false;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[aiko-infer] batched decode error: {e}");
+                for (seq, ds) in active.drain(..).zip(dst_slots_all) {
+                    pools.free_kv(&seq.block_table);
+                    for sl in ds {
+                        pools.free_gdp(sl);
+                    }
+                    let _ = seq.chunk_tx.send(Err(e.clone()));
+                }
+            }
+        }
+    }
+}
+
 impl AikoNativeEngine {
     pub fn load(
         model_dir: &Path,
@@ -101,17 +1268,37 @@ impl AikoNativeEngine {
             load_model_weights(model_dir, Arc::clone(&drv), Arc::clone(&k), stream)?;
         let vocab_size = weights.cfg.vocab_size;
         let model = NemoChonkModel::new(drv, k, stream, weights, max_seq_len, max_t)?;
+        let disable_mtp = std::env::var("AIKO_DISABLE_MTP")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let model_name = model_dir
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("NemoChonk-Nano-95B-A7B-Preview")
             .to_string();
+        let telemetry = Arc::new(EngineTelemetry::default());
+        telemetry
+            .kv_blocks_total
+            .store(NUM_KV_BLOCKS as u64, Ordering::Relaxed);
+        let (req_tx, req_rx) = mpsc::channel();
+        let tok_w = Arc::clone(&tokenizer);
+        let tel_w = Arc::clone(&telemetry);
+        std::thread::Builder::new()
+            .name("aiko-gpu-worker".into())
+            .spawn(move || gpu_worker_loop(model, tok_w, vocab_size, disable_mtp, tel_w, req_rx))
+            .map_err(|e| format!("failed to spawn gpu worker: {e}"))?;
         Ok(Arc::new(Self {
             tokenizer,
             model_name,
             vocab_size,
-            model: Mutex::new(model),
+            disable_mtp,
+            telemetry,
+            req_tx,
         }))
+    }
+
+    pub fn telemetry_snapshot(&self) -> EngineTelemetrySnapshot {
+        self.telemetry.snapshot()
     }
 
     pub fn generate_text(
@@ -120,80 +1307,58 @@ impl AikoNativeEngine {
         params: &SamplingParams,
         mut on_chunk: impl FnMut(GenerationChunk) -> bool,
     ) -> Result<(String, usize, usize), String> {
-        let mut guard = self
-            .model
-            .lock()
-            .map_err(|_| "model mutex poisoned".to_string())?;
-        guard.drv.ensure_current()?;
-        guard.reset_sequence_state()?;
+        self.generate_text_with_logprobs(prompt_tokens, params, 0, &mut on_chunk)
+            .map(|(text, pt, ct, _)| (text, pt, ct))
+    }
 
-        let inv_temp = if params.temperature <= 0.0 {
-            1.0
-        } else {
-            1.0 / params.temperature
-        };
-        let min_p_cutoff = if params.temperature <= 0.0 {
-            // Greedy: only collect the exact max logit (0.0 cutoff => only max_logit passes).
-            0.0
-        } else if params.min_p > 0.0 {
-            params.min_p.max(f32::MIN_POSITIVE).ln()
-        } else {
-            -24.0
-        };
-
-        let mut logits_fallback: Option<Vec<f32>> = None;
-        let mut scratch = Vec::with_capacity(256);
-        let mut rng = SplitMix64::new(params.seed.unwrap_or(0xA1C0_5EED_1234_5678));
-        let mut dec = Utf8TokenDecoder::default();
+    #[allow(clippy::type_complexity)]
+    pub fn generate_text_with_logprobs(
+        &self,
+        prompt_tokens: Vec<u32>,
+        params: &SamplingParams,
+        top_logprobs_k: usize,
+        mut on_chunk: impl FnMut(GenerationChunk) -> bool,
+    ) -> Result<(String, usize, usize, Vec<Vec<(String, f32)>>), String> {
         let prompt_len = prompt_tokens.len();
-
-        // Prefill
-        let mut filtered = guard.forward_filtered(&prompt_tokens, 0, inv_temp, min_p_cutoff)?;
+        let (chunk_tx, chunk_rx) = mpsc::channel();
+        self.req_tx
+            .send(WorkerSubmit {
+                prompt_tokens,
+                params: params.clone(),
+                top_logprobs_k,
+                chunk_tx,
+            })
+            .map_err(|_| "GPU worker thread exited".to_string())?;
         let mut full_text = String::new();
         let mut generated = 0usize;
-
-        for (step, pos) in (0..params.max_tokens).zip(prompt_len..) {
-            let token_id = if let Some(ref f) = filtered {
-                sample_from_filtered(f, inv_temp, params, &mut rng, &mut scratch)
-            } else {
-                let buf = logits_fallback.get_or_insert_with(|| vec![0.0_f32; self.vocab_size]);
-                guard.read_full_logits(buf)?;
-                sample_logits_f32(buf, params, &mut rng, &mut scratch, 0).token_id
-            };
-
-            generated += 1;
-            let is_eos = token_id == self.tokenizer.eos_id;
-            if is_eos {
-                let tail = dec.flush();
-                full_text.push_str(&tail);
-                let _ = on_chunk(GenerationChunk {
-                    text: tail,
-                    finish_reason: Some("stop".into()),
-                    prompt_tokens: prompt_len,
-                    completion_tokens: generated,
-                });
+        let mut all_top_lp = Vec::new();
+        while let Ok(item) = chunk_rx.recv() {
+            let chunk = item?;
+            full_text.push_str(&chunk.text);
+            generated = chunk.completion_tokens;
+            if top_logprobs_k > 0 && !chunk.top_logprobs.is_empty() {
+                all_top_lp.push(chunk.top_logprobs.clone());
+            }
+            let finished = chunk.finish_reason.is_some();
+            if !on_chunk(chunk) || finished {
                 break;
             }
-            let piece = dec.push_token(&self.tokenizer, token_id, true);
-            full_text.push_str(&piece);
-            let is_last = step + 1 == params.max_tokens;
-            let keep = on_chunk(GenerationChunk {
-                text: piece,
-                finish_reason: if is_last { Some("length".into()) } else { None },
-                prompt_tokens: prompt_len,
-                completion_tokens: generated,
-            });
-            if !keep || is_last {
-                break;
-            }
-            // Decode next token via CUDA graph replay + 2 KiB candidate D2H!
-            filtered = guard.forward_filtered(&[token_id], pos, inv_temp, min_p_cutoff)?;
         }
-        Ok((full_text, prompt_len, generated))
+        Ok((full_text, prompt_len, generated, all_top_lp))
+    }
+
+    pub fn encode_chat_opts(
+        &self,
+        messages: &[ChatMessage],
+        reasoning_effort: Option<&str>,
+        enable_thinking: Option<bool>,
+    ) -> Vec<u32> {
+        let include = enable_thinking != Some(false);
+        self.tokenizer
+            .format_chat_messages(messages, reasoning_effort.or(Some("high")), include)
     }
 
     pub fn encode_chat(&self, messages: &[ChatMessage]) -> Vec<u32> {
-        self.tokenizer
-            .format_chat_messages(messages, Some("high"), true)
+        self.encode_chat_opts(messages, None, None)
     }
 }

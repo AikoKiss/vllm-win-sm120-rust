@@ -336,6 +336,124 @@ fn sample_from_probs(probs: &[f32], rng: &mut SplitMix64) -> u32 {
     (probs.len() - 1) as u32
 }
 
+/// Sparse normalized probability distribution over the active candidate support.
+#[derive(Debug, Clone)]
+pub struct SparseDist {
+    pub ids: Vec<u32>,
+    pub probs: Vec<f32>,
+    pub argmax: u32,
+}
+
+impl SparseDist {
+    #[inline]
+    pub fn prob_of(&self, token_id: u32) -> f32 {
+        for (&id, &p) in self.ids.iter().zip(self.probs.iter()) {
+            if id == token_id {
+                return p;
+            }
+        }
+        0.0
+    }
+
+    #[inline]
+    pub fn sample(&self, rng: &mut SplitMix64) -> u32 {
+        if self.ids.is_empty() {
+            return self.argmax;
+        }
+        let u = rng.next_f32();
+        let mut cdf = 0.0_f32;
+        for (&id, &p) in self.ids.iter().zip(self.probs.iter()) {
+            cdf += p;
+            if cdf >= u {
+                return id;
+            }
+        }
+        self.ids[self.ids.len() - 1]
+    }
+}
+
+/// Lossless speculative rejection sampling over exact sparse distributions
+/// (Leviathan et al. — exact full residual `max(0, p_target - p_draft)`).
+///
+/// Returns `(num_accepted_draft_tokens)` and writes `num_accepted + 1` emitted
+/// tokens into `out_tokens` (including the exact correction or bonus token).
+pub fn verify_speculative_sparse(
+    draft_tokens: &[u32],
+    draft_dists: &[SparseDist],
+    target_dists: &[SparseDist],
+    greedy: bool,
+    rng: &mut SplitMix64,
+    out_tokens: &mut Vec<u32>,
+) -> usize {
+    out_tokens.clear();
+    let k = draft_tokens.len();
+    debug_assert_eq!(draft_dists.len(), k);
+    debug_assert!(target_dists.len() > k);
+
+    if greedy {
+        let mut accepted = 0usize;
+        for (i, &dtok) in draft_tokens.iter().enumerate() {
+            let ttok = target_dists[i].argmax;
+            if dtok == ttok {
+                out_tokens.push(dtok);
+                accepted += 1;
+            } else {
+                out_tokens.push(ttok);
+                return accepted;
+            }
+        }
+        out_tokens.push(target_dists[k].argmax);
+        return accepted;
+    }
+
+    let mut accepted = 0usize;
+    let mut residual_buf: Vec<(u32, f32)> = Vec::new();
+    for i in 0..k {
+        let dtok = draft_tokens[i];
+        let pt = target_dists[i].prob_of(dtok).max(0.0);
+        let pd = draft_dists[i].prob_of(dtok).max(0.0);
+        let accept = if pd <= 0.0 {
+            false
+        } else {
+            let ratio = (pt / pd).min(1.0);
+            rng.next_f32() < ratio
+        };
+        if accept {
+            out_tokens.push(dtok);
+            accepted += 1;
+        } else {
+            residual_buf.clear();
+            let mut sum = 0.0_f32;
+            for (&vid, &tp) in target_dists[i].ids.iter().zip(target_dists[i].probs.iter()) {
+                let qp = draft_dists[i].prob_of(vid);
+                let r = (tp - qp).max(0.0);
+                if r > 0.0 {
+                    sum += r;
+                    residual_buf.push((vid, r));
+                }
+            }
+            if sum <= 1e-12 || residual_buf.is_empty() {
+                out_tokens.push(target_dists[i].sample(rng));
+            } else {
+                let u = rng.next_f32() * sum;
+                let mut cdf = 0.0_f32;
+                let mut chosen = residual_buf[residual_buf.len() - 1].0;
+                for &(vid, r) in &residual_buf {
+                    cdf += r;
+                    if cdf >= u {
+                        chosen = vid;
+                        break;
+                    }
+                }
+                out_tokens.push(chosen);
+            }
+            return accepted;
+        }
+    }
+    out_tokens.push(target_dists[k].sample(rng));
+    accepted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,5 +508,77 @@ mod tests {
             assert_eq!(out[0], 1);
             assert_eq!(out[1], 2);
         }
+    }
+
+    #[test]
+    fn test_verify_speculative_sparse_exact_distribution() {
+        let p = SparseDist {
+            ids: vec![0, 1, 2, 3],
+            probs: vec![0.45, 0.30, 0.20, 0.05],
+            argmax: 0,
+        };
+        let q = SparseDist {
+            ids: vec![0, 1, 2, 4],
+            probs: vec![0.15, 0.55, 0.20, 0.10],
+            argmax: 1,
+        };
+        let mut rng = SplitMix64::new(123456);
+        let mut out = Vec::new();
+        let mut counts = [0u64; 5];
+        let n_trials = 100_000u64;
+        for _ in 0..n_trials {
+            let dt = q.sample(&mut rng);
+            let _ = verify_speculative_sparse(
+                &[dt],
+                std::slice::from_ref(&q),
+                &[p.clone(), p.clone()],
+                false,
+                &mut rng,
+                &mut out,
+            );
+            counts[out[0] as usize] += 1;
+        }
+        let expected = [0.45_f64, 0.30, 0.20, 0.05, 0.0];
+        for (v, &exp) in expected.iter().enumerate() {
+            let obs = counts[v] as f64 / n_trials as f64;
+            assert!(
+                (obs - exp).abs() < 0.008,
+                "token {v}: obs={obs:.4} expected={exp:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_verify_speculative_sparse_greedy_and_identical() {
+        let p = SparseDist {
+            ids: vec![10, 20, 30],
+            probs: vec![0.1, 0.7, 0.2],
+            argmax: 20,
+        };
+        let mut rng = SplitMix64::new(9);
+        let mut out = Vec::new();
+        // Identical p == q => 100% accept
+        let acc = verify_speculative_sparse(
+            &[20, 30],
+            &[p.clone(), p.clone()],
+            &[p.clone(), p.clone(), p.clone()],
+            false,
+            &mut rng,
+            &mut out,
+        );
+        assert_eq!(acc, 2);
+        assert_eq!(out[0], 20);
+        assert_eq!(out[1], 30);
+        // Greedy mismatch stops cleanly and emits target argmax
+        let acc_g = verify_speculative_sparse(
+            &[20, 10],
+            &[p.clone(), p.clone()],
+            &[p.clone(), p.clone(), p.clone()],
+            true,
+            &mut rng,
+            &mut out,
+        );
+        assert_eq!(acc_g, 1);
+        assert_eq!(out, vec![20, 20]);
     }
 }
