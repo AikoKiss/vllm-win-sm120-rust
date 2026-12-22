@@ -3,6 +3,7 @@
 //! dynamic batched MTP speculative decoding, seamless solo BS=1 fast path, and live
 //! Prometheus-compatible telemetry.
 
+use crate::config::VisionEncoderConfig;
 use crate::kernels_ffi::{AikoKernels, AikoSampleFilterOut, CudaDriver};
 use crate::loader::load_model_weights;
 use crate::model::{
@@ -11,6 +12,7 @@ use crate::model::{
     MAX_BLOCKS_PER_SEQ, MAX_GDP_SLOTS, MAX_SPEC_K,
 };
 use crate::prefix_cache::{PendingGdpSnap, PrefixCache, PrefixMatch};
+use crate::vision::{preprocess_image, PixtralVisionEncoder, PreprocessedImage};
 use aiko_engine_core::dynamic_mtp::{DynamicMtpConfig, DynamicMtpController};
 use aiko_engine_core::sampler::{apply_penalties_f32, sample_logits_f32, SamplingParams, SplitMix64};
 use aiko_engine_core::tekken::{ChatMessage, TekkenTokenizer, Utf8TokenDecoder};
@@ -187,6 +189,8 @@ impl ChunkSink {
 
 struct WorkerSubmit {
     prompt_tokens: Vec<u32>,
+    mm_images: Vec<PreprocessedImage>,
+    mm_salt: u64,
     params: SamplingParams,
     top_logprobs_k: usize,
     prompt_logprobs_k: Option<usize>,
@@ -199,6 +203,7 @@ struct ActiveSeq {
     prompt_len: usize,
     cached_tokens: usize,
     prompt_tokens_owned: Vec<u32>,
+    mm_salt: u64,
     prefix_hashes: Vec<u128>,
     pending_gdp_snap: Option<PendingGdpSnap>,
     mtp_prefill_done: bool,
@@ -228,9 +233,33 @@ pub struct AikoNativeEngine {
     pub num_kv_blocks: usize,
     pub total_kv_slots: usize,
     pub disable_mtp: bool,
+    pub has_vision: bool,
+    pub vision_cfg: Option<VisionEncoderConfig>,
     pub telemetry: Arc<EngineTelemetry>,
     req_tx: Mutex<Option<mpsc::Sender<WorkerSubmit>>>,
     worker_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn attach_mm_if_needed(
+    model: &mut NemoChonkModel,
+    vision: Option<&PixtralVisionEncoder>,
+    images: &[PreprocessedImage],
+    prompt_tokens: &[u32],
+) -> Result<(), String> {
+    if images.is_empty() {
+        model.clear_active_mm_embeds();
+        return Ok(());
+    }
+    let vis = vision.ok_or_else(|| "loaded model does not have a vision encoder".to_string())?;
+    let embeds = vis.encode_images(
+        &model.drv,
+        &model.k,
+        model.stream,
+        model.sc.lt_ws.ptr,
+        model.sc.lt_ws.bytes as u64,
+        images,
+    )?;
+    model.set_active_mm_embeds(&embeds, prompt_tokens, vis.cfg.image_token_id)
 }
 
 /// Lossless sample from the compact 2,064 B GPU-filtered candidate set (`temperature > 0`).
@@ -505,12 +534,14 @@ fn emit_tokens(tok: &TekkenTokenizer, seq: &mut ActiveSeq, emitted: &[u32]) -> (
 #[allow(clippy::too_many_arguments)]
 fn run_non_mtp_request(
     model: &mut NemoChonkModel,
+    vision: Option<&PixtralVisionEncoder>,
     tok: &TekkenTokenizer,
     vocab_size: usize,
     sub: WorkerSubmit,
 ) -> Result<(), String> {
     model.drv.ensure_current()?;
     model.reset_sequence_state()?;
+    attach_mm_if_needed(model, vision, &sub.mm_images, &sub.prompt_tokens)?;
     let prompt_len = sub.prompt_tokens.len();
     let params = &sub.params;
     let inv_temp = if params.temperature <= 0.0 {
@@ -553,6 +584,7 @@ fn run_non_mtp_request(
 
     let mut filtered = if let Some(plp_k) = sub.prompt_logprobs_k {
         let plp_res = model.forward_prefill_with_prompt_logprobs(&sub.prompt_tokens, plp_k);
+        model.clear_active_mm_embeds();
         if let Some(tx) = sub.prompt_lp_tx {
             let _ = tx.send(plp_res);
         } else {
@@ -573,7 +605,9 @@ fn run_non_mtp_request(
         }
         None // Last token logits are already in `lm_logits_f32`!
     } else {
-        model.forward_filtered(&sub.prompt_tokens, 0, inv_temp, min_p_cutoff)?
+        let r = model.forward_filtered(&sub.prompt_tokens, 0, inv_temp, min_p_cutoff);
+        model.clear_active_mm_embeds();
+        r?
     };
     let force_full_logits =
         sub.top_logprobs_k > 0 || sub.prompt_logprobs_k.is_some() || use_penalties;
@@ -673,6 +707,7 @@ fn run_non_mtp_request(
 #[allow(clippy::too_many_arguments)]
 fn run_solo_bs1_or_promote(
     model: &mut NemoChonkModel,
+    vision: Option<&PixtralVisionEncoder>,
     tok: &TekkenTokenizer,
     vocab_size: usize,
     telemetry: &EngineTelemetry,
@@ -787,7 +822,22 @@ fn run_solo_bs1_or_promote(
     .expect("valid DynamicMtpConfig");
     mtp_ctrl.current_k = 5;
 
-    let (pf_filt, pending_gdp_snap) = match model.forward_prefill_for_mtp_cached(
+    if let Err(e) = attach_mm_if_needed(model, vision, &sub.mm_images, &sub.prompt_tokens) {
+        pools.commit_and_free(
+            &sub.prompt_tokens,
+            sub.mm_salt,
+            &block_table,
+            0,
+            false,
+            None,
+            &prefix_hashes,
+        );
+        for s in (0..SOLO_GDP_SLOTS as i32).rev() {
+            pools.free_gdp(s);
+        }
+        return Err(e);
+    }
+    let pf_res = model.forward_prefill_for_mtp_cached(
         &sub.prompt_tokens,
         hit_tokens,
         restored_gdp,
@@ -799,10 +849,20 @@ fn run_solo_bs1_or_promote(
         },
         inv_temp,
         min_p_cutoff,
-    ) {
+    );
+    model.clear_active_mm_embeds();
+    let (pf_filt, pending_gdp_snap) = match pf_res {
         Ok(r) => r,
         Err(e) => {
-            pools.commit_and_free(&sub.prompt_tokens, 0, &block_table, 0, false, None, &prefix_hashes);
+            pools.commit_and_free(
+                &sub.prompt_tokens,
+                sub.mm_salt,
+                &block_table,
+                0,
+                false,
+                None,
+                &prefix_hashes,
+            );
             for s in (0..SOLO_GDP_SLOTS as i32).rev() {
                 pools.free_gdp(s);
             }
@@ -841,7 +901,7 @@ fn run_solo_bs1_or_promote(
         }));
         pools.commit_and_free(
             &sub.prompt_tokens,
-            0,
+            sub.mm_salt,
             &block_table,
             n_full_commit,
             false,
@@ -872,7 +932,7 @@ fn run_solo_bs1_or_promote(
     {
         pools.commit_and_free(
             &sub.prompt_tokens,
-            0,
+            sub.mm_salt,
             &block_table,
             n_full_commit,
             false,
@@ -904,7 +964,7 @@ fn run_solo_bs1_or_promote(
     if let Err(e) = mtp_ok {
         pools.commit_and_free(
             &sub.prompt_tokens,
-            0,
+            sub.mm_salt,
             &block_table,
             n_full_commit,
             false,
@@ -951,6 +1011,7 @@ fn run_solo_bs1_or_promote(
                 prompt_len,
                 cached_tokens: hit_tokens,
                 prompt_tokens_owned: sub.prompt_tokens,
+                mm_salt: sub.mm_salt,
                 prefix_hashes,
                 pending_gdp_snap,
                 mtp_prefill_done: mtp_cached_commit,
@@ -1107,7 +1168,7 @@ fn run_solo_bs1_or_promote(
     }
     pools.commit_and_free(
         &sub.prompt_tokens,
-        0,
+        sub.mm_salt,
         &block_table,
         n_full_commit,
         mtp_cached_commit,
@@ -1122,6 +1183,7 @@ fn run_solo_bs1_or_promote(
 
 fn gpu_worker_loop(
     mut model: NemoChonkModel,
+    vision: Option<Arc<PixtralVisionEncoder>>,
     tok: Arc<TekkenTokenizer>,
     vocab_size: usize,
     disable_mtp: bool,
@@ -1195,7 +1257,7 @@ fn gpu_worker_loop(
                 && sub.params.max_tokens > 1
                 && use_scr;
             if use_solo_mtp {
-                let pmatch = pools.prefix_cache.match_prefix(&sub.prompt_tokens, 0);
+                let pmatch = pools.prefix_cache.match_prefix(&sub.prompt_tokens, sub.mm_salt);
                 let max_kv_need = blocks_needed(sub.prompt_tokens.len() + sub.params.max_tokens + 8)
                     .min(MAX_BLOCKS_PER_SEQ)
                     .min(model.kv.num_kv_blocks);
@@ -1214,6 +1276,7 @@ fn gpu_worker_loop(
                 if can_solo {
                     match run_solo_bs1_or_promote(
                         &mut model,
+                        vision.as_deref(),
                         &tok,
                         vocab_size,
                         &telemetry,
@@ -1247,7 +1310,9 @@ fn gpu_worker_loop(
                 || !use_scr
             {
                 let tx_err = sub.chunk_tx.clone();
-                if let Err(e) = run_non_mtp_request(&mut model, &tok, vocab_size, sub) {
+                if let Err(e) =
+                    run_non_mtp_request(&mut model, vision.as_deref(), &tok, vocab_size, sub)
+                {
                     let _ = tx_err.send(Err(e));
                 }
                 pools.reset_if_idle();
@@ -1271,10 +1336,20 @@ fn gpu_worker_loop(
             let mut newly_admitted: Vec<WorkerSubmit> = Vec::new();
             let mut admit_tok_sum = 0usize;
             while active.len() + newly_admitted.len() < MAX_BATCH_SEQS && !pending.is_empty() {
+                let front_has_mm = !pending.front().unwrap().mm_images.is_empty();
                 let front_len = pending.front().unwrap().prompt_tokens.len();
                 let need_blks = blocks_needed(front_len + 8);
                 if pools.total_available_for_alloc() < need_blks || pools.free_gdp_slots.is_empty()
                 {
+                    break;
+                }
+                if front_has_mm {
+                    if newly_admitted.is_empty() {
+                        newly_admitted.push(pending.pop_front().unwrap());
+                    }
+                    break;
+                }
+                if !newly_admitted.is_empty() && !newly_admitted[0].mm_images.is_empty() {
                     break;
                 }
                 if front_len > model.sc.max_t || front_len > MAX_BLOCKS_PER_SEQ * KV_BLOCK_SIZE {
@@ -1316,7 +1391,7 @@ fn gpu_worker_loop(
             for s in newly_admitted {
                 let nb = blocks_needed(s.prompt_tokens.len() + 8);
                 let pm = if use_single_prefix {
-                    pools.prefix_cache.match_prefix(&s.prompt_tokens, 0)
+                    pools.prefix_cache.match_prefix(&s.prompt_tokens, s.mm_salt)
                 } else {
                     None
                 };
@@ -1432,7 +1507,22 @@ fn gpu_worker_loop(
                     }
                 })
                 .collect();
-            let pf_res = model.forward_prefill_paged_batch(&pf_reqs, can_mtp_pf);
+            let mm_attach_res = if adm_ok.len() == 1 && !adm_ok[0].mm_images.is_empty() {
+                attach_mm_if_needed(
+                    &mut model,
+                    vision.as_deref(),
+                    &adm_ok[0].mm_images,
+                    &adm_ok[0].prompt_tokens,
+                )
+            } else {
+                model.clear_active_mm_embeds();
+                Ok(())
+            };
+            let pf_res = match mm_attach_res {
+                Ok(()) => model.forward_prefill_paged_batch(&pf_reqs, can_mtp_pf),
+                Err(e) => Err(e),
+            };
+            model.clear_active_mm_embeds();
             match pf_res {
                 Ok(mut pf_outs) => {
                     let mut first_toks = Vec::with_capacity(adm_ok.len());
@@ -1493,6 +1583,7 @@ fn gpu_worker_loop(
                             prompt_len,
                             cached_tokens: hit_tokens,
                             prompt_tokens_owned: sub.prompt_tokens,
+                            mm_salt: sub.mm_salt,
                             prefix_hashes: phashes,
                             pending_gdp_snap: saved_gdp,
                             mtp_prefill_done: false,
@@ -1522,7 +1613,7 @@ fn gpu_worker_loop(
                                 .unwrap_or(seq.cached_tokens / KV_BLOCK_SIZE);
                             pools.commit_and_free(
                                 &seq.prompt_tokens_owned,
-                                0,
+                                seq.mm_salt,
                                 &seq.block_table,
                                 n_full,
                                 false,
@@ -1639,7 +1730,7 @@ fn gpu_worker_loop(
                 if seq.dead {
                     pools.commit_and_free(
                         &seq.prompt_tokens_owned,
-                        0,
+                        seq.mm_salt,
                         &seq.block_table,
                         0,
                         false,
@@ -1829,7 +1920,7 @@ fn gpu_worker_loop(
                             .unwrap_or(seq.cached_tokens / KV_BLOCK_SIZE);
                         pools.commit_and_free(
                             &seq.prompt_tokens_owned,
-                            0,
+                            seq.mm_salt,
                             &seq.block_table,
                             n_full,
                             seq.mtp_prefill_done,
@@ -1875,7 +1966,7 @@ fn gpu_worker_loop(
                 for (mut seq, ds) in active.drain(..).zip(dst_slots_all) {
                     pools.commit_and_free(
                         &seq.prompt_tokens_owned,
-                        0,
+                        seq.mm_salt,
                         &seq.block_table,
                         0,
                         false,
@@ -1909,6 +2000,14 @@ impl AikoNativeEngine {
         let (weights, _specs) =
             load_model_weights(model_dir, Arc::clone(&drv), Arc::clone(&k), stream)?;
         let vocab_size = weights.cfg.vocab_size;
+        let vision_cfg = weights.cfg.vision_encoder.clone();
+        let vision = if let Some(ref vc) = vision_cfg {
+            PixtralVisionEncoder::from_model_dir(model_dir, vc, weights.cfg.dim)?
+                .map(Arc::new)
+        } else {
+            None
+        };
+        let has_vision = vision.is_some();
         let model = NemoChonkModel::new(
             drv,
             k,
@@ -1937,9 +2036,12 @@ impl AikoNativeEngine {
         let (req_tx, req_rx) = mpsc::channel();
         let tok_w = Arc::clone(&tokenizer);
         let tel_w = Arc::clone(&telemetry);
+        let vis_w = vision.clone();
         let handle = std::thread::Builder::new()
             .name("aiko-gpu-worker".into())
-            .spawn(move || gpu_worker_loop(model, tok_w, vocab_size, disable_mtp, tel_w, req_rx))
+            .spawn(move || {
+                gpu_worker_loop(model, vis_w, tok_w, vocab_size, disable_mtp, tel_w, req_rx)
+            })
             .map_err(|e| format!("failed to spawn gpu worker: {e}"))?;
         Ok(Arc::new(Self {
             tokenizer,
@@ -1949,6 +2051,8 @@ impl AikoNativeEngine {
             num_kv_blocks,
             total_kv_slots,
             disable_mtp,
+            has_vision,
+            vision_cfg: vision.as_ref().map(|v| v.cfg.clone()),
             telemetry,
             req_tx: Mutex::new(Some(req_tx)),
             worker_handle: Mutex::new(Some(handle)),
@@ -1993,6 +2097,14 @@ impl AikoNativeEngine {
             .map(|(text, pt, ct, _)| (text, pt, ct))
     }
 
+    pub fn preprocess_image(&self, bytes: &[u8]) -> Result<PreprocessedImage, String> {
+        let vc = self
+            .vision_cfg
+            .as_ref()
+            .ok_or_else(|| "loaded model does not have a vision encoder".to_string())?;
+        preprocess_image(bytes, vc)
+    }
+
     pub fn submit_stream_cb(
         &self,
         prompt_tokens: Vec<u32>,
@@ -2000,8 +2112,22 @@ impl AikoNativeEngine {
         top_logprobs_k: usize,
         cb: StreamCallback,
     ) -> Result<(), String> {
+        self.submit_stream_cb_mm(prompt_tokens, Vec::new(), 0, params, top_logprobs_k, cb)
+    }
+
+    pub fn submit_stream_cb_mm(
+        &self,
+        prompt_tokens: Vec<u32>,
+        mm_images: Vec<PreprocessedImage>,
+        mm_salt: u64,
+        params: &SamplingParams,
+        top_logprobs_k: usize,
+        cb: StreamCallback,
+    ) -> Result<(), String> {
         self.send_submit(WorkerSubmit {
             prompt_tokens,
+            mm_images,
+            mm_salt,
             params: params.clone(),
             top_logprobs_k,
             prompt_logprobs_k: None,
@@ -2011,10 +2137,46 @@ impl AikoNativeEngine {
         })
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub fn generate_with_prompt_logprobs(
         &self,
         prompt_tokens: Vec<u32>,
+        params: &SamplingParams,
+        top_logprobs_k: usize,
+        prompt_logprobs_k: Option<usize>,
+        allow_zero_max_tokens: bool,
+        on_chunk: impl FnMut(GenerationChunk) -> bool,
+    ) -> Result<
+        (
+            String,
+            usize,
+            usize,
+            Vec<Vec<(String, f32)>>,
+            Option<Vec<Option<PromptLogprobRow>>>,
+            Vec<u32>,
+            Option<String>,
+            usize,
+        ),
+        String,
+    > {
+        self.generate_with_options(
+            prompt_tokens,
+            Vec::new(),
+            0,
+            params,
+            top_logprobs_k,
+            prompt_logprobs_k,
+            allow_zero_max_tokens,
+            on_chunk,
+        )
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub fn generate_with_options(
+        &self,
+        prompt_tokens: Vec<u32>,
+        mm_images: Vec<PreprocessedImage>,
+        mm_salt: u64,
         params: &SamplingParams,
         top_logprobs_k: usize,
         prompt_logprobs_k: Option<usize>,
@@ -2043,6 +2205,8 @@ impl AikoNativeEngine {
         };
         self.send_submit(WorkerSubmit {
             prompt_tokens,
+            mm_images,
+            mm_salt,
             params: params.clone(),
             top_logprobs_k,
             prompt_logprobs_k,

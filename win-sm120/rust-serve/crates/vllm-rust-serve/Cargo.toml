@@ -8,6 +8,7 @@ description = "Zero-shim native Rust HTTP/1.1 + SSE server and Aiko Super Infere
 aiko-engine-core = { path = "../aiko-engine-core" }
 aiko-infer = { path = "../aiko-infer" }
 vllm-cuda-rt = { path = "../vllm-cuda-rt" }
+base64 = "0.22"
 bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["full"] }

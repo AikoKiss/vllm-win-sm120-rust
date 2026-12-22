@@ -67,9 +67,16 @@ pub struct ChatToolCall {
 }
 
 #[derive(Debug, Clone)]
+pub enum ChatContentPart {
+    Text(String),
+    ImageTokens(Vec<u32>),
+}
+
+#[derive(Debug, Clone)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    pub content_parts: Vec<ChatContentPart>,
     pub reasoning_content: Option<String>,
     pub tool_calls: Vec<ChatToolCall>,
     pub tool_call_id: Option<String>,
@@ -80,6 +87,7 @@ impl ChatMessage {
         Self {
             role: role.into(),
             content: content.into(),
+            content_parts: Vec::new(),
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -346,7 +354,21 @@ impl TekkenTokenizer {
             match m.role.as_str() {
                 "user" => {
                     tokens.push(INST_START_ID);
-                    tokens.extend(self.encode(&m.content, false, false));
+                    if !m.content_parts.is_empty() {
+                        for p in &m.content_parts {
+                            match p {
+                                ChatContentPart::Text(t) if !t.is_empty() => {
+                                    tokens.extend(self.encode(t, false, false));
+                                }
+                                ChatContentPart::ImageTokens(ids) => {
+                                    tokens.extend_from_slice(ids);
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        tokens.extend(self.encode(&m.content, false, false));
+                    }
                     tokens.push(INST_END_ID);
                 }
                 "assistant" => {
@@ -375,7 +397,21 @@ impl TekkenTokenizer {
                 }
                 _ => {
                     tokens.push(INST_START_ID);
-                    tokens.extend(self.encode(&m.content, false, false));
+                    if !m.content_parts.is_empty() {
+                        for p in &m.content_parts {
+                            match p {
+                                ChatContentPart::Text(t) if !t.is_empty() => {
+                                    tokens.extend(self.encode(t, false, false));
+                                }
+                                ChatContentPart::ImageTokens(ids) => {
+                                    tokens.extend_from_slice(ids);
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        tokens.extend(self.encode(&m.content, false, false));
+                    }
                     tokens.push(INST_END_ID);
                 }
             }

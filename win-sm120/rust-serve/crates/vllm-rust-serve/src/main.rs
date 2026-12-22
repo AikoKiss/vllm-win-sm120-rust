@@ -9,9 +9,11 @@ mod telemetry;
 
 use aiko_engine_core::sampler::SamplingParams;
 use aiko_engine_core::tekken::{
-    ChatMessage, ChatToolCall, MistralOutputParser, MistralParsedEvent,
+    ChatContentPart, ChatMessage, ChatToolCall, MistralOutputParser, MistralParsedEvent,
 };
+use aiko_infer::vision::PreprocessedImage;
 use aiko_infer::AikoNativeEngine;
+use base64::Engine as _;
 use bytes::Bytes;
 use dashboard::AikoDashboard;
 use http_body_util::{combinators::BoxBody, BodyExt, Empty, Full, StreamBody};
@@ -125,6 +127,137 @@ fn parse_stop_param(v: Option<&serde_json::Value>) -> Vec<String> {
     }
 }
 
+fn decode_image_url_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        let Some((meta, payload)) = rest.split_once(',') else {
+            return Err("invalid data URI: missing comma".into());
+        };
+        if !meta.to_ascii_lowercase().contains(";base64") {
+            return Err("unsupported data URI encoding (expected ;base64)".into());
+        }
+        let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+        return base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .map_err(|e| format!("invalid base64 image payload: {e}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let path_str = rest
+            .strip_prefix('/')
+            .filter(|s| s.len() >= 2 && s.as_bytes()[1] == b':')
+            .unwrap_or(rest);
+        return std::fs::read(path_str)
+            .map_err(|e| format!("failed to read file URI '{path_str}': {e}"));
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Err(
+            "remote http(s) image URLs are not fetched by native server; send data:image/...;base64,... or file:// path"
+                .into(),
+        );
+    }
+    std::fs::read(trimmed).map_err(|e| format!("failed to read local image '{trimmed}': {e}"))
+}
+
+fn parse_chat_messages_multimodal(
+    req_json: &serde_json::Value,
+    eng: &AikoNativeEngine,
+) -> Result<(Vec<ChatMessage>, Vec<PreprocessedImage>, u64), String> {
+    let mut msgs = Vec::new();
+    let mut mm_images = Vec::new();
+    let mut mm_salt: u64 = 0;
+    let Some(arr) = req_json.get("messages").and_then(|v| v.as_array()) else {
+        return Ok((msgs, mm_images, 0));
+    };
+    for m in arr {
+        let role = m
+            .get("role")
+            .and_then(|x| x.as_str())
+            .unwrap_or("user")
+            .to_string();
+        let mut content_parts: Vec<ChatContentPart> = Vec::new();
+        let mut has_mm_part = false;
+        let content = match m.get("content") {
+            Some(serde_json::Value::Array(parts)) => {
+                let mut text_acc = String::new();
+                for p in parts {
+                    let ptype = p.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    if ptype == "image_url" || p.get("image_url").is_some() {
+                        let url_opt = p
+                            .get("image_url")
+                            .and_then(|iu| iu.get("url").and_then(|u| u.as_str()).or_else(|| iu.as_str()));
+                        let Some(url) = url_opt else {
+                            return Err("image_url part missing 'url'".into());
+                        };
+                        let bytes = decode_image_url_bytes(url)?;
+                        let pre = eng.preprocess_image(&bytes)?;
+                        mm_salt = mm_salt
+                            .wrapping_mul(0x100000001b3)
+                            .wrapping_add(pre.content_hash ^ 0x9e3779b97f4a7c15);
+                        content_parts.push(ChatContentPart::ImageTokens(pre.marker_tokens.clone()));
+                        mm_images.push(pre);
+                        has_mm_part = true;
+                    } else if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
+                        text_acc.push_str(t);
+                        content_parts.push(ChatContentPart::Text(t.to_string()));
+                    }
+                }
+                text_acc
+            }
+            other => extract_openai_content_text(other),
+        };
+        if !has_mm_part {
+            content_parts.clear();
+        }
+        let reasoning_content = m
+            .get("reasoning_content")
+            .or_else(|| m.get("reasoning"))
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let tool_call_id = m
+            .get("tool_call_id")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string());
+        let tool_calls = m
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .map(|tcs| {
+                tcs.iter()
+                    .filter_map(|tc| {
+                        let func = tc.get("function")?;
+                        let name = func.get("name").and_then(|x| x.as_str())?.to_string();
+                        let arguments = match func.get("arguments") {
+                            Some(serde_json::Value::String(s)) => s.clone(),
+                            Some(other) => other.to_string(),
+                            None => "{}".to_string(),
+                        };
+                        let id = tc
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        Some(ChatToolCall {
+                            id,
+                            name,
+                            arguments,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        msgs.push(ChatMessage {
+            role,
+            content,
+            content_parts,
+            reasoning_content,
+            tool_calls,
+            tool_call_id,
+        });
+    }
+    Ok((msgs, mm_images, mm_salt))
+}
+
+#[allow(dead_code)]
 fn parse_chat_messages_json(req_json: &serde_json::Value) -> Vec<ChatMessage> {
     req_json
         .get("messages")
@@ -178,6 +311,7 @@ fn parse_chat_messages_json(req_json: &serde_json::Value) -> Vec<ChatMessage> {
                     ChatMessage {
                         role,
                         content,
+                        content_parts: Vec::new(),
                         reasoning_content,
                         tool_calls,
                         tool_call_id,
@@ -967,6 +1101,7 @@ async fn handle_request(
                         let mname = req_model_name.unwrap_or_else(|| eng.model_name.clone());
                         let kv_toks = eng.total_kv_slots;
                         let eff_ctx = eng.max_seq_len;
+                        let vis = eng.has_vision;
                         {
                             let mut nm = state.served_model_name.write().await;
                             *nm = mname.clone();
@@ -975,11 +1110,11 @@ async fn handle_request(
                             let mut g = state.native_engine.write().await;
                             *g = Some(eng);
                         }
-                        state.dash.set_model_loaded(&mname, eff_ctx as u64, false);
+                        state.dash.set_model_loaded(&mname, eff_ctx as u64, vis);
                         state.dash.log(
                             "info",
                             "aiko",
-                            &format!("Loaded {mname} in {secs:.1}s (kv_tokens={kv_toks})"),
+                            &format!("Loaded {mname} in {secs:.1}s (kv_tokens={kv_toks}, vision={vis})"),
                         );
                         Ok(full_json(
                             StatusCode::OK,
@@ -989,7 +1124,7 @@ async fn handle_request(
                                 "load_secs": secs,
                                 "max_seq_len": eff_ctx,
                                 "kv_tokens": kv_toks,
-                                "vision": false
+                                "vision": vis
                             })
                             .to_string(),
                         ))
@@ -1139,7 +1274,16 @@ vllm:dynamic_mtp_k {}\n",
             let is_chat_render = path == "/v1/chat/completions/render"
                 || (path == "/v1/tokenize" && req_json.get("messages").is_some());
             let token_ids = if is_chat_render {
-                let msgs = parse_chat_messages_json(&req_json);
+                let (msgs, _, _) = match parse_chat_messages_multimodal(&req_json, eng) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Ok(full_json(
+                            StatusCode::BAD_REQUEST,
+                            serde_json::json!({"error": {"message": e, "type": "invalid_request_error"}})
+                                .to_string(),
+                        ));
+                    }
+                };
                 let tools_json = req_json
                     .get("tools")
                     .and_then(|v| v.as_array())
@@ -1323,8 +1467,23 @@ vllm:dynamic_mtp_k {}\n",
                 }
                 _ => None,
             };
-            let (prompt_tokens, prompt_text_echo) = if is_chat {
-                let msgs = parse_chat_messages_json(&req_json);
+            let (prompt_tokens, prompt_text_echo, mm_images, mm_salt) = if is_chat {
+                let (msgs, imgs, salt) = match parse_chat_messages_multimodal(&req_json, eng) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        state
+                            .metrics
+                            .active_requests
+                            .fetch_sub(1, Ordering::Relaxed);
+                        state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                        state.dash.finish_request(&rid, 400, Some(e.clone()));
+                        return Ok(full_json(
+                            StatusCode::BAD_REQUEST,
+                            serde_json::json!({"error": {"message": e, "type": "invalid_request_error"}})
+                                .to_string(),
+                        ));
+                    }
+                };
                 (
                     eng.encode_chat_full(
                         &msgs,
@@ -1333,12 +1492,16 @@ vllm:dynamic_mtp_k {}\n",
                         enable_thinking,
                     ),
                     String::new(),
+                    imgs,
+                    salt,
                 )
             } else {
                 let (plist, tlist) = parse_completion_prompts(&req_json, eng, add_special);
                 (
                     plist.into_iter().next().unwrap_or_default(),
                     tlist.into_iter().next().unwrap_or_default(),
+                    Vec::new(),
+                    0,
                 )
             };
             if prompt_tokens.len() >= eng.max_seq_len {
@@ -1713,7 +1876,9 @@ vllm:dynamic_mtp_k {}\n",
                         }
                     })
                 };
-                if let Err(e) = eng_c.submit_stream_cb(prompt_tokens, &sp, 0, cb) {
+                if let Err(e) =
+                    eng_c.submit_stream_cb_mm(prompt_tokens, mm_images, mm_salt, &sp, 0, cb)
+                {
                     metrics_c.total_errors.fetch_add(1, Ordering::Relaxed);
                     dash_c.finish_request(&rid_c, 500, Some(e.clone()));
                     return Ok(full_json(
@@ -1737,8 +1902,10 @@ vllm:dynamic_mtp_k {}\n",
                     let mut content = String::new();
                     let mut tool_calls: Vec<ChatToolCall> = Vec::new();
                     let mut events = Vec::new();
-                    let res = eng_c.generate_with_prompt_logprobs(
+                    let res = eng_c.generate_with_options(
                         prompt_tokens,
+                        mm_images,
+                        mm_salt,
                         &sp,
                         logprobs_k,
                         None,
@@ -2269,6 +2436,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         cfg.web_dir.clone(),
         cfg.docs_dir.clone(),
         cfg.ssd_report.clone(),
+    );
+    dash.set_model_loaded(
+        &served_model_name,
+        effective_max_context,
+        native_engine.has_vision,
     );
 
     let native_engine_slot = Arc::new(tokio::sync::RwLock::new(Some(Arc::clone(&native_engine))));

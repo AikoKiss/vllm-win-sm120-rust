@@ -269,6 +269,7 @@ pub struct NemoChonkModel {
     pub cap_active: std::sync::atomic::AtomicBool,
     pub cap_state: std::sync::Mutex<CaptureState>,
     pub cap_step_cfg: std::sync::Mutex<Option<StepCaptureCfg>>,
+    pub active_mm: Option<(GpuBuf, Vec<usize>)>,
 }
 
 pub struct PromptLogprobRow {
@@ -608,6 +609,7 @@ impl NemoChonkModel {
             cap_active: std::sync::atomic::AtomicBool::new(false),
             cap_state: std::sync::Mutex::new(CaptureState::default()),
             cap_step_cfg: std::sync::Mutex::new(None),
+            active_mm: None,
         })
     }
 
@@ -1373,6 +1375,79 @@ impl NemoChonkModel {
         self.lm_head_batched(last_h_ptr, 1, vocab, h)
     }
 
+    pub fn set_active_mm_embeds(
+        &mut self,
+        embeds_bf16: &[u16],
+        prompt_tokens: &[u32],
+        image_token_id: u32,
+    ) -> Result<(), String> {
+        let h = self.w.cfg.dim;
+        let indices: Vec<usize> = prompt_tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &t)| (t == image_token_id).then_some(i))
+            .collect();
+        if indices.len() * h != embeds_bf16.len() {
+            return Err(format!(
+                "mm_embeds count mismatch: {} image tokens * {} dim != {} bf16 elems",
+                indices.len(),
+                h,
+                embeds_bf16.len()
+            ));
+        }
+        if embeds_bf16.is_empty() {
+            self.active_mm = None;
+            return Ok(());
+        }
+        let buf = self.drv.alloc(embeds_bf16.len() * 2)?;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(embeds_bf16.as_ptr().cast::<u8>(), embeds_bf16.len() * 2)
+        };
+        self.drv.htod(buf.ptr, bytes, self.stream)?;
+        self.drv.sync_stream(self.stream)?;
+        self.active_mm = Some((buf, indices));
+        Ok(())
+    }
+
+    pub fn clear_active_mm_embeds(&mut self) {
+        self.active_mm = None;
+    }
+
+    fn maybe_scatter_mm_embeds(&self, chunk_start: usize, m: usize) -> Result<(), String> {
+        let Some((ref buf, ref indices)) = self.active_mm else {
+            return Ok(());
+        };
+        let chunk_end = chunk_start + m;
+        let lo = indices.partition_point(|&p| p < chunk_start);
+        let hi = indices.partition_point(|&p| p < chunk_end);
+        if lo >= hi {
+            return Ok(());
+        }
+        let h = self.w.cfg.dim;
+        let ns = self.w.cfg.residual.wide_residual.num_residuals;
+        let local_idx: Vec<i32> = indices[lo..hi]
+            .iter()
+            .map(|&p| (p - chunk_start) as i32)
+            .collect();
+        let d_idx = self.drv.alloc(local_idx.len() * 4)?;
+        self.upload_i32_slice(d_idx.ptr, &local_idx)?;
+        let slice_ptr = buf.ptr + ((lo * h * 2) as u64);
+        self.k.check("scatter_mm_embeds_bf16", unsafe {
+            (self.k.scatter_mm_embeds_bf16)(
+                self.sc.streams.ptr,
+                slice_ptr,
+                d_idx.ptr,
+                local_idx.len() as i32,
+                h as i32,
+                ns as i32,
+                self.stream,
+            )
+        })?;
+        // Ensure `d_idx` is read before dropping.
+        self.drv.sync_stream(self.stream)?;
+        Ok(())
+    }
+
     fn read_gpu_u16_vec(&self, ptr: u64, n_elems: usize) -> Result<Vec<u16>, String> {
         let mut out = vec![0u16; n_elems];
         let bytes = unsafe {
@@ -1463,6 +1538,9 @@ impl NemoChonkModel {
                 self.stream,
             )
         })?;
+        if meta_mode == 0 {
+            self.maybe_scatter_mm_embeds(start_pos, m)?;
+        }
 
         let mut cur_streams = self.sc.streams.ptr;
         let mut alt_streams = self.sc.new_streams.ptr;
@@ -4590,6 +4668,7 @@ impl NemoChonkModel {
         max_seq_kv: usize,
         single_seq_bt_ptr: u64,
         meta: BatchMetaPtrs,
+        mm_chunk_start: Option<usize>,
     ) -> Result<(), String> {
         let m = total_tokens;
         let m_i = m as i32;
@@ -4629,6 +4708,9 @@ impl NemoChonkModel {
                 self.stream,
             )
         })?;
+        if let Some(cs) = mm_chunk_start {
+            self.maybe_scatter_mm_embeds(cs, m)?;
+        }
 
         let mut cur_streams = self.sc.streams.ptr;
         let mut alt_streams = self.sc.new_streams.ptr;
@@ -5858,6 +5940,7 @@ impl NemoChonkModel {
                         dst_slots: self.sc.batch_dst_slots_i32.ptr,
                         has_init: self.sc.batch_has_init_u8.ptr,
                     },
+                    Some(offset),
                 )?;
                 if save_with_cached_h {
                     self.drv.dtod(
@@ -5962,6 +6045,7 @@ impl NemoChonkModel {
                     dst_slots: self.sc.batch_dst_slots_i32.ptr,
                     has_init: self.sc.batch_has_init_u8.ptr,
                 },
+                None,
             )?;
             if run_mtp {
                 self.drv.dtod(
@@ -6511,7 +6595,9 @@ impl NemoChonkModel {
                     })?;
                 }
             }
-            this.enqueue_forward_body_paged(m_pad, b_pad, stride, false, max_seq_kv, 0, bm_ptrs)?;
+            this.enqueue_forward_body_paged(
+                m_pad, b_pad, stride, false, max_seq_kv, 0, bm_ptrs, None,
+            )?;
             if k >= 1 {
                 this.drv.dtod(
                     this.sc.target_hidden_save.ptr,

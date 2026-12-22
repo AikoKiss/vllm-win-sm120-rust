@@ -6,6 +6,8 @@ description = "100% pure-Rust + CUDA (zero Python, zero LibTorch) NemoChonk-Nano
 
 [dependencies]
 aiko-engine-core = { path = "../aiko-engine-core" }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 libloading = "0.8"
 memmap2 = "0.9"
 rayon = "1.10"

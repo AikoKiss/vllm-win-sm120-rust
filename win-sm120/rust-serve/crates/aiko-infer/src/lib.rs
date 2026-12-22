@@ -11,6 +11,7 @@ pub mod kernels_ffi;
 pub mod loader;
 pub mod model;
 pub mod prefix_cache;
+pub mod vision;
 
 pub use config::ModelConfig;
 pub use engine::{AikoNativeEngine, EngineTelemetrySnapshot, GenerationChunk};
