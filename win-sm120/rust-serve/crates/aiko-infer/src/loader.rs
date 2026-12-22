@@ -4,6 +4,7 @@
 //! per MoE layer contiguously, quantizes `qscale_weight` linear layers to MXFP8
 //! on GPU, and converts BF16 logits/biases/decay params to FP32.
 
+use crate::abliteration::{bf16_bits_to_f32, Ml5Abliterator, Ml5HealPatcher};
 use crate::config::{BlockSpec, CheckpointIndex, FfnKind, MixerKind, ModelConfig};
 use crate::kernels_ffi::{AikoKernels, CuStream, CudaDriver, GpuBuf};
 use memmap2::Mmap;
@@ -82,6 +83,9 @@ pub struct WideConnWeights {
     pub read_logit_f32: GpuBuf,
     pub write_logit_f32: GpuBuf,
     pub retention_logit_f32: GpuBuf,
+    pub read_logit_host: Vec<f32>,
+    pub write_logit_host: Vec<f32>,
+    pub retention_logit_host: Vec<f32>,
 }
 
 pub struct BlockWeights {
@@ -143,6 +147,7 @@ pub struct LoadedWeights {
     pub screened_lm_head: Option<ScreenedLmHeadWeights>,
     pub final_norm: GpuBuf,
     pub readout_logit_f32: GpuBuf,
+    pub readout_logit_host: Vec<f32>,
     pub blocks: Vec<BlockWeights>,
     pub mtp: Option<MtpWeights>,
     pub total_vram_bytes: u64,
@@ -249,6 +254,124 @@ fn upload_bf16_as_f32(
     Ok(out)
 }
 
+struct LoadPatchers<'a> {
+    ablit: Option<&'a Ml5Abliterator>,
+    heal: Option<&'a Ml5HealPatcher>,
+}
+
+fn read_bf16_host_f32(cache: &ShardCache, idx: &CheckpointIndex, key: &str) -> Result<Vec<f32>, String> {
+    let (data, _) = cache.tensor_bytes(idx, key)?;
+    Ok(data
+        .chunks_exact(2)
+        .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_raw_patched(
+    drv: &CudaDriver,
+    stream: CuStream,
+    cache: &ShardCache,
+    idx: &CheckpointIndex,
+    key: &str,
+    patch: &LoadPatchers<'_>,
+    logical_blk: usize,
+    role: &str,
+    total_vram: &mut u64,
+) -> Result<GpuBuf, String> {
+    let (data, shape) = cache.tensor_bytes(idx, key)?;
+    let mut owned: Option<Vec<u8>> = None;
+    if shape.len() == 2 && (patch.ablit.is_some() || patch.heal.is_some()) {
+        let (rows, cols) = (shape[0], shape[1]);
+        if let Some(ab) = patch.ablit {
+            if let Some((nw, _)) = ab.maybe_apply(logical_blk, role, data, None, rows, cols) {
+                owned = Some(nw);
+            }
+        }
+        if let Some(hl) = patch.heal {
+            let cur = owned.as_deref().unwrap_or(data);
+            let canon = format!("model.layers.{logical_blk}.{role}");
+            if let Some((nw, _)) = hl.maybe_apply(&canon, cur, None, rows, cols) {
+                owned = Some(nw);
+            }
+        }
+    }
+    let slice = owned.as_deref().unwrap_or(data);
+    let buf = drv.alloc(slice.len())?;
+    drv.htod(buf.ptr, slice, stream)?;
+    *total_vram += buf.bytes as u64;
+    Ok(buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_mxfp8_linear_patched(
+    drv: &CudaDriver,
+    k: &AikoKernels,
+    stream: CuStream,
+    cache: &ShardCache,
+    idx: &CheckpointIndex,
+    prefix: &str,
+    patch: &LoadPatchers<'_>,
+    logical_blk: usize,
+    role: &str,
+    total_vram: &mut u64,
+) -> Result<MxFp8Linear, String> {
+    let w_key = format!("{prefix}.weight");
+    let s_key = format!("{prefix}.qscale_weight");
+    let (w_bytes, w_shape) = cache.tensor_bytes(idx, &w_key)?;
+    let (s_bytes, _s_shape) = cache.tensor_bytes(idx, &s_key)?;
+    let n = w_shape[0];
+    let kk = w_shape[1];
+    let mut w_owned: Option<Vec<u8>> = None;
+    let mut s_owned: Option<Vec<u8>> = None;
+    if patch.ablit.is_some() || patch.heal.is_some() {
+        if let Some(ab) = patch.ablit {
+            if let Some((nw, ns)) = ab.maybe_apply(logical_blk, role, w_bytes, Some(s_bytes), n, kk)
+            {
+                w_owned = Some(nw);
+                s_owned = ns;
+            }
+        }
+        if let Some(hl) = patch.heal {
+            let cw = w_owned.as_deref().unwrap_or(w_bytes);
+            let cs = s_owned.as_deref().unwrap_or(s_bytes);
+            let canon = format!("model.layers.{logical_blk}.{role}");
+            if let Some((nw, ns)) = hl.maybe_apply(&canon, cw, Some(cs), n, kk) {
+                w_owned = Some(nw);
+                s_owned = ns;
+            }
+        }
+    }
+    let w_use = w_owned.as_deref().unwrap_or(w_bytes);
+    let s_use = s_owned.as_deref().unwrap_or(s_bytes);
+    let num_k_tiles = (kk / 32).div_ceil(4);
+    let n_pad = n.div_ceil(128) * 128;
+    let k_sf_pad = num_k_tiles * 4;
+
+    let tmp_w = drv.alloc(w_use.len())?;
+    let tmp_s = drv.alloc(s_use.len())?;
+    drv.htod(tmp_w.ptr, w_use, stream)?;
+    drv.htod(tmp_s.ptr, s_use, stream)?;
+
+    let w_fp8 = drv.alloc(n * kk)?;
+    let w_sf = drv.alloc(n_pad * k_sf_pad)?;
+    drv.memset_zero(w_sf.ptr, w_sf.bytes, stream)?;
+
+    k.check("quantize_weight_with_qscale_mxfp8", unsafe {
+        (k.quantize_weight_with_qscale_mxfp8)(
+            w_fp8.ptr, w_sf.ptr, tmp_w.ptr, tmp_s.ptr, n as i32, kk as i32, stream,
+        )
+    })?;
+    drv.sync_stream(stream)?;
+    *total_vram += (w_fp8.bytes + w_sf.bytes) as u64;
+    Ok(MxFp8Linear {
+        w_fp8,
+        w_sf,
+        n,
+        k: kk,
+    })
+}
+
 fn load_mxfp8_linear(
     drv: &CudaDriver,
     k: &AikoKernels,
@@ -332,34 +455,16 @@ fn load_wide_conn(
     prefix: &str,
     total_vram: &mut u64,
 ) -> Result<WideConnWeights, String> {
+    let r_key = format!("{prefix}.reader.read_logit");
+    let w_key = format!("{prefix}.writer.write_logit");
+    let ret_key = format!("{prefix}.writer.discount.retention_logit");
     Ok(WideConnWeights {
-        read_logit_f32: upload_bf16_as_f32(
-            drv,
-            k,
-            stream,
-            cache,
-            idx,
-            &format!("{prefix}.reader.read_logit"),
-            total_vram,
-        )?,
-        write_logit_f32: upload_bf16_as_f32(
-            drv,
-            k,
-            stream,
-            cache,
-            idx,
-            &format!("{prefix}.writer.write_logit"),
-            total_vram,
-        )?,
-        retention_logit_f32: upload_bf16_as_f32(
-            drv,
-            k,
-            stream,
-            cache,
-            idx,
-            &format!("{prefix}.writer.discount.retention_logit"),
-            total_vram,
-        )?,
+        read_logit_host: read_bf16_host_f32(cache, idx, &r_key)?,
+        write_logit_host: read_bf16_host_f32(cache, idx, &w_key)?,
+        retention_logit_host: read_bf16_host_f32(cache, idx, &ret_key)?,
+        read_logit_f32: upload_bf16_as_f32(drv, k, stream, cache, idx, &r_key, total_vram)?,
+        write_logit_f32: upload_bf16_as_f32(drv, k, stream, cache, idx, &w_key, total_vram)?,
+        retention_logit_f32: upload_bf16_as_f32(drv, k, stream, cache, idx, &ret_key, total_vram)?,
     })
 }
 
@@ -546,6 +651,8 @@ fn load_moe_experts(
     idx: &CheckpointIndex,
     lp: &str,
     cfg: &ModelConfig,
+    patch: &LoadPatchers<'_>,
+    logical_blk: usize,
     total_vram: &mut u64,
 ) -> Result<
     (
@@ -655,12 +762,15 @@ fn load_moe_experts(
         &format!("{lp}.routed_expert_norm.weight"),
         total_vram,
     )?;
-    let up_proj = upload_raw(
+    let up_proj = upload_raw_patched(
         drv,
         stream,
         cache,
         idx,
         &format!("{lp}.routed_expert_up_proj.weight"),
+        patch,
+        logical_blk,
+        "mlp.routed_expert_up_proj",
         total_vram,
     )?;
     let up_proj_c12 = try_encode_bf16_c12(drv, k, stream, &up_proj, cfg.dim, e_l, total_vram)?;
@@ -708,6 +818,12 @@ pub fn load_model_weights(
 ) -> Result<(LoadedWeights, Vec<BlockSpec>), String> {
     let (cfg, idx, specs) = ModelConfig::from_model_dir(model_dir)?;
     let shards = ShardCache::open_all(model_dir, &idx)?;
+    let abliterator = Ml5Abliterator::from_env()?;
+    let heal_patcher = Ml5HealPatcher::from_env()?;
+    let patch = LoadPatchers {
+        ablit: abliterator.as_ref(),
+        heal: heal_patcher.as_ref(),
+    };
     let mut total_vram = 0u64;
 
     eprintln!(
@@ -827,6 +943,8 @@ pub fn load_model_weights(
         (output_weight, output_c12, None)
     };
     let final_norm = upload_raw(&drv, stream, &shards, &idx, "norm.weight", &mut total_vram)?;
+    let readout_logit_host =
+        read_bf16_host_f32(&shards, &idx, "wide_residual_readout.read_logit")?;
     let readout_logit_f32 = upload_bf16_as_f32(
         &drv,
         &k,
@@ -911,12 +1029,15 @@ pub fn load_model_weights(
                     cfg.dim,
                     &mut total_vram,
                 )?;
-                let wo = upload_raw(
+                let wo = upload_raw_patched(
                     &drv,
                     stream,
                     &shards,
                     &idx,
                     &format!("{lp}.attention.wo.weight"),
+                    &patch,
+                    spec.logical_block_idx,
+                    "self_attn.o_proj",
                     &mut total_vram,
                 )?;
                 let wo_c12 = try_encode_bf16_c12(
@@ -1087,13 +1208,16 @@ pub fn load_model_weights(
                     nq,
                     nk,
                     nv,
-                    wo: load_mxfp8_linear(
+                    wo: load_mxfp8_linear_patched(
                         &drv,
                         &k,
                         stream,
                         &shards,
                         &idx,
                         &format!("{lp}.attention.wo"),
+                        &patch,
+                        spec.logical_block_idx,
+                        "self_attn.o_proj",
                         &mut total_vram,
                     )?,
                     indexer,
@@ -1132,13 +1256,16 @@ pub fn load_model_weights(
                         &format!("{lp}.ffn.ffn.w1"),
                         &mut total_vram,
                     )?,
-                    w2: load_mxfp8_linear(
+                    w2: load_mxfp8_linear_patched(
                         &drv,
                         &k,
                         stream,
                         &shards,
                         &idx,
                         &format!("{lp}.ffn.ffn.w2"),
+                        &patch,
+                        spec.logical_block_idx,
+                        "mlp.w2",
                         &mut total_vram,
                     )?,
                 };
@@ -1233,12 +1360,15 @@ pub fn load_model_weights(
                     cfg.dim,
                     &mut total_vram,
                 )?;
-                let up_proj = upload_raw(
+                let up_proj = upload_raw_patched(
                     &drv,
                     stream,
                     &shards,
                     &idx,
                     &format!("{lp}.routed_expert_up_proj.weight"),
+                    &patch,
+                    spec.logical_block_idx,
+                    "mlp.routed_expert_up_proj",
                     &mut total_vram,
                 )?;
                 let up_proj_c12 =
@@ -1315,13 +1445,16 @@ pub fn load_model_weights(
                         &format!("{lp}.shared_experts.w1"),
                         &mut total_vram,
                     )?,
-                    shared_w2: load_mxfp8_linear(
+                    shared_w2: load_mxfp8_linear_patched(
                         &drv,
                         &k,
                         stream,
                         &shards,
                         &idx,
                         &format!("{lp}.shared_experts.w2"),
+                        &patch,
+                        spec.logical_block_idx,
+                        "mlp.shared_experts.w2",
                         &mut total_vram,
                     )?,
                 };
@@ -1427,7 +1560,7 @@ pub fn load_model_weights(
             experts_w2_sf,
             shared_w1,
             shared_w2,
-        ) = load_moe_experts(&drv, &k, stream, &shards, &idx, lp, &cfg, &mut total_vram)?;
+        ) = load_moe_experts(&drv, &k, stream, &shards, &idx, lp, &cfg, &patch, 40, &mut total_vram)?;
         eprintln!(
             "[aiko-infer]   loaded MTP draft layer mtp_layers.0 ({:.2} GiB total VRAM, BF16 KV cache)",
             total_vram as f64 / (1024.0_f64).powi(3)
@@ -1459,6 +1592,13 @@ pub fn load_model_weights(
         });
     }
 
+    if let Some(ref ab) = abliterator {
+        ab.log_summary();
+    }
+    if let Some(ref hl) = heal_patcher {
+        hl.log_summary();
+    }
+
     Ok((
         LoadedWeights {
             cfg,
@@ -1468,6 +1608,7 @@ pub fn load_model_weights(
             screened_lm_head,
             final_norm,
             readout_logit_f32,
+            readout_logit_host,
             blocks,
             mtp,
             total_vram_bytes: total_vram,

@@ -3,6 +3,8 @@
 //! Zero Python, zero LibTorch, zero PyO3. Calls `aiko_kernels.dll` (linking only
 //! `cublasLt64_13.dll`) and `nvcuda.dll` directly from Rust.
 
+pub mod abliteration;
+pub mod capture;
 pub mod config;
 pub mod engine;
 pub mod kernels_ffi;

@@ -118,7 +118,7 @@ impl PrefixCache {
 
     #[inline]
     pub fn is_enabled(&self) -> bool {
-        self.enabled
+        self.enabled && !crate::capture::StepCaptureCfg::any_env_set()
     }
 
     #[inline]
@@ -159,7 +159,7 @@ impl PrefixCache {
     /// that ends at a block possessing a host-RAM GDP snapshot.
     /// Does NOT pin yet; call `pin_hashes` if you accept the match.
     pub fn match_prefix(&mut self, tokens: &[u32], mm_salt: u64) -> Option<PrefixMatch> {
-        if !self.enabled || tokens.len() <= KV_BLOCK_SIZE || self.gdp_snaps.is_empty() {
+        if !self.is_enabled() || tokens.len() <= KV_BLOCK_SIZE || self.gdp_snaps.is_empty() {
             return None;
         }
         // Leave at least 1 token un-cached so logits for `tokens.len() - 1` are always computed.

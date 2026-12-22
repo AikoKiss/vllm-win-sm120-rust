@@ -9,6 +9,8 @@
 //! - Full 44-block `M=1` decode + LM head + `sample_filter_f32` captured into a single `CUgraphExec`
 //! - Pinned host staging + `ParkMode::Spin` event wait + 2,064 B lossless D2H candidate sampling
 
+use crate::abliteration::f32_to_bf16_bits;
+use crate::capture::{retention_vec, stream_read_weights, write_vec, CaptureState, StepCaptureCfg};
 use crate::config::{FfnKind, MixerKind};
 use crate::kernels_ffi::{
     AikoKernels, AikoSampleFilterOut, CuEvent, CuStream, CudaDriver, CudaGraphExec, GpuBuf,
@@ -17,6 +19,7 @@ use crate::kernels_ffi::{
 use crate::loader::{LoadedWeights, MtpWeights, MxFp8Linear};
 use crate::prefix_cache::PendingGdpSnap;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 const SAMPLE_FILTER_BYTES: usize = std::mem::size_of::<AikoSampleFilterOut>();
@@ -263,6 +266,9 @@ pub struct NemoChonkModel {
     pub batch_decode_graphs: HashMap<(usize, usize, bool, bool, bool), CudaGraphExec>,
     pub batch_mtp_update_graphs: HashMap<(usize, usize, usize), CudaGraphExec>,
     pub graph_disabled: bool,
+    pub cap_active: std::sync::atomic::AtomicBool,
+    pub cap_state: std::sync::Mutex<CaptureState>,
+    pub cap_step_cfg: std::sync::Mutex<Option<StepCaptureCfg>>,
 }
 
 pub struct PromptLogprobRow {
@@ -599,6 +605,9 @@ impl NemoChonkModel {
             batch_decode_graphs: HashMap::new(),
             batch_mtp_update_graphs: HashMap::new(),
             graph_disabled: false,
+            cap_active: std::sync::atomic::AtomicBool::new(false),
+            cap_state: std::sync::Mutex::new(CaptureState::default()),
+            cap_step_cfg: std::sync::Mutex::new(None),
         })
     }
 
@@ -1364,6 +1373,42 @@ impl NemoChonkModel {
         self.lm_head_batched(last_h_ptr, 1, vocab, h)
     }
 
+    fn read_gpu_u16_vec(&self, ptr: u64, n_elems: usize) -> Result<Vec<u16>, String> {
+        let mut out = vec![0u16; n_elems];
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), n_elems * 2)
+        };
+        self.drv.dtoh(bytes, ptr, self.stream)?;
+        self.drv.sync_stream(self.stream)?;
+        Ok(out)
+    }
+
+    fn begin_capture_step(&self, tokens: &[u32]) {
+        if !StepCaptureCfg::any_env_set() {
+            return;
+        }
+        let h = self.w.cfg.dim;
+        let cfg = self
+            .cap_state
+            .lock()
+            .ok()
+            .and_then(|mut cs| cs.begin_step(tokens, h));
+        if let Some(c) = cfg {
+            if let Ok(mut g) = self.cap_step_cfg.lock() {
+                *g = Some(c);
+            }
+            self.cap_active.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn end_capture_step(&self) {
+        if self.cap_active.swap(false, Ordering::Relaxed) {
+            if let Ok(mut g) = self.cap_step_cfg.lock() {
+                *g = None;
+            }
+        }
+    }
+
     /// Enqueue the full 44-block forward pass (+ optional LM head) assuming device metadata
     /// is already populated.
     /// - `meta_mode == 0`: prefill metadata (`ids_i32`, `pos_i32`, `qsl_i32`, `state_idx_i32`, `has_init_u8`)
@@ -1421,6 +1466,10 @@ impl NemoChonkModel {
 
         let mut cur_streams = self.sc.streams.ptr;
         let mut alt_streams = self.sc.new_streams.ptr;
+        let do_cap = meta_mode == 0 && self.cap_active.load(Ordering::Relaxed);
+        let mut cap_last_lidx: Option<usize> = None;
+        let mut cap_attn_conn_host: Option<(&[f32], &[f32])> = None; // (write_logit, retention_logit)
+        let mut cap_b39_alpha: Option<f32> = None;
 
         // Prime `norm_x` (and `sc_x` if block 0 has MoE) with a single entry read.
         let mut have_primed_read = false;
@@ -1463,6 +1512,30 @@ impl NemoChonkModel {
         }
 
         for (bi, blk) in blocks.iter().enumerate() {
+            let lidx = blk.spec.logical_block_idx;
+            let is_blk_start = cap_last_lidx != Some(lidx);
+            let is_blk_end =
+                bi + 1 == n_blocks || blocks[bi + 1].spec.logical_block_idx != lidx;
+            if do_cap && is_blk_start {
+                cap_last_lidx = Some(lidx);
+                cap_attn_conn_host = blk
+                    .attn_conn
+                    .as_ref()
+                    .map(|c| (c.write_logit_host.as_slice(), c.retention_logit_host.as_slice()));
+                if let Ok(cfg_g) = self.cap_step_cfg.lock() {
+                    if let Some(ref ccfg) = *cfg_g {
+                        if ccfg.do_heal
+                            && (ccfg.heal_b_start..=ccfg.heal_b_end).contains(&lidx)
+                            && !(ccfg.heal_role == "strip" && ccfg.heal_b39)
+                        {
+                            let pre = self.read_gpu_u16_vec(cur_streams, m * (ns as usize) * (h as usize))?;
+                            if let Ok(mut cs) = self.cap_state.lock() {
+                                cs.pre_streams.insert(lidx, pre);
+                            }
+                        }
+                    }
+                }
+            }
             let mut moe_forked = false;
             // ---- Mixer ----
             if let (Some(an), Some(ac)) = (&blk.attn_norm, &blk.attn_conn) {
@@ -1809,6 +1882,24 @@ impl NemoChonkModel {
                                 self.stream,
                             )
                         })?;
+                        if do_cap {
+                            if let Ok(cfg_g) = self.cap_step_cfg.lock() {
+                                if let Some(ref ccfg) = *cfg_g {
+                                    if ccfg.do_heal
+                                        && ccfg.heal_role == "strip"
+                                        && !ccfg.heal_b39
+                                        && (ccfg.heal_b_start..=ccfg.heal_b_end).contains(&lidx)
+                                        && (ccfg.heal_joint || blk.ffn_norm.is_none())
+                                    {
+                                        let da = (nh * vd) as usize;
+                                        let xa = self.read_gpu_u16_vec(self.sc.attn_norm_out.ptr, m * da)?;
+                                        if let Ok(mut cs) = self.cap_state.lock() {
+                                            cs.heal_attn_inputs.insert(lidx, (xa, da));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         self.linear_bf16_opt_c12(
                             self.sc.proj_out.ptr,
                             self.sc.attn_norm_out.ptr,
@@ -2128,6 +2219,24 @@ impl NemoChonkModel {
                                 )
                             })?;
                         }
+                        if do_cap {
+                            if let Ok(cfg_g) = self.cap_step_cfg.lock() {
+                                if let Some(ref ccfg) = *cfg_g {
+                                    if ccfg.do_heal
+                                        && ccfg.heal_role == "strip"
+                                        && !ccfg.heal_b39
+                                        && (ccfg.heal_b_start..=ccfg.heal_b_end).contains(&lidx)
+                                        && (ccfg.heal_joint || blk.ffn_norm.is_none())
+                                    {
+                                        let da = dw.wo.k;
+                                        let xa = self.read_gpu_u16_vec(mqa_out, m * da)?;
+                                        if let Ok(mut cs) = self.cap_state.lock() {
+                                            cs.heal_attn_inputs.insert(lidx, (xa, da));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         self.linear_mxfp8(self.sc.proj_out.ptr, mqa_out, &dw.wo, m_i)?;
                     }
                     MixerKind::None => {}
@@ -2184,6 +2293,43 @@ impl NemoChonkModel {
                     })?;
                     std::mem::swap(&mut cur_streams, &mut alt_streams);
                     have_primed_read = false;
+                    if do_cap && is_blk_end {
+                        if let Ok(cfg_g) = self.cap_step_cfg.lock() {
+                            if let Some(ref ccfg) = *cfg_g {
+                                let w_read = if bi + 1 < n_blocks {
+                                    blocks[bi + 1]
+                                        .attn_conn
+                                        .as_ref()
+                                        .map(|c| stream_read_weights(&c.read_logit_host))
+                                        .unwrap_or_else(|| stream_read_weights(&self.w.readout_logit_host))
+                                } else {
+                                    stream_read_weights(&self.w.readout_logit_host)
+                                };
+                                let ret_a = retention_vec(&ac.retention_logit_host, max_forget);
+                                let write_a = write_vec(&ac.write_logit_host);
+                                let aa: f32 = (0..w_read.len())
+                                    .map(|s| w_read[s] * write_a[s])
+                                    .sum::<f32>()
+                                    .max(1e-6);
+                                let post = self.read_gpu_u16_vec(cur_streams, m * (ns as usize) * (h as usize))?;
+                                if let Ok(mut cs) = self.cap_state.lock() {
+                                    cs.record_block_end(
+                                        ccfg,
+                                        lidx,
+                                        m,
+                                        ns as usize,
+                                        h as usize,
+                                        &post,
+                                        &w_read,
+                                        &ret_a,
+                                        aa,
+                                        aa,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -2224,6 +2370,28 @@ impl NemoChonkModel {
                             m_i,
                             clamp,
                         )?;
+                        if do_cap && lidx == 39 {
+                            if let Ok(cfg_g) = self.cap_step_cfg.lock() {
+                                if let Some(ref ccfg) = *cfg_g {
+                                    if ccfg.do_heal && ccfg.heal_role == "strip" && ccfg.heal_b39 {
+                                        let dx = df.w2.k;
+                                        let mut raw_h = self.read_gpu_u16_vec(self.sc.ffn_h.ptr, m * dx)?;
+                                        if m > 16 {
+                                            for b in &mut raw_h {
+                                                let x = f32::from_bits((*b as u32) << 16);
+                                                let r = x.max(0.0);
+                                                let y = r * r;
+                                                let cy = clamp * (y / clamp).tanh();
+                                                *b = f32_to_bf16_bits(cy);
+                                            }
+                                        }
+                                        if let Ok(mut cs) = self.cap_state.lock() {
+                                            cs.heal_b39_x_cur = Some((raw_h, dx));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         (self.sc.proj_out.ptr, 0u64)
                     }
                     FfnKind::Moe => {
@@ -2260,6 +2428,23 @@ impl NemoChonkModel {
                         )?;
                         if moe_forked {
                             self.drv.stream_wait_event(self.stream, &self.moe_join_ev)?;
+                        }
+                        if do_cap {
+                            if let Ok(cfg_g) = self.cap_step_cfg.lock() {
+                                if let Some(ref ccfg) = *cfg_g {
+                                    if ccfg.do_heal
+                                        && ccfg.heal_role == "strip"
+                                        && !ccfg.heal_b39
+                                        && (ccfg.heal_b_start..=ccfg.heal_b_end).contains(&lidx)
+                                    {
+                                        let dm = self.w.cfg.moe.expert_latent_dim;
+                                        let xm = self.read_gpu_u16_vec(self.sc.latent_out.ptr, m * dm)?;
+                                        if let Ok(mut cs) = self.cap_state.lock() {
+                                            cs.heal_moe_inputs.insert(lidx, (xm, dm));
+                                        }
+                                    }
+                                }
+                            }
                         }
                         // Fuse `routed_out + shared_out` directly inside `wide_write_read_rms_norm` (FP32)!
                         (self.sc.routed_out.ptr, self.sc.shared_out.ptr)
@@ -2306,6 +2491,30 @@ impl NemoChonkModel {
                         })?;
                         std::mem::swap(&mut cur_streams, &mut alt_streams);
                         have_primed_read = true;
+                        if do_cap && is_blk_end {
+                            if let Ok(cfg_g) = self.cap_step_cfg.lock() {
+                                if let Some(ref ccfg) = *cfg_g {
+                                    let w_read = stream_read_weights(&nb.attn_conn.as_ref().unwrap().read_logit_host);
+                                    let ret_ffn = retention_vec(&fc.retention_logit_host, max_forget);
+                                    let write_ffn = write_vec(&fc.write_logit_host);
+                                    let (ret_tot, alpha_ffn, alpha_attn) = if let Some((wa, ra)) = cap_attn_conn_host {
+                                        let ret_a = retention_vec(ra, max_forget);
+                                        let write_a = write_vec(wa);
+                                        let rt: Vec<f32> = (0..ret_ffn.len()).map(|s| ret_a[s] * ret_ffn[s]).collect();
+                                        let af: f32 = (0..w_read.len()).map(|s| w_read[s] * write_ffn[s]).sum::<f32>().max(1e-6);
+                                        let aa: f32 = (0..w_read.len()).map(|s| w_read[s] * ret_ffn[s] * write_a[s]).sum::<f32>().max(1e-6);
+                                        (rt, af, aa)
+                                    } else {
+                                        let af: f32 = (0..w_read.len()).map(|s| w_read[s] * write_ffn[s]).sum::<f32>().max(1e-6);
+                                        (ret_ffn, af, af)
+                                    };
+                                    let post = self.read_gpu_u16_vec(cur_streams, m * (ns as usize) * (h as usize))?;
+                                    if let Ok(mut cs) = self.cap_state.lock() {
+                                        cs.record_block_end(ccfg, lidx, m, ns as usize, h as usize, &post, &w_read, &ret_tot, alpha_ffn, alpha_attn, blk.moe.is_some());
+                                    }
+                                }
+                            }
+                        }
                         continue;
                     }
                 } else {
@@ -2334,6 +2543,22 @@ impl NemoChonkModel {
                     })?;
                     std::mem::swap(&mut cur_streams, &mut alt_streams);
                     have_primed_read = true;
+                    if do_cap && is_blk_end {
+                        if let Ok(cfg_g) = self.cap_step_cfg.lock() {
+                            if let Some(ref ccfg) = *cfg_g {
+                                let w_read = stream_read_weights(&self.w.readout_logit_host);
+                                let ret_ffn = retention_vec(&fc.retention_logit_host, max_forget);
+                                let write_ffn = write_vec(&fc.write_logit_host);
+                                let w_ro_sig: Vec<f32> = self.w.readout_logit_host.iter().map(|&x| 1.0 / (1.0 + (-x).exp())).collect();
+                                cap_b39_alpha = Some((0..w_ro_sig.len()).map(|s| w_ro_sig[s] * write_ffn[s]).sum());
+                                let af: f32 = (0..w_read.len()).map(|s| w_read[s] * write_ffn[s]).sum::<f32>().max(1e-6);
+                                let post = self.read_gpu_u16_vec(cur_streams, m * (ns as usize) * (h as usize))?;
+                                if let Ok(mut cs) = self.cap_state.lock() {
+                                    cs.record_block_end(ccfg, lidx, m, ns as usize, h as usize, &post, &w_read, &ret_ffn, af, af, blk.moe.is_some());
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
 
@@ -2364,6 +2589,20 @@ impl NemoChonkModel {
             }
         }
 
+        if do_cap {
+            if let Ok(cfg_g) = self.cap_step_cfg.lock() {
+                if let Some(ref ccfg) = *cfg_g {
+                    let final_streams = if ccfg.do_heal && ccfg.heal_role == "strip" && ccfg.heal_b39 {
+                        Some(self.read_gpu_u16_vec(cur_streams, m * (ns as usize) * (h as usize))?)
+                    } else {
+                        None
+                    };
+                    if let Ok(mut cs) = self.cap_state.lock() {
+                        cs.end_step(ccfg, m, ns as usize, h as usize, final_streams.as_deref(), &self.w.readout_logit_host, cap_b39_alpha);
+                    }
+                }
+            }
+        }
         if !have_primed_read {
             self.k.check("wide_readout_final", unsafe {
                 (self.k.wide_write_read_rms_norm)(
@@ -3621,7 +3860,10 @@ impl NemoChonkModel {
                 .htod(self.sc.state_idx_i32.ptr, &sidx_bytes, self.stream)?;
             self.drv
                 .htod(self.sc.has_init_u8.ptr, &has_init, self.stream)?;
-            self.enqueue_forward_body(c_len, offset, 0, is_last, false)?;
+            self.begin_capture_step(chunk_toks);
+            let res = self.enqueue_forward_body(c_len, offset, 0, is_last, false);
+            self.end_capture_step();
+            res?;
             if save_with_cached_h {
                 self.drv.dtod(
                     self.sc.target_hidden_save.ptr + (hidden_cursor * h * 2) as u64,
@@ -3731,7 +3973,10 @@ impl NemoChonkModel {
             self.drv
                 .htod(self.sc.has_init_u8.ptr, &has_init, self.stream)?;
             // `run_lm_head = false` keeps `self.sc.norm_x` holding ALL `c_len` final-normed rows!
-            self.enqueue_forward_body(c_len, offset, 0, false, false)?;
+            self.begin_capture_step(chunk_toks);
+            let res = self.enqueue_forward_body(c_len, offset, 0, false, false);
+            self.end_capture_step();
+            res?;
 
             // Predict `tokens[offset + r + 1]` from row `r` for all `offset + r + 1 < m`.
             let valid_rows = if is_last_chunk {
@@ -4289,7 +4534,10 @@ impl NemoChonkModel {
                     .htod(self.sc.state_idx_i32.ptr, &sidx_bytes, self.stream)?;
                 self.drv
                     .htod(self.sc.has_init_u8.ptr, &has_init, self.stream)?;
-                self.enqueue_forward_body(c_len, c_start, 0, is_last, false)?;
+                self.begin_capture_step(chunk_toks);
+                let res = self.enqueue_forward_body(c_len, c_start, 0, is_last, false);
+                self.end_capture_step();
+                res?;
                 offset += c_len;
             }
             self.k.check("sample_filter_f32", unsafe {

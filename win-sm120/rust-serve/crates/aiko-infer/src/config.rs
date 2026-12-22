@@ -24,6 +24,49 @@ pub struct ModelConfig {
     pub residual: ResidualConfig,
     #[serde(default)]
     pub mtp: Option<MtpConfig>,
+    #[serde(default)]
+    pub hybrid_layer_pattern: Option<String>,
+    #[serde(default)]
+    pub vision_encoder: Option<VisionEncoderConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct VisionEncoderConfig {
+    pub image_token_id: u32,
+    pub image_break_token_id: u32,
+    pub image_end_token_id: u32,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    #[serde(default)]
+    pub mm_projector_id: String,
+    #[serde(default = "default_spatial_merge")]
+    pub spatial_merge_size: usize,
+    pub hidden_size: usize,
+    #[serde(default = "default_num_channels")]
+    pub num_channels: usize,
+    pub image_size: usize,
+    #[serde(default)]
+    pub max_image_size: Option<usize>,
+    pub patch_size: usize,
+    #[serde(default = "default_rope_theta")]
+    pub rope_theta: f32,
+    #[serde(default)]
+    pub add_pre_mm_projector_layer_norm: bool,
+    #[serde(default)]
+    pub adapter_bias: bool,
+    #[serde(default)]
+    pub projector_gelu_tanh_approximate: bool,
+}
+
+fn default_spatial_merge() -> usize {
+    1
+}
+fn default_num_channels() -> usize {
+    3
+}
+fn default_rope_theta() -> f32 {
+    10000.0
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -99,6 +142,8 @@ pub enum FfnKind {
 pub struct BlockSpec {
     /// Checkpoint tensor prefix index (e.g., `layers.5.*`).
     pub ckpt_id: usize,
+    /// Logical decoder block index (`0..39` matching Python `model.layers.{idx}`).
+    pub logical_block_idx: usize,
     pub mixer: MixerKind,
     pub ffn: FfnKind,
     pub gdp_idx: Option<usize>,
@@ -147,9 +192,24 @@ impl ModelConfig {
             }
         }
 
+        let sub_to_blk: Vec<usize> = if let Some(ref pat) = cfg.hybrid_layer_pattern {
+            let mut out = Vec::with_capacity(pat.len());
+            let mut b: i32 = -1;
+            for ch in pat.chars() {
+                if ch == 'M' || ch == '*' {
+                    b += 1;
+                }
+                out.push(b.max(0) as usize);
+            }
+            out
+        } else {
+            Vec::new()
+        };
+
         let mut blocks = Vec::with_capacity(layer_ids.len());
         let mut next_gdp = 0usize;
         let mut next_dsa = 0usize;
+        let mut fallback_blk = 0usize;
         for lid in layer_ids {
             let has_dsa = ckpt_idx
                 .weight_map
@@ -177,6 +237,11 @@ impl ModelConfig {
             } else {
                 FfnKind::None
             };
+            let logical_block_idx = sub_to_blk.get(lid).copied().unwrap_or_else(|| {
+                let cur = fallback_blk;
+                fallback_blk += 1;
+                cur
+            });
             let gdp_idx = if mixer == MixerKind::Gdp {
                 let i = next_gdp;
                 next_gdp += 1;
@@ -193,6 +258,7 @@ impl ModelConfig {
             };
             blocks.push(BlockSpec {
                 ckpt_id: lid,
+                logical_block_idx,
                 mixer,
                 ffn,
                 gdp_idx,
