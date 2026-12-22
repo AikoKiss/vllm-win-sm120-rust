@@ -769,6 +769,12 @@ async fn handle_request(
         if method == Method::GET && path == "/health" {
             return Ok(empty_resp(StatusCode::OK));
         }
+        if method == Method::GET && path == "/version" {
+            return Ok(full_json(
+                StatusCode::OK,
+                r#"{"version":"0.34.0-aiko-rust-native"}"#.to_string(),
+            ));
+        }
         if method == Method::GET && path == "/metrics" {
             let snap = eng.telemetry_snapshot();
             let kv_pct = if snap.kv_blocks_total > 0 {
@@ -1528,6 +1534,10 @@ vllm:dynamic_mtp_k {}\n",
                 }
             };
         }
+        return Ok(full_json(
+            StatusCode::NOT_FOUND,
+            r#"{"error":{"message":"not found"}}"#.to_string(),
+        ));
     }
 
     // Reverse proxy everything else (inference endpoints, /health, /v1/models, /metrics, etc.)
