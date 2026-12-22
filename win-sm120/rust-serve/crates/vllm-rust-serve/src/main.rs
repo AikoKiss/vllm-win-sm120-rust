@@ -1889,7 +1889,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             &dll_path,
             cfg.gpu_index,
             native_max_seq_len,
-            8192,
+            6144,
             cfg.gpu_memory_utilization,
             local_budget,
         )?;

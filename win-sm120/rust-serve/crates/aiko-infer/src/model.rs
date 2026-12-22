@@ -26,8 +26,8 @@ const GDP_SLOTS: usize = 6;
 pub const KV_BLOCK_SIZE: usize = 64;
 pub const DEFAULT_MAX_SEQ_LEN: usize = 1_048_576;
 pub const MAX_BLOCKS_PER_SEQ: usize = 16_384; // 16,384 * 64 = 1,048,576 tokens (1M)
-const IDX_SCORES_FLOATS: usize = 256 * 1024 * 1024; // 1.0 GiB flat tiled indexer budget
-pub const MAX_GDP_SLOTS: usize = 128;
+const IDX_SCORES_FLOATS: usize = 64 * 1024 * 1024; // 256 MiB flat tiled indexer budget (64 rows @ 1M keys == MAX_BATCH_M)
+pub const MAX_GDP_SLOTS: usize = 64;
 pub const MAX_BATCH_SEQS: usize = 64;
 pub const MAX_BATCH_M: usize = 64;
 const SCR_MAX_CAND_PER_ROW: usize = 32_768;
@@ -160,7 +160,6 @@ pub struct ModelScratch {
     pub attn_norm_out: GpuBuf,
     pub proj_out: GpuBuf,
     pub ffn_h: GpuBuf,
-    pub ffn_act: GpuBuf,
     pub router_logits: GpuBuf,
     pub topk_w: GpuBuf,
     pub topk_ids: GpuBuf,
@@ -171,11 +170,6 @@ pub struct ModelScratch {
     pub shared_out: GpuBuf,
     pub mqa_qkv: GpuBuf,
     pub mqa_q: GpuBuf,
-    pub mqa_k: GpuBuf,
-    pub mqa_v: GpuBuf,
-    pub mqa_lse: GpuBuf,
-    pub mqa_pout: GpuBuf,
-    pub mqa_plse: GpuBuf,
     pub kv_bf16_ws: GpuBuf,
     pub idx_q_in: GpuBuf,
     pub idx_q: GpuBuf,
@@ -361,6 +355,7 @@ impl NemoChonkModel {
         let e_l = w.cfg.moe.expert_latent_dim;
         let e_h = w.cfg.moe.expert_hidden_dim;
         let max_s = max_t * topk_e;
+        let moe_t2_cap = moe_t2_max_m.max(moe_t1_max_m).max(MAX_BATCH_M).min(max_t);
         let e_l_sf_pad = (e_l / 32).div_ceil(4) * 4;
         let e_h_sf_pad = (e_h / 32).div_ceil(4) * 4;
         let idx_h = w.cfg.dsa.n_heads;
@@ -401,22 +396,16 @@ impl NemoChonkModel {
             attn_norm_out: drv.alloc(max_t * nh * v_dim * 2)?,
             proj_out: drv.alloc(max_t * h * 2)?,
             ffn_h: drv.alloc(max_t * w.cfg.hidden_dim * 2)?,
-            ffn_act: drv.alloc(max_t * w.cfg.hidden_dim * 2)?,
             router_logits: drv.alloc(max_t * e_cnt * 4)?,
             topk_w: drv.alloc(max_t * topk_e * 4)?,
             topk_ids: drv.alloc(max_t * topk_e * 4)?,
             latent_in: drv.alloc(max_t * e_l * 2)?,
-            moe_inter: drv.alloc(max_s * e_h * 2)?,
+            moe_inter: drv.alloc(moe_t2_cap * topk_e * e_h * 2)?,
             latent_out: drv.alloc(max_t * e_l * 2)?,
             routed_out: drv.alloc(max_t * h * 2)?,
             shared_out: drv.alloc(max_t * h * 2)?,
             mqa_qkv: drv.alloc(max_t * (w.cfg.n_heads + 2) * w.cfg.head_dim * 2)?,
             mqa_q: drv.alloc(max_t * w.cfg.n_heads * w.cfg.head_dim * 2)?,
-            mqa_k: drv.alloc(max_t * w.cfg.head_dim * 2)?,
-            mqa_v: drv.alloc(max_t * w.cfg.head_dim * 2)?,
-            mqa_lse: drv.alloc(max_t * w.cfg.n_heads * 4)?,
-            mqa_pout: drv.alloc(max_t * w.cfg.n_heads * 256 * 4)?,
-            mqa_plse: drv.alloc(max_t * w.cfg.n_heads * 4)?,
             kv_bf16_ws: drv.alloc(idx_topk * 512 * 2)?,
             idx_q_in: drv.alloc(max_t * h * 2)?,
             idx_q: drv.alloc(max_t * idx_h * idx_d * 2)?,
