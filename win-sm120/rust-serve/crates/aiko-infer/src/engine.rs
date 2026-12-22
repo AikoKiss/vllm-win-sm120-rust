@@ -332,6 +332,24 @@ fn is_screened_compatible(params: &SamplingParams) -> bool {
 }
 
 #[inline]
+fn requires_non_mtp_solo(sub: &WorkerSubmit) -> bool {
+    sub.prompt_logprobs_k.is_some()
+        || sub.top_logprobs_k > 0
+        || sub.allow_zero_max_tokens
+        || sub.params.has_penalties()
+}
+
+#[inline]
+fn non_mtp_blocks_needed(sub: &WorkerSubmit, max_kv_blocks: usize) -> usize {
+    let gen = if sub.allow_zero_max_tokens && sub.params.max_tokens == 0 {
+        0
+    } else {
+        sub.params.max_tokens
+    };
+    blocks_needed(sub.prompt_tokens.len().saturating_add(gen)).min(max_kv_blocks)
+}
+
+#[inline]
 fn blocks_needed(seq_len: usize) -> usize {
     seq_len.div_ceil(KV_BLOCK_SIZE).max(1)
 }
@@ -406,6 +424,18 @@ impl PoolState {
             out.push(pbi);
         }
         Some(out)
+    }
+
+    /// Evict any unpinned cached prefix blocks overlapping linear physical range `0..num_blocks`
+    /// before running `run_non_mtp_request` (which writes directly to linear KV slots `0..`).
+    fn invalidate_linear_prefix_range(&mut self, num_blocks: usize) {
+        let limit = num_blocks.min(self.num_kv_blocks);
+        for pb in 0..limit {
+            let pbi = pb as i32;
+            if self.prefix_cache.evict_specific_if_unpinned(pbi) {
+                self.free_kv_blocks.insert(pbi);
+            }
+        }
     }
 
     fn free_kv(&mut self, blocks: &[i32]) {
@@ -585,10 +615,14 @@ fn run_non_mtp_request(
     let mut filtered = if let Some(plp_k) = sub.prompt_logprobs_k {
         let plp_res = model.forward_prefill_with_prompt_logprobs(&sub.prompt_tokens, plp_k);
         model.clear_active_mm_embeds();
+        let plp_failed = plp_res.is_err();
         if let Some(tx) = sub.prompt_lp_tx {
             let _ = tx.send(plp_res);
         } else {
             plp_res?;
+        }
+        if plp_failed {
+            return Ok(());
         }
         if want_zero {
             let _ = sub.chunk_tx.send(Ok(GenerationChunk {
@@ -1245,6 +1279,24 @@ fn gpu_worker_loop(
             pending.push_back(sub);
         }
 
+        // Serialize solo-only requests (prompt_logprobs, top_logprobs, max_tokens=0, penalties)
+        // whenever `active` is idle, regardless of how many requests are queued in `pending`.
+        if active.is_empty() && pending.front().is_some_and(requires_non_mtp_solo) {
+            let sub = pending.pop_front().unwrap();
+            pools.invalidate_linear_prefix_range(non_mtp_blocks_needed(
+                &sub,
+                model.kv.num_kv_blocks,
+            ));
+            let tx_err = sub.chunk_tx.clone();
+            if let Err(e) =
+                run_non_mtp_request(&mut model, vision.as_deref(), &tok, vocab_size, sub)
+            {
+                let _ = tx_err.send(Err(e));
+            }
+            pools.reset_if_idle();
+            continue;
+        }
+
         // Fast solo BS=1 path (zero overhead, seamless promotion if a 2nd request arrives!)
         if active.is_empty() && pending.len() == 1 {
             let sub = pending.pop_front().unwrap();
@@ -1309,6 +1361,10 @@ fn gpu_worker_loop(
                 || sub.params.max_tokens <= 1
                 || !use_scr
             {
+                pools.invalidate_linear_prefix_range(non_mtp_blocks_needed(
+                    &sub,
+                    model.kv.num_kv_blocks,
+                ));
                 let tx_err = sub.chunk_tx.clone();
                 if let Err(e) =
                     run_non_mtp_request(&mut model, vision.as_deref(), &tok, vocab_size, sub)
@@ -1336,6 +1392,9 @@ fn gpu_worker_loop(
             let mut newly_admitted: Vec<WorkerSubmit> = Vec::new();
             let mut admit_tok_sum = 0usize;
             while active.len() + newly_admitted.len() < MAX_BATCH_SEQS && !pending.is_empty() {
+                if requires_non_mtp_solo(pending.front().unwrap()) {
+                    break; // Wait for `active` to drain, then run solo via `run_non_mtp_request`
+                }
                 let front_has_mm = !pending.front().unwrap().mm_images.is_empty();
                 let front_len = pending.front().unwrap().prompt_tokens.len();
                 let need_blks = blocks_needed(front_len + 8);
