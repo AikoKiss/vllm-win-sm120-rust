@@ -354,8 +354,12 @@ fn run_non_mtp_request(
     let mut rng = SplitMix64::new(params.seed.unwrap_or_else(fresh_request_seed));
     let mut dec = Utf8TokenDecoder::default();
 
+    let eff_max = params
+        .max_tokens
+        .min(model.kv.max_seq_len.saturating_sub(prompt_len))
+        .max(1);
     let mut filtered = model.forward_filtered(&sub.prompt_tokens, 0, inv_temp, min_p_cutoff)?;
-    for (step, pos) in (0..params.max_tokens).zip(prompt_len..) {
+    for (step, pos) in (0..eff_max).zip(prompt_len..) {
         let generated = step + 1;
         let (token_id, top_lp) = if sub.top_logprobs_k > 0 {
             let buf = logits_fallback.get_or_insert_with(|| vec![0.0_f32; vocab_size]);
@@ -397,7 +401,7 @@ fn run_non_mtp_request(
             break;
         }
         let piece = dec.push_token(tok, token_id, true);
-        let is_last = step + 1 == params.max_tokens;
+        let is_last = step + 1 == eff_max;
         let ok = sub
             .chunk_tx
             .send(Ok(GenerationChunk {
@@ -548,6 +552,7 @@ fn run_solo_bs1_or_promote(
     let mut total_drafted = 0usize;
     let mut total_accepted = 0usize;
     let mut total_steps = 0usize;
+    let mut sent_finish = false;
     let decode_t0 = Instant::now();
 
     while generated < params.max_tokens && !stopped {
@@ -567,6 +572,11 @@ fn run_solo_bs1_or_promote(
             telemetry
                 .num_requests_waiting
                 .store(pending.len() as u64, Ordering::Relaxed);
+            let mut params = sub.params;
+            params.max_tokens = params
+                .max_tokens
+                .min(model.kv.max_seq_len.saturating_sub(prompt_len))
+                .max(1);
             return Ok(Some(ActiveSeq {
                 prompt_len,
                 params,
@@ -643,6 +653,7 @@ fn run_solo_bs1_or_promote(
                     completion_tokens: generated,
                     top_logprobs: Vec::new(),
                 }));
+                sent_finish = true;
                 stopped = true;
                 break;
             }
@@ -659,11 +670,23 @@ fn run_solo_bs1_or_promote(
                     top_logprobs: Vec::new(),
                 }))
                 .is_ok();
-            if !keep || is_last {
+            if is_last || !keep {
+                sent_finish = true;
                 stopped = true;
                 break;
             }
         }
+    }
+    if !sent_finish {
+        let tail = dec.flush();
+        let _ = sub.chunk_tx.send(Ok(GenerationChunk {
+            text: tail,
+            token_id: None,
+            finish_reason: Some("length".into()),
+            prompt_tokens: prompt_len,
+            completion_tokens: generated,
+            top_logprobs: Vec::new(),
+        }));
     }
     if total_steps > 0 {
         let elapsed_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
@@ -936,11 +959,16 @@ fn gpu_worker_loop(
                         let prompt_len = sub.prompt_tokens.len();
                         let cur_hid_off = hid_off;
                         hid_off += prompt_len;
+                        let mut seq_params = sub.params;
+                        seq_params.max_tokens = seq_params
+                            .max_tokens
+                            .min(model.kv.max_seq_len.saturating_sub(prompt_len))
+                            .max(1);
                         let mut seq = ActiveSeq {
                             prompt_len,
-                            greedy: sub.params.temperature <= 0.0,
-                            screened_ok: is_screened_compatible(&sub.params),
-                            params: sub.params,
+                            greedy: seq_params.temperature <= 0.0,
+                            screened_ok: is_screened_compatible(&seq_params),
+                            params: seq_params,
                             req_seed: seeds[i],
                             rng: rng_iter.next().unwrap(),
                             dec: Utf8TokenDecoder::default(),
