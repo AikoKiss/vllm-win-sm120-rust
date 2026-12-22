@@ -13,8 +13,15 @@ pub const DEFAULT_BOS_ID: u32 = 1;
 pub const DEFAULT_EOS_ID: u32 = 2;
 pub const INST_START_ID: u32 = 3;
 pub const INST_END_ID: u32 = 4;
+pub const AVAILABLE_TOOLS_START_ID: u32 = 5;
+pub const AVAILABLE_TOOLS_END_ID: u32 = 6;
+pub const TOOL_RESULTS_START_ID: u32 = 7;
+pub const TOOL_RESULTS_END_ID: u32 = 8;
+pub const TOOL_CALLS_ID: u32 = 9;
 pub const SYSTEM_PROMPT_START_ID: u32 = 17;
 pub const SYSTEM_PROMPT_END_ID: u32 = 18;
+pub const ARGS_ID: u32 = 32;
+pub const CALL_ID_TOKEN: u32 = 33;
 pub const THINK_START_ID: u32 = 34;
 pub const THINK_END_ID: u32 = 35;
 pub const MODEL_SETTINGS_START_ID: u32 = 36;
@@ -48,10 +55,32 @@ struct TekkenSpecialEntry {
     token_str: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    pub reasoning_content: Option<String>,
+    pub tool_calls: Vec<ChatToolCall>,
+    pub tool_call_id: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
 }
 
 pub struct TekkenTokenizer {
@@ -235,15 +264,34 @@ impl TekkenTokenizer {
         reasoning_effort: Option<&str>,
         include_model_settings: bool,
     ) -> Vec<u32> {
+        self.format_chat_messages_with_tools(
+            messages,
+            None,
+            reasoning_effort,
+            include_model_settings,
+        )
+    }
+
+    /// Format Mistral v15 chat messages with optional `[AVAILABLE_TOOLS]`, reasoning traces,
+    /// `[TOOL_CALLS]..[ARGS]..`, and `[TOOL_RESULTS]`.
+    pub fn format_chat_messages_with_tools(
+        &self,
+        messages: &[ChatMessage],
+        tools_json: Option<&str>,
+        reasoning_effort: Option<&str>,
+        include_model_settings: bool,
+    ) -> Vec<u32> {
         let mut tokens = Vec::with_capacity(128);
         tokens.push(self.bos_id);
 
-        // Collect leading system prompt(s) first (Mistral v15 system-first rule).
+        // Collect leading system/developer prompt(s) first (Mistral v15 system-first rule).
         let mut sys_parts: Vec<&str> = Vec::new();
         let mut non_sys: Vec<&ChatMessage> = Vec::new();
         for m in messages {
-            if m.role == "system" {
-                sys_parts.push(m.content.as_str());
+            if m.role == "system" || m.role == "developer" {
+                if !m.content.is_empty() {
+                    sys_parts.push(m.content.as_str());
+                }
             } else {
                 non_sys.push(m);
             }
@@ -253,6 +301,15 @@ impl TekkenTokenizer {
             let merged = sys_parts.join("\n\n");
             tokens.extend(self.encode(&merged, false, false));
             tokens.push(SYSTEM_PROMPT_END_ID);
+        }
+
+        if let Some(tj) = tools_json {
+            let trimmed = tj.trim();
+            if !trimmed.is_empty() && trimmed != "[]" {
+                tokens.push(AVAILABLE_TOOLS_START_ID);
+                tokens.extend(self.encode(trimmed, false, false));
+                tokens.push(AVAILABLE_TOOLS_END_ID);
+            }
         }
 
         if include_model_settings {
@@ -271,8 +328,28 @@ impl TekkenTokenizer {
                     tokens.push(INST_END_ID);
                 }
                 "assistant" => {
-                    tokens.extend(self.encode(&m.content, false, false));
+                    if let Some(ref r) = m.reasoning_content {
+                        if !r.is_empty() {
+                            tokens.push(THINK_START_ID);
+                            tokens.extend(self.encode(r, false, false));
+                            tokens.push(THINK_END_ID);
+                        }
+                    }
+                    if !m.content.is_empty() {
+                        tokens.extend(self.encode(&m.content, false, false));
+                    }
+                    for tc in &m.tool_calls {
+                        tokens.push(TOOL_CALLS_ID);
+                        tokens.extend(self.encode(&tc.name, false, false));
+                        tokens.push(ARGS_ID);
+                        tokens.extend(self.encode(&tc.arguments, false, false));
+                    }
                     tokens.push(self.eos_id);
+                }
+                "tool" => {
+                    tokens.push(TOOL_RESULTS_START_ID);
+                    tokens.extend(self.encode(&m.content, false, false));
+                    tokens.push(TOOL_RESULTS_END_ID);
                 }
                 _ => {
                     tokens.push(INST_START_ID);
@@ -282,6 +359,215 @@ impl TekkenTokenizer {
             }
         }
         tokens
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MistralParsedEvent {
+    Reasoning(String),
+    Content(String),
+    ToolCallStart {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    ToolCallArgsDelta {
+        index: usize,
+        delta: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MistralParseState {
+    Content,
+    Reasoning,
+    ToolName,
+    ToolArgs,
+}
+
+/// Streaming token-ID parser for Mistral v15 `[THINK]`/`[/THINK]` reasoning and
+/// `[TOOL_CALLS]name[ARGS]{...}` (plus fallback `name{...}`) tool calls.
+pub struct MistralOutputParser {
+    state: MistralParseState,
+    dec: Utf8TokenDecoder,
+    cur_tool_name: String,
+    tool_count: usize,
+    active_tool_index: Option<usize>,
+    id_counter: u64,
+}
+
+impl Default for MistralOutputParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MistralOutputParser {
+    pub fn new() -> Self {
+        Self {
+            state: MistralParseState::Content,
+            dec: Utf8TokenDecoder::default(),
+            cur_tool_name: String::new(),
+            tool_count: 0,
+            active_tool_index: None,
+            id_counter: 0,
+        }
+    }
+
+    pub fn has_tool_calls(&self) -> bool {
+        self.tool_count > 0
+    }
+
+    fn gen_mistral_call_id(&mut self) -> String {
+        const ALPHANUM: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        self.id_counter = self.id_counter.wrapping_add(1);
+        let mut z = self
+            .id_counter
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(0xBF58_476D_1CE4_E5B9);
+        let mut id = String::with_capacity(9);
+        for _ in 0..9 {
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            let idx = ((z ^ (z >> 31)) as usize) % ALPHANUM.len();
+            id.push(ALPHANUM[idx] as char);
+        }
+        id
+    }
+
+    fn emit_flushed(&mut self, text: String, out: &mut Vec<MistralParsedEvent>) {
+        if text.is_empty() {
+            return;
+        }
+        match self.state {
+            MistralParseState::Content => out.push(MistralParsedEvent::Content(text)),
+            MistralParseState::Reasoning => out.push(MistralParsedEvent::Reasoning(text)),
+            MistralParseState::ToolName => self.cur_tool_name.push_str(&text),
+            MistralParseState::ToolArgs => {
+                if let Some(index) = self.active_tool_index {
+                    out.push(MistralParsedEvent::ToolCallArgsDelta { index, delta: text });
+                }
+            }
+        }
+    }
+
+    fn finalize_pending_tool_name(
+        &mut self,
+        default_empty_args: bool,
+        out: &mut Vec<MistralParsedEvent>,
+    ) {
+        let name = self.cur_tool_name.trim().to_string();
+        self.cur_tool_name.clear();
+        if !name.is_empty() {
+            let index = self.tool_count;
+            self.tool_count += 1;
+            self.active_tool_index = Some(index);
+            let id = self.gen_mistral_call_id();
+            out.push(MistralParsedEvent::ToolCallStart { index, id, name });
+            if default_empty_args {
+                out.push(MistralParsedEvent::ToolCallArgsDelta {
+                    index,
+                    delta: "{}".to_string(),
+                });
+            }
+        }
+    }
+
+    pub fn push_token(
+        &mut self,
+        tok: &TekkenTokenizer,
+        tid: u32,
+        out: &mut Vec<MistralParsedEvent>,
+    ) {
+        match tid {
+            THINK_START_ID => {
+                let flushed = self.dec.flush();
+                self.emit_flushed(flushed, out);
+                self.state = MistralParseState::Reasoning;
+                return;
+            }
+            THINK_END_ID => {
+                let flushed = self.dec.flush();
+                if self.state == MistralParseState::Reasoning {
+                    self.emit_flushed(flushed, out);
+                    self.state = MistralParseState::Content;
+                } else {
+                    self.emit_flushed(flushed, out);
+                }
+                return;
+            }
+            TOOL_CALLS_ID => {
+                let flushed = self.dec.flush();
+                self.emit_flushed(flushed, out);
+                if self.state == MistralParseState::ToolName {
+                    self.finalize_pending_tool_name(true, out);
+                }
+                self.cur_tool_name.clear();
+                self.state = MistralParseState::ToolName;
+                return;
+            }
+            ARGS_ID => {
+                if self.state == MistralParseState::ToolName {
+                    let flushed = self.dec.flush();
+                    self.cur_tool_name.push_str(&flushed);
+                    let name = self.cur_tool_name.trim().to_string();
+                    self.cur_tool_name.clear();
+                    let index = self.tool_count;
+                    self.tool_count += 1;
+                    self.active_tool_index = Some(index);
+                    let id = self.gen_mistral_call_id();
+                    out.push(MistralParsedEvent::ToolCallStart { index, id, name });
+                    self.state = MistralParseState::ToolArgs;
+                }
+                return;
+            }
+            _ => {}
+        }
+        if (tid as usize) < tok.num_special_tokens {
+            return;
+        }
+        let piece = self.dec.push_token(tok, tid, true);
+        if piece.is_empty() {
+            return;
+        }
+        match self.state {
+            MistralParseState::Reasoning => out.push(MistralParsedEvent::Reasoning(piece)),
+            MistralParseState::Content => out.push(MistralParsedEvent::Content(piece)),
+            MistralParseState::ToolName => {
+                self.cur_tool_name.push_str(&piece);
+                if let Some(brace_pos) = self.cur_tool_name.find('{') {
+                    let name = self.cur_tool_name[..brace_pos].trim().to_string();
+                    let args_start = self.cur_tool_name[brace_pos..].to_string();
+                    self.cur_tool_name.clear();
+                    let index = self.tool_count;
+                    self.tool_count += 1;
+                    self.active_tool_index = Some(index);
+                    let id = self.gen_mistral_call_id();
+                    out.push(MistralParsedEvent::ToolCallStart { index, id, name });
+                    out.push(MistralParsedEvent::ToolCallArgsDelta {
+                        index,
+                        delta: args_start,
+                    });
+                    self.state = MistralParseState::ToolArgs;
+                }
+            }
+            MistralParseState::ToolArgs => {
+                if let Some(index) = self.active_tool_index {
+                    out.push(MistralParsedEvent::ToolCallArgsDelta {
+                        index,
+                        delta: piece,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn finish(&mut self, out: &mut Vec<MistralParsedEvent>) {
+        let flushed = self.dec.flush();
+        self.emit_flushed(flushed, out);
+        if self.state == MistralParseState::ToolName {
+            self.finalize_pending_tool_name(true, out);
+        }
     }
 }
 
@@ -416,13 +702,160 @@ mod tests {
             let msgs: Vec<ChatMessage> = cc
                 .messages
                 .iter()
-                .map(|m| ChatMessage {
-                    role: m.role.clone(),
-                    content: m.content.clone(),
-                })
+                .map(|m| ChatMessage::new(m.role.clone(), m.content.clone()))
                 .collect();
             let got = tok.format_chat_messages(&msgs, Some("high"), true);
             assert_eq!(got, cc.tokens, "chat case {i} mismatch");
         }
+    }
+
+    #[test]
+    fn test_mistral_output_parser_thinking_and_tools() {
+        let model_path = r"D:\Serving\Mistral 5 Nano\NemoChonk-Nano-95B-A7B-Preview\tekken.json";
+        if !Path::new(model_path).exists() {
+            return;
+        }
+        let tok = TekkenTokenizer::from_file(model_path).expect("load tekken.json");
+
+        // 1. [THINK]reason[/THINK]answer with duplicate THINK_START, stray THINK_END, and emoji
+        let mut seq = vec![THINK_START_ID, THINK_START_ID];
+        seq.extend(tok.encode("Plan carefully 💡", false, false));
+        seq.push(THINK_END_ID);
+        seq.push(THINK_END_ID);
+        seq.extend(tok.encode("Final answer.", false, false));
+
+        let mut p = MistralOutputParser::new();
+        let mut ev = Vec::new();
+        for tid in seq {
+            p.push_token(&tok, tid, &mut ev);
+        }
+        p.finish(&mut ev);
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for e in ev {
+            match e {
+                MistralParsedEvent::Reasoning(s) => reasoning.push_str(&s),
+                MistralParsedEvent::Content(s) => content.push_str(&s),
+                _ => panic!("unexpected tool event"),
+            }
+        }
+        assert_eq!(reasoning, "Plan carefully 💡");
+        assert_eq!(content, "Final answer.");
+        assert!(!p.has_tool_calls());
+
+        // 2. [THINK]reason[TOOL_CALLS]get_weather[ARGS]{"city":"Paris"} + parallel second call
+        let mut seq2 = vec![THINK_START_ID];
+        seq2.extend(tok.encode("Need weather.", false, false));
+        seq2.push(TOOL_CALLS_ID);
+        seq2.extend(tok.encode("get_weather", false, false));
+        seq2.push(ARGS_ID);
+        seq2.extend(tok.encode(r#"{"city": "Paris"}"#, false, false));
+        seq2.push(TOOL_CALLS_ID);
+        seq2.extend(tok.encode("get_time", false, false));
+        seq2.push(ARGS_ID);
+        seq2.extend(tok.encode(r#"{"tz": "UTC"}"#, false, false));
+
+        let mut p2 = MistralOutputParser::new();
+        let mut ev2 = Vec::new();
+        for tid in seq2 {
+            p2.push_token(&tok, tid, &mut ev2);
+        }
+        p2.finish(&mut ev2);
+        assert!(p2.has_tool_calls());
+        let mut r2 = String::new();
+        let mut calls: Vec<(usize, String, String, String)> = Vec::new();
+        for e in ev2 {
+            match e {
+                MistralParsedEvent::Reasoning(s) => r2.push_str(&s),
+                MistralParsedEvent::ToolCallStart { index, id, name } => {
+                    assert_eq!(id.len(), 9);
+                    assert!(id.chars().all(|c| c.is_ascii_alphanumeric()));
+                    calls.push((index, id, name, String::new()));
+                }
+                MistralParsedEvent::ToolCallArgsDelta { index, delta } => {
+                    calls[index].3.push_str(&delta);
+                }
+                MistralParsedEvent::Content(s) => panic!("unexpected content: {s}"),
+            }
+        }
+        assert_eq!(r2, "Need weather.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].2, "get_weather");
+        assert_eq!(calls[0].3, r#"{"city": "Paris"}"#);
+        assert_eq!(calls[1].2, "get_time");
+        assert_eq!(calls[1].3, r#"{"tz": "UTC"}"#);
+
+        // 3. Fallback name{args} without [ARGS]
+        let mut seq3 = vec![TOOL_CALLS_ID];
+        seq3.extend(tok.encode(r#"ping{"ok":true}"#, false, false));
+        let mut p3 = MistralOutputParser::new();
+        let mut ev3 = Vec::new();
+        for tid in seq3 {
+            p3.push_token(&tok, tid, &mut ev3);
+        }
+        p3.finish(&mut ev3);
+        assert!(p3.has_tool_calls());
+        let mut name3 = String::new();
+        let mut args3 = String::new();
+        for e in ev3 {
+            match e {
+                MistralParsedEvent::ToolCallStart { name, .. } => name3 = name,
+                MistralParsedEvent::ToolCallArgsDelta { delta, .. } => args3.push_str(&delta),
+                _ => {}
+            }
+        }
+        assert_eq!(name3, "ping");
+        assert_eq!(args3, r#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn test_format_chat_messages_with_tools_layout() {
+        let model_path = r"D:\Serving\Mistral 5 Nano\NemoChonk-Nano-95B-A7B-Preview\tekken.json";
+        if !Path::new(model_path).exists() {
+            return;
+        }
+        let tok = TekkenTokenizer::from_file(model_path).expect("load tekken.json");
+        let tools = r#"[{"type": "function", "function": {"name": "get_weather"}}]"#;
+        let mut asst = ChatMessage::new("assistant", "Checking...");
+        asst.reasoning_content = Some("Need weather.".into());
+        asst.tool_calls.push(ChatToolCall {
+            id: "abc123456".into(),
+            name: "get_weather".into(),
+            arguments: r#"{"city": "Paris"}"#.into(),
+        });
+        let mut tool_msg = ChatMessage::new("tool", r#"{"temp": 20}"#);
+        tool_msg.tool_call_id = Some("abc123456".into());
+        let msgs = vec![
+            ChatMessage::new("system", "You are helpful."),
+            ChatMessage::new("user", "Check weather in Paris"),
+            asst,
+            tool_msg,
+        ];
+        let ids = tok.format_chat_messages_with_tools(&msgs, Some(tools), Some("high"), true);
+        assert_eq!(ids[0], tok.bos_id);
+        assert_eq!(ids[1], SYSTEM_PROMPT_START_ID);
+        assert!(ids.contains(&SYSTEM_PROMPT_END_ID));
+        assert!(ids.contains(&AVAILABLE_TOOLS_START_ID));
+        assert!(ids.contains(&AVAILABLE_TOOLS_END_ID));
+        assert!(ids.contains(&MODEL_SETTINGS_START_ID));
+        assert!(ids.contains(&MODEL_SETTINGS_END_ID));
+        assert!(ids.contains(&INST_START_ID));
+        assert!(ids.contains(&INST_END_ID));
+        assert!(ids.contains(&THINK_START_ID));
+        assert!(ids.contains(&THINK_END_ID));
+        assert!(ids.contains(&TOOL_CALLS_ID));
+        assert!(ids.contains(&ARGS_ID));
+        assert!(ids.contains(&TOOL_RESULTS_START_ID));
+        assert_eq!(*ids.last().unwrap(), TOOL_RESULTS_END_ID);
+        // Verify ordering: SYSTEM < TOOLS < MODEL_SETTINGS < INST < THINK < TOOL_CALLS < ARGS < EOS < TOOL_RESULTS
+        let pos = |t: u32| ids.iter().position(|&x| x == t).unwrap();
+        assert!(pos(SYSTEM_PROMPT_END_ID) < pos(AVAILABLE_TOOLS_START_ID));
+        assert!(pos(AVAILABLE_TOOLS_END_ID) < pos(MODEL_SETTINGS_START_ID));
+        assert!(pos(MODEL_SETTINGS_END_ID) < pos(INST_START_ID));
+        assert!(pos(INST_END_ID) < pos(THINK_START_ID));
+        assert!(pos(THINK_END_ID) < pos(TOOL_CALLS_ID));
+        assert!(pos(TOOL_CALLS_ID) < pos(ARGS_ID));
+        assert!(pos(ARGS_ID) < pos(tok.eos_id));
+        assert!(pos(tok.eos_id) < pos(TOOL_RESULTS_START_ID));
     }
 }

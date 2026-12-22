@@ -11,7 +11,9 @@ mod dashboard;
 mod telemetry;
 
 use aiko_engine_core::sampler::SamplingParams;
-use aiko_engine_core::tekken::ChatMessage;
+use aiko_engine_core::tekken::{
+    ChatMessage, ChatToolCall, MistralOutputParser, MistralParsedEvent,
+};
 use aiko_infer::AikoNativeEngine;
 use bytes::Bytes;
 use dashboard::{parse_prometheus_bench_metrics, AikoDashboard};
@@ -242,6 +244,98 @@ fn format_native_sse_chunk(
     }
     s.push_str("}]}\n\n");
     s
+}
+
+fn format_native_chat_delta_sse(rid: &str, model_id: &str, field: &str, text: &str) -> String {
+    let mut s = String::with_capacity(192 + rid.len() + model_id.len() + field.len() + text.len());
+    s.push_str("data: {\"id\":\"");
+    push_json_escaped(&mut s, rid);
+    s.push_str("\",\"object\":\"chat.completion.chunk\",\"model\":\"");
+    push_json_escaped(&mut s, model_id);
+    s.push_str("\",\"choices\":[{\"index\":0,\"delta\":{\"");
+    s.push_str(field);
+    s.push_str("\":\"");
+    push_json_escaped(&mut s, text);
+    s.push_str("\"},\"finish_reason\":null}]}\n\n");
+    s
+}
+
+fn format_native_chat_tool_start_sse(
+    rid: &str,
+    model_id: &str,
+    index: usize,
+    id: &str,
+    name: &str,
+) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(256 + rid.len() + model_id.len() + id.len() + name.len());
+    s.push_str("data: {\"id\":\"");
+    push_json_escaped(&mut s, rid);
+    s.push_str("\",\"object\":\"chat.completion.chunk\",\"model\":\"");
+    push_json_escaped(&mut s, model_id);
+    let _ = write!(
+        s,
+        "\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"id\":\""
+    );
+    push_json_escaped(&mut s, id);
+    s.push_str("\",\"type\":\"function\",\"function\":{\"name\":\"");
+    push_json_escaped(&mut s, name);
+    s.push_str("\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n");
+    s
+}
+
+fn format_native_chat_tool_args_sse(
+    rid: &str,
+    model_id: &str,
+    index: usize,
+    args_delta: &str,
+) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(224 + rid.len() + model_id.len() + args_delta.len());
+    s.push_str("data: {\"id\":\"");
+    push_json_escaped(&mut s, rid);
+    s.push_str("\",\"object\":\"chat.completion.chunk\",\"model\":\"");
+    push_json_escaped(&mut s, model_id);
+    let _ = write!(s, "\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"function\":{{\"arguments\":\"");
+    push_json_escaped(&mut s, args_delta);
+    s.push_str("\"}}]},\"finish_reason\":null}]}\n\n");
+    s
+}
+
+fn format_native_chat_finish_sse(rid: &str, model_id: &str, finish_reason: &str) -> String {
+    let mut s = String::with_capacity(192 + rid.len() + model_id.len() + finish_reason.len());
+    s.push_str("data: {\"id\":\"");
+    push_json_escaped(&mut s, rid);
+    s.push_str("\",\"object\":\"chat.completion.chunk\",\"model\":\"");
+    push_json_escaped(&mut s, model_id);
+    s.push_str("\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"");
+    push_json_escaped(&mut s, finish_reason);
+    s.push_str("\"}]}\n\n");
+    s
+}
+
+fn extract_openai_content_text(v: Option<&serde_json::Value>) -> String {
+    match v {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = String::new();
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    out.push_str(s);
+                } else if item
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .is_none_or(|t| t == "text")
+                {
+                    if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
+                        out.push_str(t);
+                    }
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
 }
 
 fn format_native_sse_usage(
@@ -752,11 +846,18 @@ vllm:dynamic_mtp_k {}\n",
             let reasoning_effort = req_json
                 .get("reasoning_effort")
                 .and_then(|x| x.as_str())
+                .or_else(|| {
+                    req_json
+                        .get("reasoning")
+                        .and_then(|o| o.get("effort"))
+                        .and_then(|x| x.as_str())
+                })
                 .map(|s| s.to_string());
-            let max_tokens = req_json
-                .get("max_tokens")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(256) as usize;
+            let tools_json = req_json
+                .get("tools")
+                .and_then(|v| v.as_array())
+                .filter(|a| !a.is_empty())
+                .map(|a| serde_json::to_string(a).unwrap_or_default());
             let temperature = req_json
                 .get("temperature")
                 .and_then(|x| x.as_f64())
@@ -775,6 +876,93 @@ vllm:dynamic_mtp_k {}\n",
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0)
                 .min(20) as usize;
+            let prompt_tokens = if is_chat {
+                let msgs: Vec<ChatMessage> = req_json
+                    .get("messages")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|m| {
+                                let role = m
+                                    .get("role")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("user")
+                                    .to_string();
+                                let content = extract_openai_content_text(m.get("content"));
+                                let reasoning_content = m
+                                    .get("reasoning_content")
+                                    .or_else(|| m.get("reasoning"))
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| s.to_string());
+                                let tool_call_id = m
+                                    .get("tool_call_id")
+                                    .and_then(|x| x.as_str())
+                                    .map(|s| s.to_string());
+                                let tool_calls = m
+                                    .get("tool_calls")
+                                    .and_then(|v| v.as_array())
+                                    .map(|tcs| {
+                                        tcs.iter()
+                                            .filter_map(|tc| {
+                                                let func = tc.get("function")?;
+                                                let name = func
+                                                    .get("name")
+                                                    .and_then(|x| x.as_str())?
+                                                    .to_string();
+                                                let arguments = match func.get("arguments") {
+                                                    Some(serde_json::Value::String(s)) => s.clone(),
+                                                    Some(other) => other.to_string(),
+                                                    None => "{}".to_string(),
+                                                };
+                                                let id = tc
+                                                    .get("id")
+                                                    .and_then(|x| x.as_str())
+                                                    .unwrap_or("")
+                                                    .to_string();
+                                                Some(ChatToolCall {
+                                                    id,
+                                                    name,
+                                                    arguments,
+                                                })
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                ChatMessage {
+                                    role,
+                                    content,
+                                    reasoning_content,
+                                    tool_calls,
+                                    tool_call_id,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                eng.encode_chat_full(
+                    &msgs,
+                    tools_json.as_deref(),
+                    reasoning_effort.as_deref(),
+                    enable_thinking,
+                )
+            } else {
+                let p = req_json
+                    .get("prompt")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                eng.tokenizer.encode(p, true, false)
+            };
+            let max_tokens = req_json
+                .get("max_tokens")
+                .or_else(|| req_json.get("max_completion_tokens"))
+                .and_then(|x| x.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or_else(|| {
+                    eng.max_seq_len
+                        .saturating_sub(prompt_tokens.len())
+                        .clamp(1, 16384)
+                });
             let sp = SamplingParams {
                 temperature,
                 top_p,
@@ -783,35 +971,6 @@ vllm:dynamic_mtp_k {}\n",
                 max_tokens,
                 seed,
                 stop: Vec::new(),
-            };
-            let prompt_tokens = if is_chat {
-                let msgs: Vec<ChatMessage> = req_json
-                    .get("messages")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|m| ChatMessage {
-                                role: m
-                                    .get("role")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("user")
-                                    .to_string(),
-                                content: m
-                                    .get("content")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                eng.encode_chat_opts(&msgs, reasoning_effort.as_deref(), enable_thinking)
-            } else {
-                let p = req_json
-                    .get("prompt")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("");
-                eng.tokenizer.encode(p, true, false)
             };
             let model_id = eng.model_name.clone();
             let eng_c = Arc::clone(eng);
@@ -823,46 +982,188 @@ vllm:dynamic_mtp_k {}\n",
                 let model_id_cb = model_id.clone();
                 let rid_cb = rid_c.clone();
                 let dash_cb = Arc::clone(&dash_c);
-                let cb: aiko_infer::engine::StreamCallback = Arc::new(move |item| match item {
-                    Ok(chunk) => {
-                        let line = format_native_sse_chunk(
-                            &rid_cb,
-                            &model_id_cb,
-                            is_chat,
-                            &chunk.text,
-                            chunk.finish_reason.as_deref(),
-                        );
-                        dash_cb.record_native_token(
-                            &rid_cb,
-                            &chunk.text,
-                            chunk.prompt_tokens,
-                            chunk.completion_tokens,
-                        );
-                        let alive = tx.send(Ok(Frame::data(Bytes::from(line)))).is_ok();
-                        if chunk.finish_reason.is_some() {
-                            if include_usage && alive {
-                                let usage_line = format_native_sse_usage(
+                let cb: aiko_infer::engine::StreamCallback = if is_chat {
+                    let parser = std::sync::Mutex::new(MistralOutputParser::new());
+                    let tok_cb = Arc::clone(&eng_c.tokenizer);
+                    Arc::new(move |item| match item {
+                        Ok(chunk) => {
+                            let mut alive = true;
+                            let mut has_tools = false;
+                            let mut events = Vec::with_capacity(4);
+                            if let Ok(mut p) = parser.lock() {
+                                if let Some(tid) = chunk.token_id {
+                                    p.push_token(&tok_cb, tid, &mut events);
+                                }
+                                if chunk.finish_reason.is_some() {
+                                    p.finish(&mut events);
+                                }
+                                has_tools = p.has_tool_calls();
+                            }
+                            let mut emitted_dash = false;
+                            for ev in events {
+                                match ev {
+                                    MistralParsedEvent::Reasoning(txt) => {
+                                        emitted_dash = true;
+                                        dash_cb.record_native_token(
+                                            &rid_cb,
+                                            "",
+                                            &txt,
+                                            chunk.prompt_tokens,
+                                            chunk.completion_tokens,
+                                        );
+                                        let line = format_native_chat_delta_sse(
+                                            &rid_cb,
+                                            &model_id_cb,
+                                            "reasoning_content",
+                                            &txt,
+                                        );
+                                        if tx.send(Ok(Frame::data(Bytes::from(line)))).is_err() {
+                                            alive = false;
+                                        }
+                                    }
+                                    MistralParsedEvent::Content(txt) => {
+                                        emitted_dash = true;
+                                        dash_cb.record_native_token(
+                                            &rid_cb,
+                                            &txt,
+                                            "",
+                                            chunk.prompt_tokens,
+                                            chunk.completion_tokens,
+                                        );
+                                        let line = format_native_chat_delta_sse(
+                                            &rid_cb,
+                                            &model_id_cb,
+                                            "content",
+                                            &txt,
+                                        );
+                                        if tx.send(Ok(Frame::data(Bytes::from(line)))).is_err() {
+                                            alive = false;
+                                        }
+                                    }
+                                    MistralParsedEvent::ToolCallStart { index, id, name } => {
+                                        emitted_dash = true;
+                                        dash_cb.record_native_token(
+                                            &rid_cb,
+                                            "",
+                                            "",
+                                            chunk.prompt_tokens,
+                                            chunk.completion_tokens,
+                                        );
+                                        let line = format_native_chat_tool_start_sse(
+                                            &rid_cb,
+                                            &model_id_cb,
+                                            index,
+                                            &id,
+                                            &name,
+                                        );
+                                        if tx.send(Ok(Frame::data(Bytes::from(line)))).is_err() {
+                                            alive = false;
+                                        }
+                                    }
+                                    MistralParsedEvent::ToolCallArgsDelta { index, delta } => {
+                                        let line = format_native_chat_tool_args_sse(
+                                            &rid_cb,
+                                            &model_id_cb,
+                                            index,
+                                            &delta,
+                                        );
+                                        if tx.send(Ok(Frame::data(Bytes::from(line)))).is_err() {
+                                            alive = false;
+                                        }
+                                    }
+                                }
+                            }
+                            if !emitted_dash {
+                                dash_cb.record_native_token(
                                     &rid_cb,
-                                    &model_id_cb,
-                                    is_chat,
+                                    "",
+                                    "",
                                     chunk.prompt_tokens,
                                     chunk.completion_tokens,
                                 );
-                                let _ = tx.send(Ok(Frame::data(Bytes::from(usage_line))));
                             }
+                            if let Some(fr) = chunk.finish_reason.as_deref() {
+                                let final_fr = if fr == "stop" && has_tools {
+                                    "tool_calls"
+                                } else {
+                                    fr
+                                };
+                                if alive {
+                                    let fline = format_native_chat_finish_sse(
+                                        &rid_cb,
+                                        &model_id_cb,
+                                        final_fr,
+                                    );
+                                    let _ = tx.send(Ok(Frame::data(Bytes::from(fline))));
+                                }
+                                if include_usage && alive {
+                                    let usage_line = format_native_sse_usage(
+                                        &rid_cb,
+                                        &model_id_cb,
+                                        true,
+                                        chunk.prompt_tokens,
+                                        chunk.completion_tokens,
+                                    );
+                                    let _ = tx.send(Ok(Frame::data(Bytes::from(usage_line))));
+                                }
+                                let _ = tx
+                                    .send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
+                                dash_cb.finish_request(&rid_cb, 200, None);
+                                return false;
+                            }
+                            alive
+                        }
+                        Err(e) => {
                             let _ =
                                 tx.send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
-                            dash_cb.finish_request(&rid_cb, 200, None);
-                            return false;
+                            dash_cb.finish_request(&rid_cb, 500, Some(e));
+                            false
                         }
-                        alive
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
-                        dash_cb.finish_request(&rid_cb, 500, Some(e));
-                        false
-                    }
-                });
+                    })
+                } else {
+                    Arc::new(move |item| match item {
+                        Ok(chunk) => {
+                            let line = format_native_sse_chunk(
+                                &rid_cb,
+                                &model_id_cb,
+                                false,
+                                &chunk.text,
+                                chunk.finish_reason.as_deref(),
+                            );
+                            dash_cb.record_native_token(
+                                &rid_cb,
+                                &chunk.text,
+                                "",
+                                chunk.prompt_tokens,
+                                chunk.completion_tokens,
+                            );
+                            let alive = tx.send(Ok(Frame::data(Bytes::from(line)))).is_ok();
+                            if chunk.finish_reason.is_some() {
+                                if include_usage && alive {
+                                    let usage_line = format_native_sse_usage(
+                                        &rid_cb,
+                                        &model_id_cb,
+                                        false,
+                                        chunk.prompt_tokens,
+                                        chunk.completion_tokens,
+                                    );
+                                    let _ = tx.send(Ok(Frame::data(Bytes::from(usage_line))));
+                                }
+                                let _ = tx
+                                    .send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
+                                dash_cb.finish_request(&rid_cb, 200, None);
+                                return false;
+                            }
+                            alive
+                        }
+                        Err(e) => {
+                            let _ =
+                                tx.send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
+                            dash_cb.finish_request(&rid_cb, 500, Some(e));
+                            false
+                        }
+                    })
+                };
                 if let Err(e) = eng_c.submit_stream_cb(prompt_tokens, &sp, 0, cb) {
                     dash_c.finish_request(&rid_c, 500, Some(e.clone()));
                     return Ok(full_json(
@@ -872,55 +1173,161 @@ vllm:dynamic_mtp_k {}\n",
                 }
                 return Ok(sse_unbounded_stream_resp(rx));
             }
+            if is_chat {
+                let tok_ns = Arc::clone(&eng_c.tokenizer);
+                let out = tokio::task::spawn_blocking(move || {
+                    let mut parser = MistralOutputParser::new();
+                    let mut reasoning = String::new();
+                    let mut content = String::new();
+                    let mut tool_calls: Vec<ChatToolCall> = Vec::new();
+                    let mut events = Vec::new();
+                    let res = eng_c.generate_text_with_logprobs(
+                        prompt_tokens,
+                        &sp,
+                        logprobs_k,
+                        |chunk| {
+                            events.clear();
+                            if let Some(tid) = chunk.token_id {
+                                parser.push_token(&tok_ns, tid, &mut events);
+                            }
+                            if chunk.finish_reason.is_some() {
+                                parser.finish(&mut events);
+                            }
+                            for ev in events.drain(..) {
+                                match ev {
+                                    MistralParsedEvent::Reasoning(s) => reasoning.push_str(&s),
+                                    MistralParsedEvent::Content(s) => content.push_str(&s),
+                                    MistralParsedEvent::ToolCallStart { index, id, name } => {
+                                        while tool_calls.len() <= index {
+                                            tool_calls.push(ChatToolCall {
+                                                id: String::new(),
+                                                name: String::new(),
+                                                arguments: String::new(),
+                                            });
+                                        }
+                                        tool_calls[index].id = id;
+                                        tool_calls[index].name = name;
+                                    }
+                                    MistralParsedEvent::ToolCallArgsDelta { index, delta } => {
+                                        if let Some(tc) = tool_calls.get_mut(index) {
+                                            tc.arguments.push_str(&delta);
+                                        }
+                                    }
+                                }
+                            }
+                            true
+                        },
+                    );
+                    res.map(|(_, pt, ct, _)| (reasoning, content, tool_calls, pt, ct))
+                })
+                .await;
+                return match out {
+                    Ok(Ok((reasoning, content, tool_calls, pt, ct))) => {
+                        state
+                            .dash
+                            .record_native_token(&rid, &content, &reasoning, pt, ct);
+                        state.dash.finish_request(&rid, 200, None);
+                        let has_tools = !tool_calls.is_empty();
+                        let finish_reason = if ct >= max_tokens {
+                            "length"
+                        } else if has_tools {
+                            "tool_calls"
+                        } else {
+                            "stop"
+                        };
+                        let mut msg_obj = serde_json::Map::new();
+                        msg_obj.insert("role".into(), serde_json::json!("assistant"));
+                        if content.is_empty() && has_tools {
+                            msg_obj.insert("content".into(), serde_json::Value::Null);
+                        } else {
+                            msg_obj.insert("content".into(), serde_json::json!(content));
+                        }
+                        if !reasoning.is_empty() {
+                            msg_obj
+                                .insert("reasoning_content".into(), serde_json::json!(reasoning));
+                        }
+                        if has_tools {
+                            let tc_json: Vec<serde_json::Value> = tool_calls
+                                .into_iter()
+                                .map(|tc| {
+                                    serde_json::json!({
+                                        "id": tc.id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": tc.name,
+                                            "arguments": tc.arguments,
+                                        }
+                                    })
+                                })
+                                .collect();
+                            msg_obj.insert("tool_calls".into(), serde_json::Value::Array(tc_json));
+                        }
+                        let resp_json = serde_json::json!({
+                            "id": rid,
+                            "object": "chat.completion",
+                            "model": model_id,
+                            "choices": [{
+                                "index": 0,
+                                "message": serde_json::Value::Object(msg_obj),
+                                "finish_reason": finish_reason,
+                            }],
+                            "usage": { "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct }
+                        });
+                        Ok(full_json(StatusCode::OK, resp_json.to_string()))
+                    }
+                    Ok(Err(e)) => {
+                        state.dash.finish_request(&rid, 500, Some(e.clone()));
+                        Ok(full_json(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            serde_json::json!({"error": {"message": e}}).to_string(),
+                        ))
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        state.dash.finish_request(&rid, 500, Some(msg.clone()));
+                        Ok(full_json(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            serde_json::json!({"error": {"message": msg}}).to_string(),
+                        ))
+                    }
+                };
+            }
             let out = tokio::task::spawn_blocking(move || {
                 eng_c.generate_text_with_logprobs(prompt_tokens, &sp, logprobs_k, |_| true)
             })
             .await;
             return match out {
                 Ok(Ok((text, pt, ct, top_lps))) => {
+                    state.dash.record_native_token(&rid, &text, "", pt, ct);
                     state.dash.finish_request(&rid, 200, None);
                     let finish_reason = if ct >= max_tokens { "length" } else { "stop" };
-                    let resp_json = if is_chat {
-                        serde_json::json!({
-                            "id": rid,
-                            "object": "chat.completion",
-                            "model": model_id,
-                            "choices": [{
-                                "index": 0,
-                                "message": { "role": "assistant", "content": text },
-                                "finish_reason": finish_reason,
-                            }],
-                            "usage": { "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct }
-                        })
+                    let lp_json = if logprobs_k > 0 {
+                        let arr: Vec<serde_json::Value> = top_lps
+                            .into_iter()
+                            .map(|step| {
+                                let mut m = serde_json::Map::new();
+                                for (tok, lp) in step {
+                                    m.insert(tok, serde_json::json!(lp));
+                                }
+                                serde_json::Value::Object(m)
+                            })
+                            .collect();
+                        serde_json::json!({ "top_logprobs": arr })
                     } else {
-                        let lp_json = if logprobs_k > 0 {
-                            let arr: Vec<serde_json::Value> = top_lps
-                                .into_iter()
-                                .map(|step| {
-                                    let mut m = serde_json::Map::new();
-                                    for (tok, lp) in step {
-                                        m.insert(tok, serde_json::json!(lp));
-                                    }
-                                    serde_json::Value::Object(m)
-                                })
-                                .collect();
-                            serde_json::json!({ "top_logprobs": arr })
-                        } else {
-                            serde_json::Value::Null
-                        };
-                        serde_json::json!({
-                            "id": rid,
-                            "object": "text_completion",
-                            "model": model_id,
-                            "choices": [{
-                                "index": 0,
-                                "text": text,
-                                "logprobs": lp_json,
-                                "finish_reason": finish_reason,
-                            }],
-                            "usage": { "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct }
-                        })
+                        serde_json::Value::Null
                     };
+                    let resp_json = serde_json::json!({
+                        "id": rid,
+                        "object": "text_completion",
+                        "model": model_id,
+                        "choices": [{
+                            "index": 0,
+                            "text": text,
+                            "logprobs": lp_json,
+                            "finish_reason": finish_reason,
+                        }],
+                        "usage": { "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct }
+                    });
                     Ok(full_json(StatusCode::OK, resp_json.to_string()))
                 }
                 Ok(Err(e)) => {

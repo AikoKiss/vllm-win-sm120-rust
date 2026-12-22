@@ -37,6 +37,7 @@ fn fresh_request_seed() -> u64 {
 #[derive(Debug, Clone)]
 pub struct GenerationChunk {
     pub text: String,
+    pub token_id: Option<u32>,
     pub finish_reason: Option<String>,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
@@ -142,6 +143,7 @@ pub struct AikoNativeEngine {
     pub tokenizer: Arc<TekkenTokenizer>,
     pub model_name: String,
     pub vocab_size: usize,
+    pub max_seq_len: usize,
     pub disable_mtp: bool,
     pub telemetry: Arc<EngineTelemetry>,
     req_tx: mpsc::Sender<WorkerSubmit>,
@@ -290,6 +292,7 @@ fn emit_tokens(tok: &TekkenTokenizer, seq: &mut ActiveSeq, emitted: &[u32]) -> (
             let tail = seq.dec.flush();
             let _ = seq.chunk_tx.send(Ok(GenerationChunk {
                 text: tail,
+                token_id: None,
                 finish_reason: Some("stop".into()),
                 prompt_tokens: seq.prompt_len,
                 completion_tokens: seq.generated,
@@ -304,6 +307,7 @@ fn emit_tokens(tok: &TekkenTokenizer, seq: &mut ActiveSeq, emitted: &[u32]) -> (
             .chunk_tx
             .send(Ok(GenerationChunk {
                 text: piece,
+                token_id: Some(tid),
                 finish_reason: if is_last { Some("length".into()) } else { None },
                 prompt_tokens: seq.prompt_len,
                 completion_tokens: seq.generated,
@@ -384,6 +388,7 @@ fn run_non_mtp_request(
             let tail = dec.flush();
             let _ = sub.chunk_tx.send(Ok(GenerationChunk {
                 text: tail,
+                token_id: None,
                 finish_reason: Some("stop".into()),
                 prompt_tokens: prompt_len,
                 completion_tokens: generated,
@@ -397,6 +402,7 @@ fn run_non_mtp_request(
             .chunk_tx
             .send(Ok(GenerationChunk {
                 text: piece,
+                token_id: Some(token_id),
                 finish_reason: if is_last { Some("length".into()) } else { None },
                 prompt_tokens: prompt_len,
                 completion_tokens: generated,
@@ -496,6 +502,7 @@ fn run_solo_bs1_or_promote(
         let tail = dec.flush();
         let _ = sub.chunk_tx.send(Ok(GenerationChunk {
             text: tail,
+            token_id: None,
             finish_reason: Some("stop".into()),
             prompt_tokens: prompt_len,
             completion_tokens: generated,
@@ -512,6 +519,7 @@ fn run_solo_bs1_or_promote(
         .chunk_tx
         .send(Ok(GenerationChunk {
             text: piece,
+            token_id: Some(last_tok),
             finish_reason: None,
             prompt_tokens: prompt_len,
             completion_tokens: generated,
@@ -629,6 +637,7 @@ fn run_solo_bs1_or_promote(
                 let tail = dec.flush();
                 let _ = sub.chunk_tx.send(Ok(GenerationChunk {
                     text: tail,
+                    token_id: None,
                     finish_reason: Some("stop".into()),
                     prompt_tokens: prompt_len,
                     completion_tokens: generated,
@@ -643,6 +652,7 @@ fn run_solo_bs1_or_promote(
                 .chunk_tx
                 .send(Ok(GenerationChunk {
                     text: piece,
+                    token_id: Some(tid),
                     finish_reason: if is_last { Some("length".into()) } else { None },
                     prompt_tokens: prompt_len,
                     completion_tokens: generated,
@@ -1315,6 +1325,7 @@ impl AikoNativeEngine {
             tokenizer,
             model_name,
             vocab_size,
+            max_seq_len,
             disable_mtp,
             telemetry,
             req_tx,
@@ -1388,15 +1399,29 @@ impl AikoNativeEngine {
         Ok((full_text, prompt_len, generated, all_top_lp))
     }
 
+    pub fn encode_chat_full(
+        &self,
+        messages: &[ChatMessage],
+        tools_json: Option<&str>,
+        reasoning_effort: Option<&str>,
+        enable_thinking: Option<bool>,
+    ) -> Vec<u32> {
+        let include = enable_thinking.unwrap_or_else(|| reasoning_effort != Some("none"));
+        self.tokenizer.format_chat_messages_with_tools(
+            messages,
+            tools_json,
+            reasoning_effort.or(Some("high")),
+            include,
+        )
+    }
+
     pub fn encode_chat_opts(
         &self,
         messages: &[ChatMessage],
         reasoning_effort: Option<&str>,
         enable_thinking: Option<bool>,
     ) -> Vec<u32> {
-        let include = enable_thinking != Some(false);
-        self.tokenizer
-            .format_chat_messages(messages, reasoning_effort.or(Some("high")), include)
+        self.encode_chat_full(messages, None, reasoning_effort, enable_thinking)
     }
 
     pub fn encode_chat(&self, messages: &[ChatMessage]) -> Vec<u32> {

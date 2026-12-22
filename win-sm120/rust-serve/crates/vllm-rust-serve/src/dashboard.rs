@@ -329,7 +329,8 @@ impl AikoDashboard {
     pub fn record_native_token(
         &self,
         req_id: &str,
-        text: &str,
+        content: &str,
+        reasoning: &str,
         prompt_tokens: usize,
         completion_tokens: usize,
     ) {
@@ -339,12 +340,15 @@ impl AikoDashboard {
         let Some(r) = g.live_reqs.get_mut(req_id) else {
             return;
         };
-        if !text.is_empty() {
+        if !content.is_empty() || !reasoning.is_empty() {
             if r.first_token_at.is_none() {
                 r.first_token_at = Some(Instant::now());
             }
-            if r.preview.len() < 400 {
-                r.preview.push_str(text);
+            if !content.is_empty() && r.preview.len() < 400 {
+                r.preview.push_str(content);
+            }
+            if !reasoning.is_empty() && r.reasoning_preview.len() < 400 {
+                r.reasoning_preview.push_str(reasoning);
             }
         }
         r.prompt_tokens_est = prompt_tokens as u64;
