@@ -4,7 +4,7 @@
 //! completely — zero Python / zero PyO3 shim on the serving & monitoring path.
 
 use crate::telemetry::TelemetryStore;
-use aiko_engine_core::dashboard_core::{build_experts_hex_map, parse_sse_data_line, RustLogRing};
+use aiko_engine_core::dashboard_core::{build_experts_hex_map, RustLogRing};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -46,38 +46,6 @@ pub struct BenchMetrics {
     pub num_requests_waiting: f64,
     pub kv_cache_usage_perc: f64,
     pub num_preemptions: f64,
-}
-
-/// Parse standard vLLM Prometheus text exposition into `BenchMetrics`.
-pub fn parse_prometheus_bench_metrics(text: &str) -> BenchMetrics {
-    let mut m = BenchMetrics::default();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((name_and_labels, val_str)) = line.rsplit_once(' ') else {
-            continue;
-        };
-        let Ok(val) = val_str.trim().parse::<f64>() else {
-            continue;
-        };
-        let name = name_and_labels.split('{').next().unwrap_or(name_and_labels);
-        match name {
-            "vllm:prefix_cache_hits_total" => m.prefix_cache_hits += val,
-            "vllm:prefix_cache_queries_total" => m.prefix_cache_queries += val,
-            "vllm:spec_decode_num_drafts_total" => m.spec_drafts += val,
-            "vllm:spec_decode_num_draft_tokens_total" => m.spec_draft_tokens += val,
-            "vllm:spec_decode_num_accepted_tokens_total" => m.spec_accepted_tokens += val,
-            "vllm:dynamic_mtp_current_k" => m.dynamic_mtp_k = Some(val),
-            "vllm:num_requests_running" => m.num_requests_running += val,
-            "vllm:num_requests_waiting" => m.num_requests_waiting += val,
-            "vllm:kv_cache_usage_perc" => m.kv_cache_usage_perc += val,
-            "vllm:num_preemptions_total" => m.num_preemptions += val,
-            _ => {}
-        }
-    }
-    m
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -128,7 +96,6 @@ pub struct ActiveReqHandle {
     pub cached_tokens: u64,
     pub preview: String,
     pub reasoning_preview: String,
-    pub sse_buf: String,
 }
 
 struct SsdReportCache {
@@ -170,11 +137,11 @@ impl AikoDashboard {
         model_name: String,
         max_context: u64,
         max_slots: u64,
-        engine_mode: String,
         web_dir: PathBuf,
         docs_dir: Option<PathBuf>,
         ssd_report_path: Option<PathBuf>,
     ) -> Arc<Self> {
+        let engine_mode = "native".to_string();
         let now = unix_secs();
         let ring = RustLogRing::new(format!("rust-{now:x}"), 1000);
         ring.push(
@@ -278,7 +245,7 @@ impl AikoDashboard {
             .unwrap_or_default()
     }
 
-    /// Zero-DOM request tracker for the hot proxy/native inference path.
+    /// Zero-DOM request tracker for the hot native inference path.
     pub fn begin_request_meta(
         &self,
         path: &str,
@@ -304,7 +271,6 @@ impl AikoDashboard {
                     cached_tokens: 0,
                     preview: String::new(),
                     reasoning_preview: String::new(),
-                    sse_buf: String::new(),
                 },
             );
         }
@@ -357,59 +323,6 @@ impl AikoDashboard {
         }
         r.prompt_tokens_est = prompt_tokens as u64;
         r.output_tokens_est = completion_tokens as u64;
-    }
-
-    pub fn feed_sse_chunk(&self, req_id: &str, chunk: &[u8]) {
-        let text = String::from_utf8_lossy(chunk);
-        let Ok(mut g) = self.inner.lock() else {
-            return;
-        };
-        let Some(r) = g.live_reqs.get_mut(req_id) else {
-            return;
-        };
-        r.sse_buf.push_str(&text);
-        let mut start = 0usize;
-        let buf_bytes = r.sse_buf.as_bytes();
-        while let Some(rel) = buf_bytes[start..].iter().position(|&b| b == b'\n') {
-            let nl = start + rel;
-            let line = r.sse_buf[start..nl].trim_end_matches('\r');
-            start = nl + 1;
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(parsed) = parse_sse_data_line(line) {
-                let has_tok = parsed.content.as_deref().is_some_and(|s| !s.is_empty())
-                    || parsed.reasoning.as_deref().is_some_and(|s| !s.is_empty());
-                if has_tok && r.first_token_at.is_none() {
-                    r.first_token_at = Some(Instant::now());
-                }
-                if has_tok {
-                    r.output_tokens_est += 1;
-                }
-                if let Some(c) = parsed.content {
-                    if r.preview.len() < 400 {
-                        r.preview.push_str(&c);
-                    }
-                }
-                if let Some(rs) = parsed.reasoning {
-                    if r.reasoning_preview.len() < 400 {
-                        r.reasoning_preview.push_str(&rs);
-                    }
-                }
-                if let Some(pt) = parsed.prompt_tokens {
-                    r.prompt_tokens_est = pt;
-                }
-                if let Some(ct) = parsed.completion_tokens {
-                    r.output_tokens_est = ct;
-                }
-                if let Some(cc) = parsed.cached_tokens {
-                    r.cached_tokens = cc;
-                }
-            }
-        }
-        if start > 0 {
-            r.sse_buf.drain(..start);
-        }
     }
 
     pub fn finish_request(&self, req_id: &str, status: u16, error: Option<String>) {
