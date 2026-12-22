@@ -188,6 +188,110 @@ fn empty_resp(status: StatusCode) -> Response<RespBody> {
     resp
 }
 
+fn push_json_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+fn format_native_sse_chunk(
+    rid: &str,
+    model_id: &str,
+    is_chat: bool,
+    text: &str,
+    finish_reason: Option<&str>,
+) -> String {
+    let mut s = String::with_capacity(192 + rid.len() + model_id.len() + text.len());
+    s.push_str("data: {\"id\":\"");
+    push_json_escaped(&mut s, rid);
+    s.push_str(if is_chat {
+        "\",\"object\":\"chat.completion.chunk\",\"model\":\""
+    } else {
+        "\",\"object\":\"text_completion\",\"model\":\""
+    });
+    push_json_escaped(&mut s, model_id);
+    s.push_str(if is_chat {
+        "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\""
+    } else {
+        "\",\"choices\":[{\"index\":0,\"text\":\""
+    });
+    push_json_escaped(&mut s, text);
+    s.push_str(if is_chat {
+        "\"},\"finish_reason\":"
+    } else {
+        "\",\"finish_reason\":"
+    });
+    match finish_reason {
+        Some(fr) => {
+            s.push('"');
+            s.push_str(fr);
+            s.push('"');
+        }
+        None => s.push_str("null"),
+    }
+    s.push_str("}]}\n\n");
+    s
+}
+
+fn format_native_sse_usage(
+    rid: &str,
+    model_id: &str,
+    is_chat: bool,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(192 + rid.len() + model_id.len());
+    s.push_str("data: {\"id\":\"");
+    push_json_escaped(&mut s, rid);
+    s.push_str(if is_chat {
+        "\",\"object\":\"chat.completion.chunk\",\"model\":\""
+    } else {
+        "\",\"object\":\"text_completion\",\"model\":\""
+    });
+    push_json_escaped(&mut s, model_id);
+    let _ = write!(
+        s,
+        "\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
+        prompt_tokens,
+        completion_tokens,
+        prompt_tokens + completion_tokens
+    );
+    s
+}
+
+fn sse_unbounded_stream_resp(
+    rx: mpsc::UnboundedReceiver<Result<Frame<Bytes>, hyper::Error>>,
+) -> Response<RespBody> {
+    let body = StreamBody::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)).boxed();
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("text/event-stream"),
+    );
+    resp.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        hyper::header::HeaderValue::from_static("no-cache"),
+    );
+    resp.headers_mut().insert(
+        "x-accel-buffering",
+        hyper::header::HeaderValue::from_static("no"),
+    );
+    resp
+}
+
 fn sse_stream_resp(rx: mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>) -> Response<RespBody> {
     let body = StreamBody::new(ReceiverStream::new(rx)).boxed();
     let mut resp = Response::new(body);
@@ -715,62 +819,58 @@ vllm:dynamic_mtp_k {}\n",
             let rid_c = rid.clone();
 
             if stream {
-                let (tx, rx) = mpsc::channel(32);
-                tokio::task::spawn_blocking(move || {
-                    let res = eng_c.generate_text(prompt_tokens, &sp, |chunk| {
-                        let ev = if is_chat {
-                            serde_json::json!({
-                                "id": rid_c,
-                                "object": "chat.completion.chunk",
-                                "model": model_id,
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": { "content": chunk.text },
-                                    "finish_reason": chunk.finish_reason,
-                                }]
-                            })
-                        } else {
-                            serde_json::json!({
-                                "id": rid_c,
-                                "object": "text_completion",
-                                "model": model_id,
-                                "choices": [{
-                                    "index": 0,
-                                    "text": chunk.text,
-                                    "finish_reason": chunk.finish_reason,
-                                }]
-                            })
-                        };
-                        let line = format!("data: {ev}\n\n");
-                        dash_c.feed_sse_chunk(&rid_c, line.as_bytes());
-                        tx.blocking_send(Ok(Frame::data(Bytes::from(line)))).is_ok()
-                    });
-                    if let Ok((_, pt, ct)) = &res {
-                        if include_usage {
-                            let usage_ev = serde_json::json!({
-                                "id": rid_c,
-                                "object": if is_chat { "chat.completion.chunk" } else { "text_completion" },
-                                "model": model_id,
-                                "choices": [],
-                                "usage": {
-                                    "prompt_tokens": pt,
-                                    "completion_tokens": ct,
-                                    "total_tokens": pt + ct,
-                                }
-                            });
-                            let usage_line = format!("data: {usage_ev}\n\n");
-                            dash_c.feed_sse_chunk(&rid_c, usage_line.as_bytes());
-                            let _ = tx.blocking_send(Ok(Frame::data(Bytes::from(usage_line))));
+                let (tx, rx) = mpsc::unbounded_channel();
+                let model_id_cb = model_id.clone();
+                let rid_cb = rid_c.clone();
+                let dash_cb = Arc::clone(&dash_c);
+                let cb: aiko_infer::engine::StreamCallback = Arc::new(move |item| match item {
+                    Ok(chunk) => {
+                        let line = format_native_sse_chunk(
+                            &rid_cb,
+                            &model_id_cb,
+                            is_chat,
+                            &chunk.text,
+                            chunk.finish_reason.as_deref(),
+                        );
+                        dash_cb.record_native_token(
+                            &rid_cb,
+                            &chunk.text,
+                            chunk.prompt_tokens,
+                            chunk.completion_tokens,
+                        );
+                        let alive = tx.send(Ok(Frame::data(Bytes::from(line)))).is_ok();
+                        if chunk.finish_reason.is_some() {
+                            if include_usage && alive {
+                                let usage_line = format_native_sse_usage(
+                                    &rid_cb,
+                                    &model_id_cb,
+                                    is_chat,
+                                    chunk.prompt_tokens,
+                                    chunk.completion_tokens,
+                                );
+                                let _ = tx.send(Ok(Frame::data(Bytes::from(usage_line))));
+                            }
+                            let _ =
+                                tx.send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
+                            dash_cb.finish_request(&rid_cb, 200, None);
+                            return false;
                         }
+                        alive
                     }
-                    let _ =
-                        tx.blocking_send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
-                    match res {
-                        Ok(_) => dash_c.finish_request(&rid_c, 200, None),
-                        Err(e) => dash_c.finish_request(&rid_c, 500, Some(e)),
+                    Err(e) => {
+                        let _ = tx.send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
+                        dash_cb.finish_request(&rid_cb, 500, Some(e));
+                        false
                     }
                 });
-                return Ok(sse_stream_resp(rx));
+                if let Err(e) = eng_c.submit_stream_cb(prompt_tokens, &sp, 0, cb) {
+                    dash_c.finish_request(&rid_c, 500, Some(e.clone()));
+                    return Ok(full_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({"error": e}).to_string(),
+                    ));
+                }
+                return Ok(sse_unbounded_stream_resp(rx));
             }
             let out = tokio::task::spawn_blocking(move || {
                 eng_c.generate_text_with_logprobs(prompt_tokens, &sp, logprobs_k, |_| true)
@@ -1204,7 +1304,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "[vllm-rust-serve] Loading ZERO-PYTHON native engine from {:?} using {:?}",
             model_dir, dll_path
         );
-        let eng = AikoNativeEngine::load(&model_dir, &dll_path, cfg.gpu_index, 32768, 4096)?;
+        let eng = AikoNativeEngine::load(&model_dir, &dll_path, cfg.gpu_index, 32768, 8192)?;
         eprintln!(
             "[vllm-rust-serve] Native engine READY: {} (vocab={}, ZERO Python)",
             eng.model_name, eng.vocab_size

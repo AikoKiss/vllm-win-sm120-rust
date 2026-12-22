@@ -402,10 +402,20 @@ AIKO_API int32_t aiko_split_qkv_bf16(
     void* q_out, void* k_out, void* v_out, const void* qkv_in,
     int32_t M, int32_t nq, int32_t nk, int32_t nv, uint64_t stream);
 
+AIKO_API int32_t aiko_split_qkv_pack_fp8_kv(
+    void* q_out, uint8_t* kv_cache_528b, const void* qkv_in,
+    const int32_t* slot_ids, int32_t M, int32_t nq, uint64_t stream);
+
+AIKO_API int32_t aiko_split_qkv_write_bf16_kv(
+    void* q_out, void* kv_bf16_512, const void* qkv_in,
+    const int32_t* slot_ids, int32_t M, int32_t nq, uint64_t stream);
+
 /* ---- Paged Multi-Sequence Continuous Batching Kernels (block_size = 64) ---- */
 AIKO_API int32_t aiko_gather_rows_bf16(
     void* out_bf16, const void* src_bf16, const int32_t* row_indices,
     int32_t num_rows, int32_t dim, uint64_t stream);
+
+AIKO_API int32_t aiko_set_mqa_splits_override(int32_t splits);
 
 AIKO_API int32_t aiko_sparse_mqa_fp8_decode_paged(
     void* out_bf16, const void* q_bf16, const uint8_t* kv_528b,

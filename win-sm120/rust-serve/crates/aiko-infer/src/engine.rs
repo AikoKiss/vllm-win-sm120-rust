@@ -88,11 +88,35 @@ impl EngineTelemetry {
     }
 }
 
+pub type StreamCallback = Arc<dyn Fn(Result<GenerationChunk, String>) -> bool + Send + Sync>;
+
+#[derive(Clone)]
+enum ChunkSink {
+    Chan(mpsc::Sender<Result<GenerationChunk, String>>),
+    Cb(StreamCallback),
+}
+
+impl ChunkSink {
+    #[inline]
+    fn send(&self, item: Result<GenerationChunk, String>) -> Result<(), ()> {
+        match self {
+            Self::Chan(tx) => tx.send(item).map_err(|_| ()),
+            Self::Cb(cb) => {
+                if cb(item) {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            }
+        }
+    }
+}
+
 struct WorkerSubmit {
     prompt_tokens: Vec<u32>,
     params: SamplingParams,
     top_logprobs_k: usize,
-    chunk_tx: mpsc::Sender<Result<GenerationChunk, String>>,
+    chunk_tx: ChunkSink,
 }
 
 struct ActiveSeq {
@@ -110,7 +134,7 @@ struct ActiveSeq {
     mtp_synced: bool,
     screened_ok: bool,
     greedy: bool,
-    chunk_tx: mpsc::Sender<Result<GenerationChunk, String>>,
+    chunk_tx: ChunkSink,
     dead: bool,
 }
 
@@ -1311,6 +1335,23 @@ impl AikoNativeEngine {
             .map(|(text, pt, ct, _)| (text, pt, ct))
     }
 
+    pub fn submit_stream_cb(
+        &self,
+        prompt_tokens: Vec<u32>,
+        params: &SamplingParams,
+        top_logprobs_k: usize,
+        cb: StreamCallback,
+    ) -> Result<(), String> {
+        self.req_tx
+            .send(WorkerSubmit {
+                prompt_tokens,
+                params: params.clone(),
+                top_logprobs_k,
+                chunk_tx: ChunkSink::Cb(cb),
+            })
+            .map_err(|_| "GPU worker thread exited".to_string())
+    }
+
     #[allow(clippy::type_complexity)]
     pub fn generate_text_with_logprobs(
         &self,
@@ -1326,7 +1367,7 @@ impl AikoNativeEngine {
                 prompt_tokens,
                 params: params.clone(),
                 top_logprobs_k,
-                chunk_tx,
+                chunk_tx: ChunkSink::Chan(chunk_tx),
             })
             .map_err(|_| "GPU worker thread exited".to_string())?;
         let mut full_text = String::new();

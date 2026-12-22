@@ -196,8 +196,17 @@ int32_t run_cutlass_typed(
   }
 
   using namespace cute;
-  int dev_idx = 0;
-  cudaGetDevice(&dev_idx);
+  static thread_local int tls_dev_idx = -1;
+  static thread_local int tls_sm_count = 0;
+  static thread_local CachedRawGroupBuffers* tls_bufs[4] = {};
+  static thread_local int tls_ok_n[4] = {};
+  static thread_local int tls_ok_k[4] = {};
+
+  int dev_idx = tls_dev_idx;
+  if (dev_idx < 0) {
+    cudaGetDevice(&dev_idx);
+    tls_dev_idx = dev_idx;
+  }
 
   using ProblemShape =
       cutlass::gemm::GroupProblemShape<Shape<int32_t, int32_t, int32_t>>;
@@ -282,19 +291,31 @@ int32_t run_cutlass_typed(
   typename Gemm::GemmKernel::TileSchedulerArguments scheduler;
   scheduler.raster_order = RasterOrder;
   hw_info.device_id = dev_idx;
-  static std::unordered_map<int, int> sm_cache;
-  auto it_sm = sm_cache.find(dev_idx);
-  if (it_sm == sm_cache.end()) {
-    int sm = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(dev_idx);
-    sm_cache[dev_idx] = sm;
-    hw_info.sm_count = sm;
-  } else {
-    hw_info.sm_count = it_sm->second;
+  if (tls_sm_count <= 0) {
+    static std::mutex sm_mu;
+    static std::unordered_map<int, int> sm_cache;
+    std::lock_guard<std::mutex> lk(sm_mu);
+    auto it_sm = sm_cache.find(dev_idx);
+    if (it_sm == sm_cache.end()) {
+      int sm = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(dev_idx);
+      sm_cache[dev_idx] = sm;
+      tls_sm_count = sm;
+    } else {
+      tls_sm_count = it_sm->second;
+    }
   }
+  hw_info.sm_count = tls_sm_count;
 
-  auto* bufs = get_raw_buffers(dev_idx, variant_id, num_groups, sfa_qwords, sfb_qwords, 0);
-  if (!bufs) {
-    return set_cutlass_err(-13, "aiko_cutlass_group_mm cudaMalloc failed");
+  CachedRawGroupBuffers* bufs = (variant_id >= 0 && variant_id < 4) ? tls_bufs[variant_id] : nullptr;
+  if (!bufs || num_groups > bufs->max_groups || sfa_qwords != bufs->layout_sfa_qwords ||
+      sfb_qwords != bufs->layout_sfb_qwords) {
+    bufs = get_raw_buffers(dev_idx, variant_id, num_groups, sfa_qwords, sfb_qwords, 0);
+    if (!bufs) {
+      return set_cutlass_err(-13, "aiko_cutlass_group_mm cudaMalloc failed");
+    }
+    if (variant_id >= 0 && variant_id < 4) {
+      tls_bufs[variant_id] = bufs;
+    }
   }
 
   const int blocks = (num_groups + 255) / 256;
@@ -373,8 +394,16 @@ int32_t run_cutlass_typed(
   }
 
   Gemm gemm_op;
-  if (gemm_op.can_implement(args) != cutlass::Status::kSuccess) {
-    return set_cutlass_err(-15, "aiko_cutlass_group_mm can_implement failed");
+  const bool shape_verified =
+      (variant_id >= 0 && variant_id < 4 && tls_ok_n[variant_id] == N && tls_ok_k[variant_id] == K);
+  if (!shape_verified) {
+    if (gemm_op.can_implement(args) != cutlass::Status::kSuccess) {
+      return set_cutlass_err(-15, "aiko_cutlass_group_mm can_implement failed");
+    }
+    if (variant_id >= 0 && variant_id < 4) {
+      tls_ok_n[variant_id] = N;
+      tls_ok_k[variant_id] = K;
+    }
   }
   auto st = gemm_op.initialize(args, use_ws, stream);
   if (st != cutlass::Status::kSuccess) {

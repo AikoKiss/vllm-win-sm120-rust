@@ -325,6 +325,32 @@ impl AikoDashboard {
         self.begin_request_meta(path, model, stream, approx)
     }
 
+    /// Zero-parse fast path for native Rust streaming tokens (avoids re-parsing serialized SSE JSON).
+    pub fn record_native_token(
+        &self,
+        req_id: &str,
+        text: &str,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+    ) {
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        let Some(r) = g.live_reqs.get_mut(req_id) else {
+            return;
+        };
+        if !text.is_empty() {
+            if r.first_token_at.is_none() {
+                r.first_token_at = Some(Instant::now());
+            }
+            if r.preview.len() < 400 {
+                r.preview.push_str(text);
+            }
+        }
+        r.prompt_tokens_est = prompt_tokens as u64;
+        r.output_tokens_est = completion_tokens as u64;
+    }
+
     pub fn feed_sse_chunk(&self, req_id: &str, chunk: &[u8]) {
         let text = String::from_utf8_lossy(chunk);
         let Ok(mut g) = self.inner.lock() else {

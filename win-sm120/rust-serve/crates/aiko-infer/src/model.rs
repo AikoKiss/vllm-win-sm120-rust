@@ -88,19 +88,19 @@ const BSCR_PARAMS_BYTES: usize = 7776;
 const SCR_OFF_IDX_MAP_I64: u64 = 0; // i64[1]
 const SCR_OFF_EXP_IDX_I32: u64 = 8; // i32[6]
 const SCR_OFF_IDX_MAP_I32: u64 = 32; // i32[1]
-const SCR_OFF_CU_LOGITS_I32: u64 = 36; // i32[2]
-const SCR_OFF_PREFILL_LEN_I32: u64 = 44; // i32[1]
-const SCR_OFF_ALLOW_SPARSE_U8: u64 = 48; // u8[1]
-const SCR_OFF_TEMP_F32: u64 = 52; // f32[1]
-const SCR_OFF_MIN_P_F32: u64 = 56; // f32[1]
+const SCR_OFF_PREFILL_LEN_I32: u64 = 40; // i32[1]
+const SCR_OFF_ALLOW_SPARSE_U8: u64 = 44; // u8[1]
+const SCR_OFF_TEMP_F32: u64 = 48; // f32[1]
+const SCR_OFF_MIN_P_F32: u64 = 52; // f32[1]
 const SCR_OFF_SEEDS_I64: u64 = 64; // i64[1]
 const SCR_OFF_DRAFT_POS_I64: u64 = 72; // i64[1]
 const SCR_OFF_DRAFT_STEP_I64: u64 = 80; // i64[1]
-const SCR_OFF_VERIFY_POS_I64: u64 = 88; // i64[6]
-const SCR_OFF_OUT_DRAFT_TOK_I64: u64 = 136; // i64[1]
-const SCR_OFF_OUT_SAMPLED_I64: u64 = 144; // i64[6]
-const SCR_OFF_OUT_NUM_SAMPLED_I32: u64 = 192; // i32[1]
-const SCR_OFF_OUT_ARGMAX_VALS_F32: u64 = 200; // f32[6]
+const SCR_OFF_CU_LOGITS_I32: u64 = 88; // i32[2] (contiguous with VERIFY_POS_I64!)
+const SCR_OFF_VERIFY_POS_I64: u64 = 96; // i64[6]
+const SCR_OFF_OUT_DRAFT_TOK_I64: u64 = 144; // i64[1]
+const SCR_OFF_OUT_SAMPLED_I64: u64 = 152; // i64[6]
+const SCR_OFF_OUT_NUM_SAMPLED_I32: u64 = 200; // i32[1]
+const SCR_OFF_OUT_ARGMAX_VALS_F32: u64 = 208; // f32[6]
 const SCR_PARAMS_BYTES: usize = 256;
 
 pub struct KvStatePool {
@@ -261,8 +261,8 @@ pub struct NemoChonkModel {
     pub verify_graphs: [Option<DecodeGraphCache>; MAX_VERIFY_M],
     pub mtp_graphs: [Option<DecodeGraphCache>; MAX_VERIFY_M],
     pub mtp_update_graphs: HashMap<(usize, bool), CudaGraphExec>,
-    pub mtp_draft_verify_graphs: HashMap<(usize, bool, bool), CudaGraphExec>,
-    pub batch_decode_graphs: HashMap<(usize, usize, bool, bool), CudaGraphExec>,
+    pub mtp_draft_verify_graphs: HashMap<(usize, bool, bool, bool), CudaGraphExec>,
+    pub batch_decode_graphs: HashMap<(usize, usize, bool, bool, bool), CudaGraphExec>,
     pub batch_mtp_update_graphs: HashMap<(usize, usize, usize), CudaGraphExec>,
     pub graph_disabled: bool,
 }
@@ -558,29 +558,14 @@ impl NemoChonkModel {
     }
 
     pub fn reset_sequence_state(&self) -> Result<(), String> {
-        let conv_reset_bytes = GDP_SLOTS * self.w.cfg.gdp_qkv_dim() * 3 * 2;
-        let ssm_reset_bytes =
-            GDP_SLOTS * self.w.cfg.gdp.n_v_heads * self.w.cfg.gdp.v_head_dim * 128 * 4;
-        for c in &self.kv.gdp_conv {
-            self.drv
-                .memset_zero(c.ptr, conv_reset_bytes.min(c.bytes), self.stream)?;
-        }
-        for s in &self.kv.gdp_ssm {
-            self.drv
-                .memset_zero(s.ptr, ssm_reset_bytes.min(s.bytes), self.stream)?;
-        }
-        self.drv.memset_zero(
-            self.sc.scr_q_dense.ptr,
-            self.sc.scr_q_dense.bytes,
-            self.stream,
-        )?;
+        // Solo prefill passes has_init=0 on chunk 0 (overwriting GDP conv/SSM slot 0 without
+        // reading prior state), and sparse_minp_rejection_sample_kernel self-clears every
+        // scattered entry of scr_q_dense back to 0.0f. Only draft_cand_cnt needs an async clear.
         self.drv.memset_zero(
             self.sc.draft_cand_cnt.ptr,
             self.sc.draft_cand_cnt.bytes,
             self.stream,
-        )?;
-        self.drv.sync_stream(self.side_stream)?;
-        self.drv.sync_stream(self.stream)
+        )
     }
 
     pub fn zero_gdp_slot(&self, slot: i32) -> Result<(), String> {
@@ -1635,37 +1620,35 @@ impl NemoChonkModel {
                         let mqa_out = self.sc.qkv.ptr;
 
                         self.linear_mxfp8(self.sc.mqa_qkv.ptr, self.sc.norm_x.ptr, &dw.wqkv, m_i)?;
-                        let (q_ptr, k_ptr, v_ptr) = if m == 1 {
+                        let q_ptr = if m == 1 {
                             let q = self.sc.mqa_qkv.ptr;
                             let k = q + (dw.nq as u64) * 2;
                             let v = k + (dw.nk as u64) * 2;
-                            (q, k, v)
-                        } else {
-                            self.k.check("split_qkv_bf16", unsafe {
-                                (self.k.split_qkv_bf16)(
-                                    self.sc.mqa_q.ptr,
-                                    self.sc.mqa_k.ptr,
-                                    self.sc.mqa_v.ptr,
-                                    self.sc.mqa_qkv.ptr,
-                                    m_i,
-                                    dw.nq as i32,
-                                    dw.nk as i32,
-                                    dw.nv as i32,
+                            self.k.check("kv_pack_fp8_ds_mla", unsafe {
+                                (self.k.kv_pack_fp8_ds_mla)(
+                                    self.kv.dsa_kv[di].ptr,
+                                    k,
+                                    v,
+                                    pos_ptr,
+                                    1,
                                     self.stream,
                                 )
                             })?;
-                            (self.sc.mqa_q.ptr, self.sc.mqa_k.ptr, self.sc.mqa_v.ptr)
+                            q
+                        } else {
+                            self.k.check("split_qkv_pack_fp8_kv", unsafe {
+                                (self.k.split_qkv_pack_fp8_kv)(
+                                    self.sc.mqa_q.ptr,
+                                    self.kv.dsa_kv[di].ptr,
+                                    self.sc.mqa_qkv.ptr,
+                                    pos_ptr,
+                                    m_i,
+                                    dw.nq as i32,
+                                    self.stream,
+                                )
+                            })?;
+                            self.sc.mqa_q.ptr
                         };
-                        self.k.check("kv_pack_fp8_ds_mla", unsafe {
-                            (self.k.kv_pack_fp8_ds_mla)(
-                                self.kv.dsa_kv[di].ptr,
-                                k_ptr,
-                                v_ptr,
-                                pos_ptr,
-                                m_i,
-                                self.stream,
-                            )
-                        })?;
 
                         // Always populate the DSA indexer K cache so long-context decode/prefill
                         // has exact keys ready without retroactive recomputation.
@@ -2282,30 +2265,28 @@ impl NemoChonkModel {
             )
         })?;
         self.linear_mxfp8(self.sc.mqa_qkv.ptr, self.sc.norm_x.ptr, &mtp.dsa.wqkv, m_i)?;
-        let (mtp_q_ptr, mtp_k_ptr, mtp_v_ptr) = if m == 1 {
+        let mtp_q_ptr = if m == 1 {
             let q = self.sc.mqa_qkv.ptr;
             let k = q + (mtp.dsa.nq as u64) * 2;
             let v = k + (mtp.dsa.nk as u64) * 2;
-            (q, k, v)
+            self.k.check("mtp_kv_write_bf16", unsafe {
+                (self.k.kv_write_bf16)(mtp_kv, k, v, pos_ptr, 1, self.stream)
+            })?;
+            q
         } else {
-            self.k.check("mtp_split_qkv_bf16", unsafe {
-                (self.k.split_qkv_bf16)(
+            self.k.check("mtp_split_qkv_write_bf16_kv", unsafe {
+                (self.k.split_qkv_write_bf16_kv)(
                     self.sc.mqa_q.ptr,
-                    self.sc.mqa_k.ptr,
-                    self.sc.mqa_v.ptr,
+                    mtp_kv,
                     self.sc.mqa_qkv.ptr,
+                    pos_ptr,
                     m_i,
                     mtp.dsa.nq as i32,
-                    mtp.dsa.nk as i32,
-                    mtp.dsa.nv as i32,
                     self.stream,
                 )
             })?;
-            (self.sc.mqa_q.ptr, self.sc.mqa_k.ptr, self.sc.mqa_v.ptr)
+            self.sc.mqa_q.ptr
         };
-        self.k.check("mtp_kv_write_bf16", unsafe {
-            (self.k.kv_write_bf16)(mtp_kv, mtp_k_ptr, mtp_v_ptr, pos_ptr, m_i, self.stream)
-        })?;
         self.linear_bf16_opt_c12(
             self.sc.idx_kw.ptr,
             self.sc.norm_x.ptr,
@@ -2575,8 +2556,8 @@ impl NemoChonkModel {
         self.drv
             .htod(self.sc.idx_row_ends.ptr, &row_ends_bytes, self.stream)?;
 
-        // Stage initial screened params in disjoint `pin_in[384..524]` (136 B + 4 B).
-        let sp = &mut self.pin_in.as_mut_slice()[384..520];
+        // Stage initial screened params in disjoint `pin_in[384..528]` (144 B + 4 B).
+        let sp = &mut self.pin_in.as_mut_slice()[384..528];
         sp.fill(0);
         // idx_map_i64=0, exp_idx_i32=[0;6], idx_map_i32=0, prefill_len=0 are already 0.
         sp[SCR_OFF_CU_LOGITS_I32 as usize..SCR_OFF_CU_LOGITS_I32 as usize + 4]
@@ -2601,13 +2582,13 @@ impl NemoChonkModel {
         }
         self.drv.htod(
             self.sc.scr_params_dev.ptr,
-            &self.pin_in.as_slice()[384..520],
+            &self.pin_in.as_slice()[384..528],
             self.stream,
         )?;
-        self.pin_in.as_mut_slice()[520..524].copy_from_slice(&(total as i32).to_le_bytes());
+        self.pin_in.as_mut_slice()[528..532].copy_from_slice(&(total as i32).to_le_bytes());
         self.drv.htod(
             self.sc.mtp_meta_dev.ptr + 24,
-            &self.pin_in.as_slice()[520..524],
+            &self.pin_in.as_slice()[528..532],
             self.stream,
         )?;
 
@@ -2979,12 +2960,7 @@ impl NemoChonkModel {
         )?;
         self.drv.htod(
             sb + SCR_OFF_CU_LOGITS_I32,
-            &self.pin_in.as_slice()[144..152],
-            self.stream,
-        )?;
-        self.drv.htod(
-            sb + SCR_OFF_VERIFY_POS_I64,
-            &self.pin_in.as_slice()[152..200],
+            &self.pin_in.as_slice()[144..200],
             self.stream,
         )?;
 
@@ -3143,18 +3119,26 @@ impl NemoChonkModel {
             Ok(())
         };
 
+        let long_ctx = target_pos >= 320;
+        let mqa_splits = if long_ctx { 8 } else { 1 };
         let can_graph = (target_pos + m) <= self.w.cfg.dsa.topk && !self.graph_disabled;
         let mut launched_graph = false;
         if can_graph {
-            let key = (k, greedy, use_block_verif);
+            let key = (k, greedy, use_block_verif, long_ctx);
             if !self.mtp_draft_verify_graphs.contains_key(&key)
                 && self.drv.begin_capture(self.stream).is_ok()
             {
+                unsafe {
+                    let _ = (self.k.set_mqa_splits_override)(mqa_splits);
+                }
                 let body_res = enqueue_fused(self);
+                unsafe {
+                    let _ = (self.k.set_mqa_splits_override)(0);
+                }
                 let end_res = self.drv.end_capture_instantiate(self.stream);
                 match (body_res, end_res) {
                     (Ok(()), Ok(exec)) => {
-                        eprintln!("[aiko-infer] Captured FUSED MTP draft+verify CUDA graph (k={k}, M={m}, greedy={greedy}, block_verif={use_block_verif})");
+                        eprintln!("[aiko-infer] Captured FUSED MTP draft+verify CUDA graph (k={k}, M={m}, greedy={greedy}, block_verif={use_block_verif}, long_ctx={long_ctx})");
                         self.mtp_draft_verify_graphs.insert(key, exec);
                     }
                     (e1, e2) => {
@@ -3177,7 +3161,14 @@ impl NemoChonkModel {
                 .collect();
             self.drv
                 .htod(self.sc.idx_row_ends.ptr, &row_ends_bytes, self.stream)?;
-            enqueue_fused(self)?;
+            unsafe {
+                let _ = (self.k.set_mqa_splits_override)(mqa_splits);
+            }
+            let r = enqueue_fused(self);
+            unsafe {
+                let _ = (self.k.set_mqa_splits_override)(0);
+            }
+            r?;
         }
 
         // Single compact D2H readback (72 B total!) + ParkMode::Spin wait.
@@ -3272,12 +3263,14 @@ impl NemoChonkModel {
             self.drv
                 .htod(self.sc.has_init_u8.ptr, &has_init, self.stream)?;
             self.enqueue_forward_body(c_len, offset, 0, is_last, false)?;
-            self.drv.dtod(
-                self.sc.target_hidden_save.ptr,
-                self.sc.norm_x.ptr,
-                c_len * h * 2,
-                self.stream,
-            )?;
+            if is_last {
+                self.drv.dtod(
+                    self.sc.target_hidden_save.ptr,
+                    self.sc.norm_x.ptr,
+                    c_len * h * 2,
+                    self.stream,
+                )?;
+            }
             offset += c_len;
         }
         self.k.check("sample_filter_f32", unsafe {
@@ -4195,37 +4188,35 @@ impl NemoChonkModel {
                         let mqa_out = self.sc.qkv.ptr;
 
                         self.linear_mxfp8(self.sc.mqa_qkv.ptr, self.sc.norm_x.ptr, &dw.wqkv, m_i)?;
-                        let (q_ptr, k_ptr, v_ptr) = if m == 1 {
+                        let q_ptr = if m == 1 {
                             let q = self.sc.mqa_qkv.ptr;
                             let k = q + (dw.nq as u64) * 2;
                             let v = k + (dw.nk as u64) * 2;
-                            (q, k, v)
-                        } else {
-                            self.k.check("paged_split_qkv", unsafe {
-                                (self.k.split_qkv_bf16)(
-                                    self.sc.mqa_q.ptr,
-                                    self.sc.mqa_k.ptr,
-                                    self.sc.mqa_v.ptr,
-                                    self.sc.mqa_qkv.ptr,
-                                    m_i,
-                                    dw.nq as i32,
-                                    dw.nk as i32,
-                                    dw.nv as i32,
+                            self.k.check("paged_kv_pack_fp8", unsafe {
+                                (self.k.kv_pack_fp8_ds_mla)(
+                                    self.kv.dsa_kv[di].ptr,
+                                    k,
+                                    v,
+                                    slots_ptr,
+                                    1,
                                     self.stream,
                                 )
                             })?;
-                            (self.sc.mqa_q.ptr, self.sc.mqa_k.ptr, self.sc.mqa_v.ptr)
+                            q
+                        } else {
+                            self.k.check("paged_split_qkv_pack_fp8_kv", unsafe {
+                                (self.k.split_qkv_pack_fp8_kv)(
+                                    self.sc.mqa_q.ptr,
+                                    self.kv.dsa_kv[di].ptr,
+                                    self.sc.mqa_qkv.ptr,
+                                    slots_ptr,
+                                    m_i,
+                                    dw.nq as i32,
+                                    self.stream,
+                                )
+                            })?;
+                            self.sc.mqa_q.ptr
                         };
-                        self.k.check("paged_kv_pack_fp8", unsafe {
-                            (self.k.kv_pack_fp8_ds_mla)(
-                                self.kv.dsa_kv[di].ptr,
-                                k_ptr,
-                                v_ptr,
-                                slots_ptr,
-                                m_i,
-                                self.stream,
-                            )
-                        })?;
                         self.linear_bf16_opt_c12(
                             self.sc.idx_kw.ptr,
                             self.sc.norm_x.ptr,
@@ -4794,30 +4785,28 @@ impl NemoChonkModel {
             )
         })?;
         self.linear_mxfp8(self.sc.mqa_qkv.ptr, self.sc.norm_x.ptr, &mtp.dsa.wqkv, m_i)?;
-        let (q_ptr, k_ptr, v_ptr) = if m == 1 {
+        let q_ptr = if m == 1 {
             let q = self.sc.mqa_qkv.ptr;
             let k = q + (mtp.dsa.nq as u64) * 2;
             let v = k + (mtp.dsa.nk as u64) * 2;
-            (q, k, v)
+            self.k.check("pmtp_kv_write_bf16", unsafe {
+                (self.k.kv_write_bf16)(mtp_kv, k, v, slots_ptr, 1, self.stream)
+            })?;
+            q
         } else {
-            self.k.check("pmtp_split_qkv", unsafe {
-                (self.k.split_qkv_bf16)(
+            self.k.check("pmtp_split_qkv_write_bf16_kv", unsafe {
+                (self.k.split_qkv_write_bf16_kv)(
                     self.sc.mqa_q.ptr,
-                    self.sc.mqa_k.ptr,
-                    self.sc.mqa_v.ptr,
+                    mtp_kv,
                     self.sc.mqa_qkv.ptr,
+                    slots_ptr,
                     m_i,
                     mtp.dsa.nq as i32,
-                    mtp.dsa.nk as i32,
-                    mtp.dsa.nv as i32,
                     self.stream,
                 )
             })?;
-            (self.sc.mqa_q.ptr, self.sc.mqa_k.ptr, self.sc.mqa_v.ptr)
+            self.sc.mqa_q.ptr
         };
-        self.k.check("pmtp_kv_write_bf16", unsafe {
-            (self.k.kv_write_bf16)(mtp_kv, k_ptr, v_ptr, slots_ptr, m_i, self.stream)
-        })?;
         self.linear_bf16_opt_c12(
             self.sc.idx_kw.ptr,
             self.sc.norm_x.ptr,
@@ -5872,18 +5861,32 @@ impl NemoChonkModel {
             Ok(())
         };
 
+        let long_ctx = b_pad <= 8 && max_seq_kv >= 320;
+        let mqa_splits = if !long_ctx {
+            1
+        } else if b_pad <= 4 {
+            8
+        } else {
+            4
+        };
         let mut launched_graph = false;
         if can_graph {
-            let key = (b_pad, k, all_greedy, use_block_verif);
+            let key = (b_pad, k, all_greedy, use_block_verif, long_ctx);
             if !self.batch_decode_graphs.contains_key(&key)
                 && self.batch_decode_graphs.len() < 64
                 && self.drv.begin_capture(self.stream).is_ok()
             {
+                unsafe {
+                    let _ = (self.k.set_mqa_splits_override)(mqa_splits);
+                }
                 let body_res = enqueue_body(self);
+                unsafe {
+                    let _ = (self.k.set_mqa_splits_override)(0);
+                }
                 let end_res = self.drv.end_capture_instantiate(self.stream);
                 match (body_res, end_res) {
                     (Ok(()), Ok(exec)) => {
-                        eprintln!("[aiko-infer] Captured BATCHED CUDA graph (B_pad={b_pad}, k={k}, M={m_pad}, greedy={all_greedy})");
+                        eprintln!("[aiko-infer] Captured BATCHED CUDA graph (B_pad={b_pad}, k={k}, M={m_pad}, greedy={all_greedy}, long_ctx={long_ctx})");
                         self.batch_decode_graphs.insert(key, exec);
                     }
                     (e1, e2) => {
@@ -5901,7 +5904,14 @@ impl NemoChonkModel {
             }
         }
         if !launched_graph {
-            enqueue_body(self)?;
+            unsafe {
+                let _ = (self.k.set_mqa_splits_override)(mqa_splits);
+            }
+            let r = enqueue_body(self);
+            unsafe {
+                let _ = (self.k.set_mqa_splits_override)(0);
+            }
+            r?;
         }
 
         if use_screened {

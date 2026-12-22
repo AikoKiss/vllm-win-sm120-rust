@@ -209,39 +209,50 @@ All benchmarks measured **all-cold (`0%` prefix hits), non-greedy (`T=1.0, top_p
 
 | Prompt Length | Pure Rust (`--mode native`) | Python (`--mode proxy` w/ MTP) | Delta |
 |---:|---:|---:|---:|
-| **`512`** | **`11,111.0 tok/s`** (`48.5 ms`) | `7,354 tok/s` (`73.7 ms`) | **`+51.1%`** |
-| **`2,048`** | **`19,413.0 tok/s`** (`99.1 ms`) | `19,185 tok/s` (`100.5 ms`) | **`+1.2%`** |
-| **`4,096`** | **`24,114.1 tok/s`** (`157.4 ms`) | `20,615 tok/s` (`183.9 ms`) | **`+17.0%`** |
-| **`8,192`** | **`24,815.9 tok/s`** (`301.9 ms`) | `22,117 tok/s` (`339.2 ms`) | **`+12.2%`** |
-| **`16,384`** | **`24,315.9 tok/s`** (`613.4 ms`) | `22,578 tok/s` | **`+7.7%`** |
+| **`512`** | **`10,607.8 tok/s`** (`52.2 ms`, prior `11,111.0`) | `7,354 tok/s` (`73.7 ms`) | **`+44.2%`** |
+| **`2,048`** | **`20,698.2 tok/s`** (`93.9 ms`, max `23,274`) | `19,185 tok/s` (`100.5 ms`) | **`+7.9%`** |
+| **`4,096`** | **`22,882.9 tok/s`** (`166.2 ms`, max `25,231`) | `20,615 tok/s` (`183.9 ms`) | **`+11.0%`** |
+| **`8,192`** | **`25,174.4–25,385.1 tok/s`** (`294.6 ms`, max `25,976`) | `22,117 tok/s` (`339.2 ms`) | **`+14.8%`** |
+| **`16,384`** | **`26,533.4 tok/s`** (`561.9 ms`, max `26,683`) | `22,578 tok/s` | **`+17.5%`** |
 
 **All-Cold Non-Greedy Decode & Continuous-Batching Concurrency (`256` output tok):**
 
 | Batch Size | Pure Rust Decode (`tok/s`) | Python Decode (`tok/s`) | Decode Delta | Pure Rust TTFT (`ms`) | Python TTFT (`ms`) |
 |---:|---:|---:|---:|---:|---:|
-| **`BS= 1`** (`4-cat × 3`) | **`377.6`** (`math 420.7`) | `367.3` | **`+2.8%`** | **`48.5`** | `57.4` |
-| **`BS= 2`** (dynamic `k=1..2`) | **`546.7–554.0` AVG3** (`568.4–575.8` AVG4) | `552.6` AVG3 | **`-1.1% / +0.2%`** (`+4.2%` AVG4) | **`60.0`** | `130.6` (**`-54.1%`**) |
-| **`BS= 4`** (`k=1`) | **`799.5` AVG3** (`820.8` AVG4) | `726.1` AVG3 | **`+10.1%`** (`+13.0%` AVG4) | **`72.7`** | `113.4` (**`-35.9%`**) |
-| **`BS= 8`** (`k=1`) | **`1,142.8`** (`11.56 ms/step`) | `950.6` | **`+20.2%`** | **`89.6`** | `136.6` (**`-34.4%`**) |
-| **`BS=12`** (`k=1`) | **`1,392.4`** (`14.60 ms/step`) | `1,212.0` | **`+14.9%`** | **`107.4`** | `145.6` (**`-26.2%`**) |
-| **`BS=16`** (`k=1`) | **`1,586.9`** (`16.89 ms/step`) | `1,345.7` | **`+17.9%`** | **`122.9`** | `148.8` (**`-17.4%`**) |
-| **`BS=32`** (`k=1`) | **`1,931.5`** (`27.51 ms/step`) | `1,784.6` | **`+8.2%`** | **`164.6`** | `225.8` (**`-27.1%`**) |
-| **`BS=64`** (`k=0`) | **`2,478.3`** (`~25.2 ms/step`) | `2,371.4` | **`+4.5%`** | **`276.3`** | `441.1` (**`-37.4%`**) |
+| **`BS= 1`** (`4-cat × 3`) | **`386.0`** (`math 449.3`, peak `499.5`) | `367.3` | **`+5.1%`** | **`42.6`** (`34.5` sweep) | `57.4` |
+| **`BS= 2`** (dynamic `k=1..2`) | **`556.6–557.3`** (`6.64–6.70 ms/step`) | `552.6` | **`+0.9%`** | **`60.0`** | `130.6` (**`-54.1%`**) |
+| **`BS= 4`** (`k=1`) | **`795.8`** (`8.47 ms/step`) | `726.1` | **`+9.6%`** | **`76.1`** | `113.4` (**`-32.9%`**) |
+| **`BS= 8`** (`k=1`) | **`1,179.9`** (`11.55 ms/step`) | `950.6` | **`+24.1%`** | **`94.5`** | `136.6` (**`-30.8%`**) |
+| **`BS=12`** (`k=1`) | **`1,404.5`** (`14.44 ms/step`) | `1,212.0` | **`+15.9%`** | **`108.8`** | `145.6` (**`-25.3%`**) |
+| **`BS=16`** (`k=1`) | **`1,579.1`** (`16.91 ms/step`) | `1,345.7` | **`+17.3%`** | **`124.9`** | `148.8` (**`-16.1%`**) |
+| **`BS=32`** (`k=1`) | **`1,953.0`** (`27.36 ms/step`) | `1,784.6` | **`+9.4%`** | **`184.2`** | `225.8` (**`-18.4%`**) |
+| **`BS=64`** (`k=0`) | **`2,483.4`** (`E2E 2,426.8`) | `2,371.4` | **`+4.7%`** | **`358.2`** | `441.1` (**`-18.8%`**) |
+
+**All-Cold Non-Greedy Long-Context Decode (`128` output tok, Split-KV MMA MQA):**
+
+| Context / Batch | Decode (`tok/s`) | E2E (`tok/s`) | TTFTp50 (`ms`) |
+|---|---:|---:|---:|
+| `BS=1`, `~1,942` tok | **`343.3`** | **`258.7`** | **`124.7`** |
+| `BS=4`, `~1,947` tok | **`721.5`** | **`511.3`** | **`297.0`** |
+| `BS=1`, `~3,806` tok | **`230.0`** | **`178.7`** | **`164.2`** |
+| `BS=4`, `~3,803` tok | **`461.5`** | **`299.5`** | **`608.4`** |
 
 - **Lossless Parity & Determinism (`--mode native`):**
   - Solo 48-tok greedy parity vs Python ref: **`3/3` bit-exact (`prose`, `code`, `json`)**
-  - Solo 5-way 128-tok greedy determinism: **`ALL_5_IDENTICAL: True` (`[654]×5`)**
-  - Batched `BS=4` greedy parity: **`3/3` bit-exact (`prose`, `code`, `json`)**
-  - Batched `BS=2` 3-way greedy determinism: **`True`** (`prose`/`json` bit-exact; `code` matches through `print(fibonacci(10))` then tie-breaks by 1 BF16 ULP `# 55` vs `# fibonacci(10) = 55`)
+  - Solo 5-way 128-tok greedy determinism: **`ALL_5_IDENTICAL: True` (`[489]×5`)**
+  - Batched `BS=4` greedy parity: **`3/3` bit-exact (`prose`, `code`, `json`)** on warmed pass
+  - Batched `BS=2` greedy parity: matches `8064460` baseline (`prose`/`json` exact, 1-ULP tie-break on `code`)
 - **Key Pure-Rust + SM120a CUDA Upgrades:**
-  - `csrc/aiko_native/aiko_cutlass_moe_sm120.cu`: standalone SM120a CUTLASS MXFP8×MXFP4 grouped MoE (ZERO LibTorch)
-  - SM120 Tensor-Core MMA BF16 MQA prefill, multi-head paged FP8/BF16 MQA decode (`mma.sync.m16n8k16`), and FP8 Tensor-Core indexer MMA
-  - Lossless screened BF16 LM head (INT8-g32 + INT6-g64 + Had1Bit draft) with `cublasLt` BF16→FP32 fast path for **`M > 8`**, side-stream routed MoE overlap, and empirical SM120 GEMV/GEMM cutoffs (`moe_decode_t1_max_m=6`, `linear_mxfp8` `16`/`12`, `linear_mxfp8_pair_clamped_relu2` `12` + hybrid `12..16`, `MoE_dual` `12`, `GDP_triple` `8`)
-  - Continuous batching (`2,048` paged KV blocks = `131,072` tok, `128` GDP slots, `BS=1..64`), bucket-padded CUDA graphs for both decode and async MTP update (keyed by `(b_pad, verify_stride, m_upd_pad)`), `HashMap`-keyed solo MTP graphs (zero greedy/non-greedy eviction), graphed `stage_batch_draft0_from_dev` (zero host sync), single-DMA non-greedy `dtoh`, and dynamic `BS=2` MTP (`k=1..2` via `DynamicMtpController`)
+  - `csrc/aiko_native/aiko_cutlass_moe_sm120.cu`: standalone SM120a CUTLASS MXFP8×MXFP4 grouped MoE (ZERO LibTorch) with thread-local device/SM/buffer/`can_implement` caching
+  - `csrc/aiko_native/aiko_kernels.cu`: cached `cublasLt` descriptors & algorithms (256-entry global + lock-free 64-entry TLS cache), fused `aiko_split_qkv_pack_fp8_kv` & `aiko_split_qkv_write_bf16_kv`, FP8 Tensor-Core paged indexer MMA (`3.2–5.0×` faster), unified Split-KV MMA MQA (`mqa_decode_mma_unified_kernel` + `mqa_split_kv_merge_kernel`, `8.9×` faster at 2K, scratch pre-allocated in `aiko_init()`), and `T2_grp` MoE cutoff lowered to `M >= 2` (retaining `sm2 <= 16384` for occupancy)
+  - Optional `AIKO_GDP_WY=1` 2-stage fused BF16-intermediate WY GDP prefill (default OFF = faster serial kernel at `4K`/`8K`)
+  - Lossless screened BF16 LM head (INT8-g32 + INT6-g64 + Had1Bit draft) with `cublasLt` BF16→FP32 fast path for **`M > 8`**, side-stream routed MoE overlap, and empirical SM120 GEMV/GEMM cutoffs (`moe_decode_t1_max_m=6`, `AIKO_LMHEAD_INT6_MAX_M=3`)
+  - `aiko-infer` & `vllm-rust-serve`: removed 66 GDP memsets + 2 blocking syncs from `reset_sequence_state()`, collapsed solo DMA to 1 contiguous 56B H2D transfer, `guard`ed `target_hidden_save` copy to last chunk, tuned `long_ctx` graph keys (`>= 320`, `b_pad <= 8` batched), added zero-copy `submit_stream_cb` + `record_native_token` + zero-DOM SSE formatting (`max_t = 8192`)
+  - Continuous batching (`2,048` paged KV blocks = `131,072` tok, `128` GDP slots, `BS=1..64`), bucket-padded CUDA graphs for both decode and async MTP update, and dynamic `BS=2` MTP (`k=1..2` via `DynamicMtpController`)
 - **Verified Live WebUI Benchmark Modal (`http://127.0.0.1:8105/`):**
-  - Chat Drawer `"hi"` → `"Hi! How can I help you today?"` (`66 tok · 465.6 tok/s · TTFT 28 ms`), zero `chat_template` or empty-content errors
-  - Benchmark Modal (`Model: NemoChonk-Nano-95B-A7B-Preview`, `GPU` populated): `Conversation` **`361.9 tok/s`** (`TTFT 33ms`), `Structured JSON` **`490.3 tok/s`** (`TTFT 34ms`), `Prose` **`366.1 tok/s`** (`TTFT 30ms`), `Prefill (16K)` **`23,218 tok/s`** (`TTFT 605ms`)
-- **Quality Gate:** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS, `cargo test --workspace --release` **28/28 PASS**, `dumpbin /dependents` confirms **ZERO Python / PyTorch / LibTorch** DLLs.
+  - Chat Drawer `"Say hello in one short sentence."` → `"Hello!"` (`94 tok · 435.4 tok/s · TTFT 34 ms`), zero console/network errors, zero `chat_template` or empty-content errors
+  - Benchmark Modal (`Model: NemoChonk-Nano-95B-A7B-Preview`, `GPU: RTX PRO 6000 Blackwell Workstation Edition + RTX 5080`): `Conversation` **`393.3 tok/s`** (`TTFT 31ms`), `Structured JSON` **`473.5 tok/s`** (`TTFT 34ms`), `Prose` **`346.2 tok/s`** (`TTFT 28ms`), `Prefill (16K)` **`25,158 tok/s`** (`TTFT 562ms`)
+- **Quality Gate:** `cargo fmt --all -- --check` PASS, `cargo clippy --workspace --all-targets -- -D warnings` PASS, `cargo test --workspace --release` **28/28 PASS**, `dumpbin /dependents` confirms **ZERO Python / PyTorch / LibTorch** DLLs in both `vllm-rust-serve.exe` and `aiko_kernels.dll`.
 
 ---
 
