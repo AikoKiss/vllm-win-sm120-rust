@@ -184,6 +184,11 @@ pub fn preprocess_image(
     if orig_w == 0 || orig_h == 0 {
         return Err("image has zero dimension".into());
     }
+    if orig_w > 16_384 || orig_h > 16_384 || (orig_w as u64) * (orig_h as u64) > 100_000_000 {
+        return Err(format!(
+            "image dimensions {orig_w}x{orig_h} exceed safety limit (max 16384/side, 100M pixels)"
+        ));
+    }
     let rgba = dyn_img.to_rgba8();
     let mut rgb_buf = image::RgbImage::new(orig_w, orig_h);
     for (x, y, px) in rgba.enumerate_pixels() {
@@ -679,5 +684,54 @@ mod tests {
         assert_eq!(&m[0..8], &[0, 10, 100, 110, 1, 11, 101, 111]);
         // Second merged patch (mr=0, mc=1): columns 2,3
         assert_eq!(&m[8..16], &[20, 30, 120, 130, 21, 31, 121, 131]);
+    }
+
+    #[test]
+    fn preprocess_handles_1x1_grayscale_and_rgba() {
+        let cfg = VisionEncoderConfig {
+            image_token_id: 10,
+            image_break_token_id: 12,
+            image_end_token_id: 13,
+            intermediate_size: 6144,
+            num_hidden_layers: 30,
+            num_attention_heads: 16,
+            mm_projector_id: "patch_merge".into(),
+            spatial_merge_size: 2,
+            hidden_size: 2048,
+            num_channels: 3,
+            image_size: 1540,
+            max_image_size: Some(1540),
+            patch_size: 14,
+            rope_theta: 10000.0,
+            add_pre_mm_projector_layer_norm: true,
+            adapter_bias: false,
+            projector_gelu_tanh_approximate: true,
+        };
+        // 1x1 grayscale PNG
+        let mut buf1 = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(1, 1, image::Luma([128])))
+            .write_to(&mut buf1, image::ImageFormat::Png)
+            .unwrap();
+        let p1 = preprocess_image(&buf1.into_inner(), &cfg).unwrap();
+        assert_eq!((p1.width_tokens, p1.height_tokens), (1, 1));
+        assert_eq!(p1.marker_tokens, vec![10, 13]);
+
+        // Transparent RGBA pixel should composite over white (255, 255, 255)
+        let mut buf2 = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            28,
+            28,
+            image::Rgba([0, 0, 0, 0]),
+        ))
+        .write_to(&mut buf2, image::ImageFormat::Png)
+        .unwrap();
+        let p2 = preprocess_image(&buf2.into_inner(), &cfg).unwrap();
+        assert_eq!((p2.width_tokens, p2.height_tokens), (1, 1));
+        let ch0 = f32::from_bits((p2.patches_bf16[0] as u32) << 16);
+        let expect_white = (1.0 - DATASET_MEAN[0]) / DATASET_STD[0];
+        assert!((ch0 - expect_white).abs() < 0.02, "ch0={ch0} expect={expect_white}");
+
+        // Corrupt bytes -> clean Err
+        assert!(preprocess_image(b"not an image", &cfg).is_err());
     }
 }

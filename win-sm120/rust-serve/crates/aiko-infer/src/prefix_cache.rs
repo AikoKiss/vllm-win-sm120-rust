@@ -8,6 +8,7 @@
 
 use crate::model::KV_BLOCK_SIZE;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Default maximum host-RAM GDP snapshots (each ~28–30 MiB depending on GDP layer count).
 pub const DEFAULT_MAX_GDP_SNAPS: usize = 64;
@@ -34,14 +35,14 @@ pub fn hash_block(parent: u128, tokens: &[u32; KV_BLOCK_SIZE], mm_salt: u64) -> 
 
 /// Saved GDP + hidden snapshot captured at an exact `KV_BLOCK_SIZE` token boundary:
 /// `(boundary_tokens, conv_bytes, ssm_bytes, last_hidden_bf16)`.
-pub type PendingGdpSnap = (usize, Vec<u8>, Vec<u8>, Vec<u8>);
+pub type PendingGdpSnap = (usize, Arc<Vec<u8>>, Arc<Vec<u8>>, Arc<Vec<u8>>);
 
 /// Host-RAM snapshot of all GDP layers' conv + SSM states and the final-normed
 /// hidden state at the last token of a cached 64-token block boundary.
 pub struct GdpSnapshot {
-    pub conv_bytes: Vec<u8>,
-    pub ssm_bytes: Vec<u8>,
-    pub last_hidden_bf16: Vec<u8>,
+    pub conv_bytes: Arc<Vec<u8>>,
+    pub ssm_bytes: Arc<Vec<u8>>,
+    pub last_hidden_bf16: Arc<Vec<u8>>,
     pub mtp_cached: bool,
     pub last_access: u64,
 }
@@ -63,12 +64,12 @@ pub struct PrefixMatch {
     pub block_hashes: Vec<u128>,
     /// Whether `mtp_kv_bf16` and `mtp_idx_k` are populated for all matched blocks.
     pub mtp_cached: bool,
-    /// Cloned/copied GDP conv state bytes (host RAM).
-    pub conv_bytes: Vec<u8>,
-    /// Cloned/copied GDP SSM state bytes (host RAM).
-    pub ssm_bytes: Vec<u8>,
-    /// Final-normed BF16 hidden state at token `hit_tokens - 1` (for lossless MTP resume).
-    pub last_hidden_bf16: Vec<u8>,
+    /// Zero-copy Arc handle to GDP conv state bytes (host RAM).
+    pub conv_bytes: Arc<Vec<u8>>,
+    /// Zero-copy Arc handle to GDP SSM state bytes (host RAM).
+    pub ssm_bytes: Arc<Vec<u8>>,
+    /// Zero-copy Arc handle to final-normed BF16 hidden state at token `hit_tokens - 1`.
+    pub last_hidden_bf16: Arc<Vec<u8>>,
 }
 
 impl PrefixMatch {
@@ -211,9 +212,9 @@ impl PrefixCache {
             hit_blocks: chain_phys,
             block_hashes: chain_hashes,
             mtp_cached: best_all_mtp,
-            conv_bytes: snap.conv_bytes.clone(),
-            ssm_bytes: snap.ssm_bytes.clone(),
-            last_hidden_bf16: snap.last_hidden_bf16.clone(),
+            conv_bytes: Arc::clone(&snap.conv_bytes),
+            ssm_bytes: Arc::clone(&snap.ssm_bytes),
+            last_hidden_bf16: Arc::clone(&snap.last_hidden_bf16),
         })
     }
 
@@ -276,6 +277,122 @@ impl PrefixCache {
             };
             self.gdp_snaps.remove(&victim);
         }
+    }
+
+    /// Immediately publish full blocks `0..n_full` of an *active* (still-decoding) sequence into
+    /// the cache with `ref_count = 1`, plus its host-RAM GDP snapshot, so concurrent requests
+    /// arriving while this sequence decodes can immediately hit its shared prefix.
+    ///
+    /// Returns `(updated_pinned_hashes, evicted_phys_blocks_to_free)`.
+    /// Any block whose hash already exists in cache on a *different* physical block is left alone
+    /// (the active sequence retains ownership of its own physical block until `commit_and_free`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_active_prefix(
+        &mut self,
+        tokens: &[u32],
+        mm_salt: u64,
+        block_table: &[i32],
+        n_full: usize,
+        mtp_cached: bool,
+        snap: Option<PendingGdpSnap>,
+        already_pinned_hashes: &[u128],
+    ) -> (Vec<u128>, Vec<i32>) {
+        let mut evicted_to_free = Vec::new();
+        let mut pinned = already_pinned_hashes.to_vec();
+        if !self.enabled || n_full == 0 {
+            return (pinned, evicted_to_free);
+        }
+        let max_n = n_full
+            .min(tokens.len() / KV_BLOCK_SIZE)
+            .min(block_table.len());
+        let tick = self.next_tick();
+        let mut parent = 0u128;
+        let mut snap_hash: Option<u128> = None;
+        let snap_blocks = snap.as_ref().map(|(tok_cnt, _, _, _)| tok_cnt / KV_BLOCK_SIZE);
+        let mut contiguous_pinned = true;
+
+        for b in 0..max_n {
+            let start = b * KV_BLOCK_SIZE;
+            let arr: &[u32; KV_BLOCK_SIZE] = tokens[start..start + KV_BLOCK_SIZE]
+                .try_into()
+                .expect("slice len == KV_BLOCK_SIZE");
+            let h = hash_block(parent, arr, mm_salt);
+            let pb = block_table[b];
+
+            if b < already_pinned_hashes.len() && already_pinned_hashes[b] == h {
+                if let Some(e) = self.blocks.get_mut(&h) {
+                    e.last_access = tick;
+                    if mtp_cached {
+                        e.mtp_cached = true;
+                    }
+                }
+            } else if let Some(existing) = self.blocks.get_mut(&h) {
+                existing.last_access = tick;
+                if mtp_cached {
+                    existing.mtp_cached = true;
+                }
+                if existing.phys_block == pb && contiguous_pinned {
+                    existing.ref_count = existing.ref_count.saturating_add(1);
+                    if b == pinned.len() {
+                        pinned.push(h);
+                    }
+                } else {
+                    contiguous_pinned = false;
+                }
+            } else if contiguous_pinned {
+                while self.blocks.len() >= self.max_cached_blocks {
+                    if let Some(ev_pb) = self.evict_one_unpinned() {
+                        evicted_to_free.push(ev_pb);
+                    } else {
+                        break;
+                    }
+                }
+                if self.blocks.len() >= self.max_cached_blocks {
+                    contiguous_pinned = false;
+                } else {
+                    if let Some(old_h) = self.phys_to_hash.insert(pb, h) {
+                        self.blocks.remove(&old_h);
+                        self.gdp_snaps.remove(&old_h);
+                    }
+                    self.blocks.insert(
+                        h,
+                        CachedBlock {
+                            phys_block: pb,
+                            tokens: *arr,
+                            mm_salt,
+                            ref_count: 1,
+                            last_access: tick,
+                            mtp_cached,
+                        },
+                    );
+                    if b == pinned.len() {
+                        pinned.push(h);
+                    }
+                }
+            }
+            if snap_blocks == Some(b + 1) && self.blocks.contains_key(&h) {
+                snap_hash = Some(h);
+            }
+            parent = h;
+        }
+
+        if let (Some(sh), Some((_, conv_bytes, ssm_bytes, last_hidden_bf16))) = (snap_hash, snap) {
+            if !self.gdp_snaps.contains_key(&sh) {
+                self.evict_gdp_if_full();
+            }
+            self.gdp_snaps.insert(
+                sh,
+                GdpSnapshot {
+                    conv_bytes,
+                    ssm_bytes,
+                    last_hidden_bf16,
+                    mtp_cached,
+                    last_access: tick,
+                },
+            );
+        }
+
+        (pinned, evicted_to_free)
     }
 
     /// Insert newly populated full blocks (indices `0..n_full` of `block_table`) into the cache,
@@ -421,7 +538,12 @@ mod tests {
         let mut cache = PrefixCache::new(64);
         let t1 = mk_tokens(200, 1); // 3 full blocks (192 toks) + 8 tail
         let bt1 = vec![0, 1, 2, 3];
-        let snap = Some((192, vec![1u8; 8], vec![2u8; 16], vec![3u8; 6]));
+        let snap = Some((
+            192,
+            Arc::new(vec![1u8; 8]),
+            Arc::new(vec![2u8; 16]),
+            Arc::new(vec![3u8; 6]),
+        ));
         let freed = cache.commit_prefix_blocks(&t1, 0, &bt1, 3, true, snap, &[]);
         assert_eq!(freed, vec![3]);
         assert_eq!(cache.cached_block_count(), 3);
@@ -434,15 +556,53 @@ mod tests {
         assert_eq!(m.hit_tokens(), 192);
         assert!(m.is_linear());
         assert!(m.mtp_cached);
-        assert_eq!(m.conv_bytes, vec![1u8; 8]);
-        assert_eq!(m.ssm_bytes, vec![2u8; 16]);
-        assert_eq!(m.last_hidden_bf16, vec![3u8; 6]);
+        assert_eq!(*m.conv_bytes, vec![1u8; 8]);
+        assert_eq!(*m.ssm_bytes, vec![2u8; 16]);
+        assert_eq!(*m.last_hidden_bf16, vec![3u8; 6]);
 
         // Different mm_salt -> must miss!
         assert!(cache.match_prefix(&t2, 42).is_none());
 
         // Exact length == cached tokens -> must leave at least 1 token uncached (no snapshot at block 1).
         assert!(cache.match_prefix(&t1[..192], 0).is_none());
+    }
+
+    #[test]
+    fn publish_active_prefix_shares_and_unpins_cleanly() {
+        let mut cache = PrefixCache::new(64);
+        let t1 = mk_tokens(200, 7);
+        let bt1 = vec![0, 1, 2, 3];
+        let snap = Some((
+            192,
+            Arc::new(vec![5u8; 8]),
+            Arc::new(vec![6u8; 16]),
+            Arc::new(vec![7u8; 6]),
+        ));
+        let (pinned, evicted) = cache.publish_active_prefix(&t1, 0, &bt1, 3, true, snap, &[]);
+        assert!(evicted.is_empty());
+        assert_eq!(pinned.len(), 3);
+        assert!(cache.is_phys_pinned(0));
+        assert!(cache.is_phys_pinned(2));
+
+        // Second concurrent request immediately hits the published active prefix!
+        let mut t2 = t1[..192].to_vec();
+        t2.extend(mk_tokens(20, 13));
+        let m2 = cache.match_prefix(&t2, 0).expect("active prefix should hit");
+        assert_eq!(m2.hit_tokens(), 192);
+        assert!(m2.mtp_cached);
+        cache.pin_hashes(&m2.block_hashes);
+
+        // First request finishes and releases its pins; blocks stay pinned by req 2.
+        let freed1 = cache.commit_prefix_blocks(&t1, 0, &bt1, 3, true, None, &pinned);
+        assert_eq!(freed1, vec![3]);
+        assert!(cache.is_phys_pinned(0));
+
+        // Second request finishes; refcounts return to 0 and all blocks are evictable.
+        let bt2 = vec![0, 1, 2, 4];
+        let freed2 = cache.commit_prefix_blocks(&t2, 0, &bt2, 3, true, None, &m2.block_hashes);
+        assert_eq!(freed2, vec![4]);
+        assert!(!cache.is_phys_pinned(0));
+        assert!(cache.evict_one_unpinned().is_some());
     }
 
     #[test]
@@ -455,7 +615,7 @@ mod tests {
             &[0, 1, 2],
             2,
             false,
-            Some((128, vec![1], vec![2], vec![3])),
+            Some((128, Arc::new(vec![1]), Arc::new(vec![2]), Arc::new(vec![3]))),
             &[],
         );
         let m = cache.match_prefix(&t1, 0).unwrap();

@@ -48,9 +48,21 @@ pub fn apply_penalties_f32(
     if !params.has_penalties() || token_counts.is_empty() {
         return;
     }
-    let rep = params.repetition_penalty;
-    let freq = params.frequency_penalty;
-    let pres = params.presence_penalty;
+    let rep = if params.repetition_penalty.is_finite() && params.repetition_penalty > 0.0 {
+        params.repetition_penalty
+    } else {
+        1.0
+    };
+    let freq = if params.frequency_penalty.is_finite() {
+        params.frequency_penalty
+    } else {
+        0.0
+    };
+    let pres = if params.presence_penalty.is_finite() {
+        params.presence_penalty
+    } else {
+        0.0
+    };
     let v = logits.len();
     for (&tid, &cnt) in token_counts {
         let i = tid as usize;
@@ -58,6 +70,10 @@ pub fn apply_penalties_f32(
             continue;
         }
         let mut l = logits[i];
+        if !l.is_finite() {
+            logits[i] = f32::NEG_INFINITY;
+            continue;
+        }
         if (rep - 1.0).abs() > 1e-6 {
             l = if l > 0.0 { l / rep } else { l * rep };
         }
@@ -67,7 +83,7 @@ pub fn apply_penalties_f32(
         if pres != 0.0 {
             l -= pres;
         }
-        logits[i] = l;
+        logits[i] = if l.is_finite() { l } else { f32::NEG_INFINITY };
     }
 }
 
@@ -145,7 +161,7 @@ pub fn sample_logits_f32(
     for ch in chunks {
         for lane in 0..8 {
             let v = ch[lane];
-            if v > best_vals[lane] {
+            if v.is_finite() && v > best_vals[lane] {
                 best_vals[lane] = v;
                 best_idxs[lane] = base + lane as u32;
             }
@@ -163,10 +179,18 @@ pub fn sample_logits_f32(
     }
     for (i, &v) in rem.iter().enumerate() {
         let idx = base + i as u32;
-        if v > max_logit {
+        if v.is_finite() && v > max_logit {
             max_logit = v;
             argmax = idx;
         }
+    }
+    if !max_logit.is_finite() {
+        return SampleOutput {
+            token_id: argmax,
+            logprob: 0.0,
+            prob: 1.0,
+            top_logprobs: Vec::new(),
+        };
     }
 
     let collect_top = |log_denom: f32, inv_temp: f32, out: &mut Vec<(u32, f32)>| {
@@ -638,5 +662,30 @@ mod tests {
         );
         assert_eq!(acc_g, 1);
         assert_eq!(out, vec![20, 20]);
+    }
+
+    #[test]
+    fn test_non_finite_logits_and_extreme_penalties() {
+        let mut logits = vec![f32::NAN, f32::INFINITY, 1.5, 3.0, f32::NEG_INFINITY];
+        let mut counts = std::collections::HashMap::new();
+        counts.insert(0u32, 2);
+        counts.insert(3u32, 1);
+        let p = SamplingParams {
+            temperature: 0.0,
+            repetition_penalty: 0.0, // guarded to 1.0
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ..Default::default()
+        };
+        apply_penalties_f32(&mut logits, &counts, &p);
+        assert!(logits[0].is_infinite() && logits[0].is_sign_negative());
+        let mut rng = SplitMix64::new(42);
+        let mut scratch = Vec::new();
+        let out = sample_logits_f32(&logits, &p, &mut rng, &mut scratch, 0);
+        assert_eq!(out.token_id, 3);
+
+        let all_nan = vec![f32::NAN; 16];
+        let out2 = sample_logits_f32(&all_nan, &p, &mut rng, &mut scratch, 0);
+        assert_eq!(out2.token_id, 0);
     }
 }

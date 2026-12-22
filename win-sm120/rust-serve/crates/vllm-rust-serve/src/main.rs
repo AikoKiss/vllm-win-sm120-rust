@@ -322,24 +322,43 @@ fn parse_chat_messages_json(req_json: &serde_json::Value) -> Vec<ChatMessage> {
         .unwrap_or_default()
 }
 
+fn parse_token_id_array(arr: &[serde_json::Value], vocab_size: usize) -> Result<Vec<u32>, String> {
+    let mut ids = Vec::with_capacity(arr.len());
+    for (idx, x) in arr.iter().enumerate() {
+        let Some(v) = x.as_u64() else {
+            return Err(format!(
+                "invalid token ID at index {idx}: expected non-negative integer"
+            ));
+        };
+        if v >= vocab_size as u64 {
+            return Err(format!(
+                "token ID {v} at index {idx} out of range (vocab_size={vocab_size})"
+            ));
+        }
+        ids.push(v as u32);
+    }
+    Ok(ids)
+}
+
 fn parse_completion_prompts(
     req_json: &serde_json::Value,
     eng: &AikoNativeEngine,
     add_special: bool,
-) -> (Vec<Vec<u32>>, Vec<String>) {
+) -> Result<(Vec<Vec<u32>>, Vec<String>), String> {
     match req_json.get("prompt") {
-        Some(serde_json::Value::String(s)) => {
-            (vec![eng.tokenizer.encode(s, add_special, false)], vec![s.clone()])
-        }
+        Some(serde_json::Value::String(s)) => Ok((
+            vec![eng.tokenizer.encode(s, add_special, false)],
+            vec![s.clone()],
+        )),
         Some(serde_json::Value::Array(arr)) if !arr.is_empty() => {
-            if arr[0].is_u64() || arr[0].is_i64() {
-                let ids: Vec<u32> = arr
-                    .iter()
-                    .filter_map(|x| x.as_u64().map(|v| v as u32))
-                    .collect();
+            if arr[0].is_number() {
+                let ids = parse_token_id_array(arr, eng.vocab_size)?;
                 let txt = eng.tokenizer.decode(&ids, false);
-                (vec![ids], vec![txt])
+                Ok((vec![ids], vec![txt]))
             } else {
+                if arr.len() > 64 {
+                    return Err(format!("too many prompts ({} > 64)", arr.len()));
+                }
                 let mut toks_list = Vec::with_capacity(arr.len());
                 let mut txts_list = Vec::with_capacity(arr.len());
                 for item in arr {
@@ -347,26 +366,55 @@ fn parse_completion_prompts(
                         toks_list.push(eng.tokenizer.encode(s, add_special, false));
                         txts_list.push(s.to_string());
                     } else if let Some(sub) = item.as_array() {
-                        let ids: Vec<u32> = sub
-                            .iter()
-                            .filter_map(|x| x.as_u64().map(|v| v as u32))
-                            .collect();
+                        let ids = parse_token_id_array(sub, eng.vocab_size)?;
                         txts_list.push(eng.tokenizer.decode(&ids, false));
                         toks_list.push(ids);
+                    } else {
+                        return Err(
+                            "each element of prompt array must be a string or token-ID array"
+                                .into(),
+                        );
                     }
                 }
                 if toks_list.is_empty() {
-                    (vec![eng.tokenizer.encode("", add_special, false)], vec![String::new()])
-                } else {
-                    (toks_list, txts_list)
+                    return Err("prompt array must not be empty".into());
                 }
+                Ok((toks_list, txts_list))
             }
         }
-        _ => (
+        Some(serde_json::Value::Array(_)) => Err("prompt array must not be empty".into()),
+        Some(serde_json::Value::Null) | None => Ok((
             vec![eng.tokenizer.encode("", add_special, false)],
             vec![String::new()],
-        ),
+        )),
+        Some(_) => Err("prompt must be a string, token-ID array, or array of prompts".into()),
     }
+}
+
+fn validate_sampling_params(
+    temperature: f32,
+    top_p: f32,
+    min_p: f32,
+    presence_penalty: f32,
+    frequency_penalty: f32,
+    repetition_penalty: f32,
+) -> Result<(), String> {
+    if !temperature.is_finite() || temperature < 0.0 {
+        return Err("temperature must be a finite number >= 0.0".into());
+    }
+    if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
+        return Err("top_p must be a finite number in (0.0, 1.0]".into());
+    }
+    if !min_p.is_finite() || !(0.0..=1.0).contains(&min_p) {
+        return Err("min_p must be a finite number in [0.0, 1.0]".into());
+    }
+    if !repetition_penalty.is_finite() || repetition_penalty <= 0.0 {
+        return Err("repetition_penalty must be a finite number > 0.0".into());
+    }
+    if !presence_penalty.is_finite() || !frequency_penalty.is_finite() {
+        return Err("presence_penalty and frequency_penalty must be finite numbers".into());
+    }
+    Ok(())
 }
 
 fn format_prompt_logprobs_json(
@@ -1027,7 +1075,20 @@ async fn handle_request(
             }
             "/v1/load" => {
                 let collected = req.into_body().collect().await?.to_bytes();
-                let body: serde_json::Value = serde_json::from_slice(&collected).unwrap_or_default();
+                let body: serde_json::Value = if collected.is_empty() {
+                    serde_json::json!({})
+                } else {
+                    match serde_json::from_slice(&collected) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Ok(full_json(
+                                StatusCode::BAD_REQUEST,
+                                serde_json::json!({"error": {"message": format!("invalid JSON: {e}"), "type": "invalid_request_error"}})
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                };
                 let _guard = state.load_lock.lock().await;
                 let model_dir = body
                     .get("model_dir")
@@ -1234,14 +1295,12 @@ vllm:dynamic_mtp_k {}\n",
                 kv_pct,
                 snap.dynamic_mtp_k,
             );
-            return Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header(
-                    hyper::header::CONTENT_TYPE,
-                    "text/plain; version=0.0.4; charset=utf-8",
-                )
-                .body(Full::new(Bytes::from(body)).map_err(|e| match e {}).boxed())
-                .unwrap());
+            return Ok(full_bytes(
+                StatusCode::OK,
+                body.into_bytes(),
+                "text/plain; version=0.0.4; charset=utf-8",
+                None,
+            ));
         }
         if method == Method::POST
             && (path == "/v1/tokenize"
@@ -1250,17 +1309,30 @@ vllm:dynamic_mtp_k {}\n",
                 || path == "/v1/completions/render")
         {
             let raw = req.into_body().collect().await?.to_bytes();
-            let req_json: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+            let req_json: serde_json::Value = match serde_json::from_slice(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok(full_json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({"error": {"message": format!("invalid JSON: {e}"), "type": "invalid_request_error"}})
+                            .to_string(),
+                    ));
+                }
+            };
             if path == "/v1/detokenize" {
-                let ids: Vec<u32> = req_json
-                    .get("tokens")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_u64().map(|v| v as u32))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let ids = match req_json.get("tokens").and_then(|v| v.as_array()) {
+                    Some(a) => match parse_token_id_array(a, eng.vocab_size) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Ok(full_json(
+                                StatusCode::BAD_REQUEST,
+                                serde_json::json!({"error": {"message": e, "type": "invalid_request_error"}})
+                                    .to_string(),
+                            ));
+                        }
+                    },
+                    None => Vec::new(),
+                };
                 let prompt = eng.tokenizer.decode(&ids, false);
                 return Ok(full_json(
                     StatusCode::OK,
@@ -1304,11 +1376,16 @@ vllm:dynamic_mtp_k {}\n",
                     });
                 eng.encode_chat_full(&msgs, tools_json.as_deref(), reasoning_effort, enable_thinking)
             } else {
-                parse_completion_prompts(&req_json, eng, add_special)
-                    .0
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default()
+                match parse_completion_prompts(&req_json, eng, add_special) {
+                    Ok((plist, _)) => plist.into_iter().next().unwrap_or_default(),
+                    Err(e) => {
+                        return Ok(full_json(
+                            StatusCode::BAD_REQUEST,
+                            serde_json::json!({"error": {"message": e, "type": "invalid_request_error"}})
+                                .to_string(),
+                        ));
+                    }
+                }
             };
             if path == "/v1/tokenize" {
                 return Ok(full_json(
@@ -1373,7 +1450,21 @@ vllm:dynamic_mtp_k {}\n",
                     return Err(e);
                 }
             };
-            let req_json: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+            let req_json: serde_json::Value = match serde_json::from_slice(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    state
+                        .metrics
+                        .active_requests
+                        .fetch_sub(1, Ordering::Relaxed);
+                    state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                    return Ok(full_json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({"error": {"message": format!("invalid JSON: {e}"), "type": "invalid_request_error"}})
+                            .to_string(),
+                    ));
+                }
+            };
             let rid = state.dash.begin_request(&path, &req_json);
             let stream = req_json
                 .get("stream")
@@ -1433,6 +1524,26 @@ vllm:dynamic_mtp_k {}\n",
                 .get("repetition_penalty")
                 .and_then(|x| x.as_f64())
                 .unwrap_or(1.0) as f32;
+            if let Err(e) = validate_sampling_params(
+                temperature,
+                top_p,
+                min_p,
+                presence_penalty,
+                frequency_penalty,
+                repetition_penalty,
+            ) {
+                state
+                    .metrics
+                    .active_requests
+                    .fetch_sub(1, Ordering::Relaxed);
+                state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                state.dash.finish_request(&rid, 400, Some(e.clone()));
+                return Ok(full_json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({"error": {"message": e, "type": "invalid_request_error"}})
+                        .to_string(),
+                ));
+            }
             let ignore_eos = req_json
                 .get("ignore_eos")
                 .and_then(|x| x.as_bool())
@@ -1467,7 +1578,7 @@ vllm:dynamic_mtp_k {}\n",
                 }
                 _ => None,
             };
-            let (prompt_tokens, prompt_text_echo, mm_images, mm_salt) = if is_chat {
+            let (prompt_tokens, prompt_text_echo, all_prompts, mm_images, mm_salt) = if is_chat {
                 let (msgs, imgs, salt) = match parse_chat_messages_multimodal(&req_json, eng) {
                     Ok(v) => v,
                     Err(e) => {
@@ -1484,32 +1595,67 @@ vllm:dynamic_mtp_k {}\n",
                         ));
                     }
                 };
-                (
-                    eng.encode_chat_full(
-                        &msgs,
-                        tools_json.as_deref(),
-                        reasoning_effort.as_deref(),
-                        enable_thinking,
-                    ),
-                    String::new(),
-                    imgs,
-                    salt,
-                )
-            } else {
-                let (plist, tlist) = parse_completion_prompts(&req_json, eng, add_special);
-                (
-                    plist.into_iter().next().unwrap_or_default(),
-                    tlist.into_iter().next().unwrap_or_default(),
-                    Vec::new(),
-                    0,
-                )
-            };
-            if prompt_tokens.len() >= eng.max_seq_len {
-                let err_msg = format!(
-                    "This model's maximum context length is {} tokens, however your prompt has {} tokens.",
-                    eng.max_seq_len,
-                    prompt_tokens.len()
+                let pt = eng.encode_chat_full(
+                    &msgs,
+                    tools_json.as_deref(),
+                    reasoning_effort.as_deref(),
+                    enable_thinking,
                 );
+                (pt, String::new(), Vec::new(), imgs, salt)
+            } else {
+                let (plist, tlist) = match parse_completion_prompts(&req_json, eng, add_special) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        state
+                            .metrics
+                            .active_requests
+                            .fetch_sub(1, Ordering::Relaxed);
+                        state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                        state.dash.finish_request(&rid, 400, Some(e.clone()));
+                        return Ok(full_json(
+                            StatusCode::BAD_REQUEST,
+                            serde_json::json!({"error": {"message": e, "type": "invalid_request_error"}})
+                                .to_string(),
+                        ));
+                    }
+                };
+                let pairs: Vec<(Vec<u32>, String)> = plist.into_iter().zip(tlist).collect();
+                let (p0, t0) = pairs.first().cloned().unwrap_or_default();
+                (p0, t0, pairs, Vec::new(), 0)
+            };
+            let allow_zero_mt = !is_chat && prompt_logprobs_k.is_some();
+            let req_max_tok_raw = req_json
+                .get("max_tokens")
+                .or_else(|| req_json.get("max_completion_tokens"))
+                .and_then(|x| x.as_u64());
+            let zero_gen_ok = allow_zero_mt && req_max_tok_raw == Some(0);
+            let ctx_bad = |pt: &[u32]| {
+                pt.is_empty()
+                    || if zero_gen_ok {
+                        pt.len() > eng.max_seq_len
+                    } else {
+                        pt.len() >= eng.max_seq_len
+                    }
+            };
+            let bad_prompt = if !is_chat && all_prompts.len() > 1 {
+                all_prompts.iter().find(|(p, _)| ctx_bad(p)).map(|(p, _)| p.len())
+            } else if ctx_bad(&prompt_tokens) {
+                Some(prompt_tokens.len())
+            } else {
+                None
+            };
+            if let Some(plen) = bad_prompt {
+                let (err_msg, code) = if plen == 0 {
+                    ("Prompt must contain at least 1 token.".to_string(), "invalid_request_error")
+                } else {
+                    (
+                        format!(
+                            "This model's maximum context length is {} tokens, however your prompt has {} tokens.",
+                            eng.max_seq_len, plen
+                        ),
+                        "context_length_exceeded",
+                    )
+                };
                 state
                     .metrics
                     .active_requests
@@ -1522,18 +1668,14 @@ vllm:dynamic_mtp_k {}\n",
                         "error": {
                             "message": err_msg,
                             "type": "invalid_request_error",
-                            "code": "context_length_exceeded"
+                            "code": code
                         }
                     })
                     .to_string(),
                 ));
             }
             let avail = eng.max_seq_len.saturating_sub(prompt_tokens.len()).max(1);
-            let allow_zero_mt = !is_chat && prompt_logprobs_k.is_some();
-            let max_tokens = req_json
-                .get("max_tokens")
-                .or_else(|| req_json.get("max_completion_tokens"))
-                .and_then(|x| x.as_u64())
+            let max_tokens = req_max_tok_raw
                 .map(|v| {
                     if allow_zero_mt && v == 0 {
                         0
@@ -2101,84 +2243,102 @@ vllm:dynamic_mtp_k {}\n",
             };
             let tok_for_plp = Arc::clone(&eng_c.tokenizer);
             let out = tokio::task::spawn_blocking(move || {
-                let mut choices = Vec::with_capacity(n_choices);
+                let prompts_to_run = if all_prompts.is_empty() {
+                    vec![(prompt_tokens, prompt_text_echo)]
+                } else {
+                    all_prompts
+                };
+                let mut choices = Vec::with_capacity(prompts_to_run.len() * n_choices);
+                let mut total_pt = 0usize;
                 let mut total_ct = 0usize;
-                let mut final_pt = pt_for_resp.len();
                 let mut final_cached = 0usize;
-                for ci in 0..n_choices {
-                    let mut sp_i = sp.clone();
-                    if let Some(s) = sp_i.seed {
-                        sp_i.seed = Some(s.wrapping_add(ci as u64));
-                    }
-                    let plp_k_i = if ci == 0 { prompt_logprobs_k } else { None };
-                    let (text, pt, ct, top_lps, plp_rows, gen_ids, stop_reason, cached_toks) =
-                        eng_c.generate_with_prompt_logprobs(
-                            prompt_tokens.clone(),
-                            &sp_i,
-                            logprobs_k,
-                            plp_k_i,
-                            allow_zero_mt,
-                            |chunk| {
-                                if !ttft_ns.swap(true, Ordering::AcqRel) {
-                                    metrics_ns.record_ttft(req_t0.elapsed().as_secs_f64() * 1000.0);
-                                }
-                                dash_ns.record_native_token(
-                                    &rid_ns,
-                                    &chunk.text,
-                                    "",
-                                    chunk.prompt_tokens,
-                                    chunk.completion_tokens,
-                                );
-                                true
-                            },
-                        )?;
-                    final_pt = pt;
-                    total_ct += ct;
-                    final_cached = cached_toks;
-                    let finish_reason = if stop_reason.is_some() {
-                        "stop"
-                    } else if ct >= max_tokens {
-                        "length"
+                for (pi, (p_toks, p_txt)) in prompts_to_run.into_iter().enumerate() {
+                    let p_avail = eng_c.max_seq_len.saturating_sub(p_toks.len()).max(1);
+                    let p_max_tokens = if allow_zero_mt && max_tokens == 0 {
+                        0
                     } else {
-                        "stop"
+                        max_tokens.min(p_avail).max(1)
                     };
-                    let lp_json = if logprobs_k > 0 {
-                        let arr: Vec<serde_json::Value> = top_lps
-                            .into_iter()
-                            .map(|step| {
-                                let mut m = serde_json::Map::new();
-                                for (tok, lp) in step {
-                                    m.insert(tok, serde_json::json!(lp));
-                                }
-                                serde_json::Value::Object(m)
-                            })
-                            .collect();
-                        serde_json::json!({ "top_logprobs": arr })
-                    } else {
-                        serde_json::Value::Null
-                    };
-                    let out_text = if echo {
-                        format!("{prompt_text_echo}{text}")
-                    } else {
-                        text
-                    };
-                    let mut c_obj = serde_json::json!({
-                        "index": ci,
-                        "text": out_text,
-                        "logprobs": lp_json,
-                        "finish_reason": finish_reason,
-                        "stop_reason": stop_reason,
-                    });
-                    if let Some(ref rows) = plp_rows {
-                        c_obj["prompt_logprobs"] =
-                            format_prompt_logprobs_json(&tok_for_plp, &pt_for_resp, rows);
+                    for ci in 0..n_choices {
+                        let mut sp_i = sp.clone();
+                        sp_i.max_tokens = p_max_tokens;
+                        if let Some(s) = sp_i.seed {
+                            sp_i.seed = Some(s.wrapping_add((pi * n_choices + ci) as u64));
+                        }
+                        let plp_k_i = if ci == 0 { prompt_logprobs_k } else { None };
+                        let (text, pt, ct, top_lps, plp_rows, gen_ids, stop_reason, cached_toks) =
+                            eng_c.generate_with_prompt_logprobs(
+                                p_toks.clone(),
+                                &sp_i,
+                                logprobs_k,
+                                plp_k_i,
+                                allow_zero_mt,
+                                |chunk| {
+                                    if !ttft_ns.swap(true, Ordering::AcqRel) {
+                                        metrics_ns
+                                            .record_ttft(req_t0.elapsed().as_secs_f64() * 1000.0);
+                                    }
+                                    dash_ns.record_native_token(
+                                        &rid_ns,
+                                        &chunk.text,
+                                        "",
+                                        chunk.prompt_tokens,
+                                        chunk.completion_tokens,
+                                    );
+                                    true
+                                },
+                            )?;
+                        if ci == 0 {
+                            total_pt += pt;
+                        }
+                        total_ct += ct;
+                        final_cached += cached_toks;
+                        let finish_reason = if stop_reason.is_some() {
+                            "stop"
+                        } else if ct >= p_max_tokens {
+                            "length"
+                        } else {
+                            "stop"
+                        };
+                        let lp_json = if logprobs_k > 0 {
+                            let arr: Vec<serde_json::Value> = top_lps
+                                .into_iter()
+                                .map(|step| {
+                                    let mut m = serde_json::Map::new();
+                                    for (tok, lp) in step {
+                                        m.insert(tok, serde_json::json!(lp));
+                                    }
+                                    serde_json::Value::Object(m)
+                                })
+                                .collect();
+                            serde_json::json!({ "top_logprobs": arr })
+                        } else {
+                            serde_json::Value::Null
+                        };
+                        let out_text = if echo {
+                            format!("{p_txt}{text}")
+                        } else {
+                            text
+                        };
+                        let mut c_obj = serde_json::json!({
+                            "index": pi * n_choices + ci,
+                            "text": out_text,
+                            "logprobs": lp_json,
+                            "finish_reason": finish_reason,
+                            "stop_reason": stop_reason,
+                        });
+                        if let Some(ref rows) = plp_rows {
+                            c_obj["prompt_logprobs"] =
+                                format_prompt_logprobs_json(&tok_for_plp, &p_toks, rows);
+                        }
+                        if return_token_ids {
+                            c_obj["token_ids"] = serde_json::json!(gen_ids);
+                        }
+                        choices.push(c_obj);
                     }
-                    if return_token_ids {
-                        c_obj["token_ids"] = serde_json::json!(gen_ids);
-                    }
-                    choices.push(c_obj);
                 }
-                Ok::<_, String>((choices, final_pt, total_ct, final_cached))
+                let _ = pt_for_resp;
+                Ok::<_, String>((choices, total_pt, total_ct, final_cached))
             })
             .await;
             return match out {

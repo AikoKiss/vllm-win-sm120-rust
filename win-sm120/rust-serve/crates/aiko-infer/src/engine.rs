@@ -350,6 +350,20 @@ fn non_mtp_blocks_needed(sub: &WorkerSubmit, max_kv_blocks: usize) -> usize {
 }
 
 #[inline]
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+#[inline]
+fn prefix_save_min_tokens() -> usize {
+    std::env::var("AIKO_PREFIX_MIN_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(256)
+        .max(KV_BLOCK_SIZE + 1)
+}
+
+#[inline]
 fn blocks_needed(seq_len: usize) -> usize {
     seq_len.div_ceil(KV_BLOCK_SIZE).max(1)
 }
@@ -396,7 +410,7 @@ impl PoolState {
         }
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
-            out.push(self.free_kv_blocks.pop_last().unwrap());
+            out.push(self.free_kv_blocks.pop_last()?);
         }
         Some(out)
     }
@@ -481,11 +495,14 @@ impl PoolState {
 }
 
 fn ensure_kv_blocks(seq: &mut ActiveSeq, target_tokens: usize, pools: &mut PoolState) -> bool {
-    let need = blocks_needed(target_tokens).min(MAX_BLOCKS_PER_SEQ);
-    if seq.block_table.len() >= need {
+    let raw_need = blocks_needed(target_tokens);
+    if raw_need > MAX_BLOCKS_PER_SEQ {
+        return false;
+    }
+    if seq.block_table.len() >= raw_need {
         return true;
     }
-    let add = need - seq.block_table.len();
+    let add = raw_need - seq.block_table.len();
     if let Some(extra) = pools.alloc_kv(add) {
         seq.block_table.extend(extra);
         true
@@ -746,6 +763,7 @@ fn run_solo_bs1_or_promote(
     vocab_size: usize,
     telemetry: &EngineTelemetry,
     use_block_verif: bool,
+    min_prefix_save_tokens: usize,
     pools: &mut PoolState,
     rx: &mpsc::Receiver<WorkerSubmit>,
     pending: &mut VecDeque<WorkerSubmit>,
@@ -760,7 +778,7 @@ fn run_solo_bs1_or_promote(
         .min(MAX_BLOCKS_PER_SEQ)
         .min(model.kv.num_kv_blocks);
 
-    let (hit_tokens, prefix_hashes, cached_last_h, cached_mtp_ok, restored_gdp) =
+    let (hit_tokens, mut prefix_hashes, cached_last_h, cached_mtp_ok, restored_gdp) =
         if let Some(m) = prefix_match {
             let ht = m.hit_tokens();
             let ph = m.block_hashes;
@@ -792,16 +810,18 @@ fn run_solo_bs1_or_promote(
         let _ = pools.alloc_gdp();
     }
 
-    let save_boundary = if prompt_len > KV_BLOCK_SIZE && pools.prefix_cache.is_enabled() {
-        let sb = ((prompt_len - 1) / KV_BLOCK_SIZE) * KV_BLOCK_SIZE;
-        if sb > hit_tokens && sb < prompt_len {
-            Some(sb)
+    let save_boundary =
+        if prompt_len >= min_prefix_save_tokens && pools.prefix_cache.is_enabled() {
+            let sb = ((prompt_len - 1) / KV_BLOCK_SIZE) * KV_BLOCK_SIZE;
+            if sb > hit_tokens && sb < prompt_len {
+                Some(sb)
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
+    let mut stage_gdp_slot = save_boundary.and_then(|_| pools.alloc_gdp());
 
     telemetry
         .prefix_cache_queries
@@ -857,6 +877,9 @@ fn run_solo_bs1_or_promote(
     mtp_ctrl.current_k = 5;
 
     if let Err(e) = attach_mm_if_needed(model, vision, &sub.mm_images, &sub.prompt_tokens) {
+        if let Some(st) = stage_gdp_slot.take() {
+            pools.free_gdp(st);
+        }
         pools.commit_and_free(
             &sub.prompt_tokens,
             sub.mm_salt,
@@ -876,8 +899,9 @@ fn run_solo_bs1_or_promote(
         hit_tokens,
         restored_gdp,
         save_boundary,
+        stage_gdp_slot,
         if cached_mtp_ok {
-            cached_last_h.as_deref()
+            cached_last_h.as_deref().map(Vec::as_slice)
         } else {
             None
         },
@@ -885,9 +909,12 @@ fn run_solo_bs1_or_promote(
         min_p_cutoff,
     );
     model.clear_active_mm_embeds();
-    let (pf_filt, pending_gdp_snap) = match pf_res {
+    let (pf_filt, staged_save_tokens) = match pf_res {
         Ok(r) => r,
         Err(e) => {
+            if let Some(st) = stage_gdp_slot.take() {
+                pools.free_gdp(st);
+            }
             pools.commit_and_free(
                 &sub.prompt_tokens,
                 sub.mm_salt,
@@ -903,9 +930,10 @@ fn run_solo_bs1_or_promote(
             return Err(e);
         }
     };
-    let n_full_commit = save_boundary
+    let n_full_commit = staged_save_tokens
         .map(|sb| sb / KV_BLOCK_SIZE)
         .unwrap_or(hit_blocks);
+    let mut pending_gdp_snap: Option<PendingGdpSnap> = None;
     let mut last_tok = if let Some(ref f) = pf_filt {
         sample_from_filtered(f, inv_temp, &params, &mut rng, &mut scratch)
     } else {
@@ -933,6 +961,17 @@ fn run_solo_bs1_or_promote(
             cached_tokens: hit_tokens,
             top_logprobs: Vec::new(),
         }));
+        if let (Some(tc), Some(st_slot)) = (staged_save_tokens, stage_gdp_slot.take()) {
+            if let (Ok((cb, sb)), Ok(lh)) = (
+                model.read_gdp_snapshot_pinned(st_slot),
+                model.read_staged_last_h(),
+            ) {
+                pending_gdp_snap = Some((tc, cb, sb, lh));
+            }
+            pools.free_gdp(st_slot);
+        } else if let Some(st_slot) = stage_gdp_slot.take() {
+            pools.free_gdp(st_slot);
+        }
         pools.commit_and_free(
             &sub.prompt_tokens,
             sub.mm_salt,
@@ -949,7 +988,7 @@ fn run_solo_bs1_or_promote(
     }
     let raw_piece = dec.push_token(tok, last_tok, true);
     let (piece, matched_stop0) = stop_filter.push(&raw_piece);
-    if sub
+    let send_err_or_stop = sub
         .chunk_tx
         .send(Ok(GenerationChunk {
             text: piece,
@@ -962,8 +1001,22 @@ fn run_solo_bs1_or_promote(
             top_logprobs: Vec::new(),
         }))
         .is_err()
-        || matched_stop0.is_some()
-    {
+        || matched_stop0.is_some();
+
+    // Token 0 is already on the wire! Now finalize the staged GDP snapshot via pinned DMA
+    // and publish the prefix immediately so concurrent arrivals hit it while we decode.
+    if let (Some(tc), Some(st_slot)) = (staged_save_tokens, stage_gdp_slot.take()) {
+        if let (Ok((cb, sb)), Ok(lh)) = (
+            model.read_gdp_snapshot_pinned(st_slot),
+            model.read_staged_last_h(),
+        ) {
+            pending_gdp_snap = Some((tc, cb, sb, lh));
+        }
+        pools.free_gdp(st_slot);
+    } else if let Some(st_slot) = stage_gdp_slot.take() {
+        pools.free_gdp(st_slot);
+    }
+    if send_err_or_stop {
         pools.commit_and_free(
             &sub.prompt_tokens,
             sub.mm_salt,
@@ -978,7 +1031,6 @@ fn run_solo_bs1_or_promote(
         }
         return Ok(None);
     }
-
     let mut target_pos = prompt_len;
     let mut commit_slot: i32 = 0;
     let mtp_start_pos = if cached_mtp_ok && hit_tokens > 0 && (prompt_len - hit_tokens + 1) <= model.sc.max_t {
@@ -1011,6 +1063,21 @@ fn run_solo_bs1_or_promote(
         return Err(e);
     }
     let mtp_cached_commit = mtp_full_covered && prompt_len <= model.sc.max_t + hit_tokens;
+    if pending_gdp_snap.is_some() {
+        let (new_pinned, evicted) = pools.prefix_cache.publish_active_prefix(
+            &sub.prompt_tokens,
+            sub.mm_salt,
+            &block_table,
+            n_full_commit,
+            mtp_cached_commit,
+            pending_gdp_snap.take(),
+            &prefix_hashes,
+        );
+        prefix_hashes = new_pinned;
+        for pb in evicted {
+            pools.free_kv_blocks.insert(pb);
+        }
+    }
 
     let mut emitted: Vec<u32> = Vec::with_capacity(6);
     let mut total_drafted = 0usize;
@@ -1240,13 +1307,30 @@ fn gpu_worker_loop(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
-    let mut bs2_mtp_ctrl = DynamicMtpController::new(DynamicMtpConfig {
-        max_k: 2,
+    let min_prefix_save_tokens = prefix_save_min_tokens();
+    let mut bs1_paged_mtp_ctrl = DynamicMtpController::new(DynamicMtpConfig {
+        max_k: MAX_SPEC_K as i64,
         min_k: 1,
         batch_size_caps: None,
         ema_alpha: 0.25,
         cooldown_steps: 4,
-        probe_steps: 24,
+        probe_steps: 8,
+        probe_threshold: 0.55,
+        hysteresis_margin: 0.02,
+        draft_cost_ratio: 0.055,
+        verify_cost_ratio: 0.14,
+        bs1_verify_cost_ratio: Some(0.028),
+        batch_verify_slope: 0.45,
+    })
+    .expect("valid bs1 DynamicMtpConfig");
+    bs1_paged_mtp_ctrl.current_k = 4;
+    let mut bs2_mtp_ctrl = DynamicMtpController::new(DynamicMtpConfig {
+        max_k: 3,
+        min_k: 1,
+        batch_size_caps: None,
+        ema_alpha: 0.25,
+        cooldown_steps: 4,
+        probe_steps: 20,
         probe_threshold: 0.40,
         hysteresis_margin: 0.03,
         draft_cost_ratio: 0.06,
@@ -1333,6 +1417,7 @@ fn gpu_worker_loop(
                         vocab_size,
                         &telemetry,
                         use_block_verif,
+                        min_prefix_save_tokens,
                         &mut pools,
                         &rx,
                         &mut pending,
@@ -1389,7 +1474,7 @@ fn gpu_worker_loop(
             while let Ok(sub) = rx.try_recv() {
                 pending.push_back(sub);
             }
-            let mut newly_admitted: Vec<WorkerSubmit> = Vec::new();
+            let mut newly_admitted: Vec<(WorkerSubmit, Option<PrefixMatch>)> = Vec::new();
             let mut admit_tok_sum = 0usize;
             while active.len() + newly_admitted.len() < MAX_BATCH_SEQS && !pending.is_empty() {
                 if requires_non_mtp_solo(pending.front().unwrap()) {
@@ -1402,33 +1487,62 @@ fn gpu_worker_loop(
                 {
                     break;
                 }
+                let front_pm = {
+                    let fp = pending.front().unwrap();
+                    pools.prefix_cache.match_prefix(&fp.prompt_tokens, fp.mm_salt)
+                };
+                let hit_toks = front_pm.as_ref().map(|m| m.hit_tokens()).unwrap_or(0);
+                let eff_suffix = front_len.saturating_sub(hit_toks);
+
                 if front_has_mm {
                     if newly_admitted.is_empty() {
-                        newly_admitted.push(pending.pop_front().unwrap());
+                        newly_admitted.push((pending.pop_front().unwrap(), front_pm));
                     }
                     break;
                 }
-                if !newly_admitted.is_empty() && !newly_admitted[0].mm_images.is_empty() {
+                if !newly_admitted.is_empty() && !newly_admitted[0].0.mm_images.is_empty() {
                     break;
                 }
-                if front_len > model.sc.max_t || front_len > MAX_BLOCKS_PER_SEQ * KV_BLOCK_SIZE {
+                // Cold shared-prefix burst: admit the first prompt solo so it publishes its shared
+                // prefix right after token 0, letting pending[1..N] hit it as one packed suffix batch!
+                if newly_admitted.is_empty()
+                    && active.is_empty()
+                    && front_pm.is_none()
+                    && front_len >= min_prefix_save_tokens
+                    && pending.len() >= 2
+                    && pools.prefix_cache.is_enabled()
+                    && pending[1].mm_salt == pending[0].mm_salt
+                    && common_prefix_len(&pending[0].prompt_tokens, &pending[1].prompt_tokens)
+                        >= min_prefix_save_tokens
+                {
+                    newly_admitted.push((pending.pop_front().unwrap(), None));
+                    break;
+                }
+                if eff_suffix > model.sc.max_t || front_len > MAX_BLOCKS_PER_SEQ * KV_BLOCK_SIZE {
                     if newly_admitted.is_empty() {
-                        newly_admitted.push(pending.pop_front().unwrap());
+                        newly_admitted.push((pending.pop_front().unwrap(), front_pm));
                     }
                     break;
                 }
                 if !newly_admitted.is_empty()
-                    && (admit_tok_sum + front_len > model.sc.max_t || front_len > 2048)
+                    && (admit_tok_sum + eff_suffix > model.sc.max_t || eff_suffix > 2048)
                 {
                     break;
                 }
-                if !newly_admitted.is_empty() && newly_admitted[0].prompt_tokens.len() > 2048 {
-                    break;
+                if !newly_admitted.is_empty() {
+                    let first_hit = newly_admitted[0]
+                        .1
+                        .as_ref()
+                        .map(|m| m.hit_tokens())
+                        .unwrap_or(0);
+                    if newly_admitted[0].0.prompt_tokens.len().saturating_sub(first_hit) > 2048 {
+                        break;
+                    }
                 }
                 let sub = pending.pop_front().unwrap();
-                admit_tok_sum += sub.prompt_tokens.len();
-                newly_admitted.push(sub);
-                if front_len > 2048 {
+                admit_tok_sum += eff_suffix;
+                newly_admitted.push((sub, front_pm));
+                if eff_suffix > 2048 {
                     break;
                 }
             }
@@ -1436,7 +1550,7 @@ fn gpu_worker_loop(
                 break;
             }
             if let Err(e) = model.drv.ensure_current() {
-                for s in newly_admitted {
+                for (s, _) in newly_admitted {
                     let _ = s.chunk_tx.send(Err(e.clone()));
                 }
                 break;
@@ -1446,14 +1560,8 @@ fn gpu_worker_loop(
             let mut adm_ok: Vec<WorkerSubmit> = Vec::with_capacity(newly_admitted.len());
             let mut adm_pmatch: Vec<Option<PrefixMatch>> = Vec::with_capacity(newly_admitted.len());
             let mut adm_hashes: Vec<Vec<u128>> = Vec::with_capacity(newly_admitted.len());
-            let use_single_prefix = newly_admitted.len() == 1;
-            for s in newly_admitted {
+            for (s, pm) in newly_admitted {
                 let nb = blocks_needed(s.prompt_tokens.len() + 8);
-                let pm = if use_single_prefix {
-                    pools.prefix_cache.match_prefix(&s.prompt_tokens, s.mm_salt)
-                } else {
-                    None
-                };
                 let (hit_blks, phashes, extra_nb) = if let Some(ref m) = pm {
                     (
                         m.hit_blocks.clone(),
@@ -1495,8 +1603,23 @@ fn gpu_worker_loop(
                 break;
             }
             let total_expected_bs = active.len() + adm_ok.len() + pending.len();
-            let all_short = adm_ok.iter().all(|s| s.prompt_tokens.len() <= 2048)
-                && adm_ok.iter().map(|s| s.prompt_tokens.len()).sum::<usize>() <= model.sc.max_t;
+            let eff_mtp_toks: usize = adm_ok
+                .iter()
+                .zip(adm_pmatch.iter())
+                .map(|(s, pm)| {
+                    let ht = pm.as_ref().map(|m| m.hit_tokens()).unwrap_or(0);
+                    let extra = usize::from(pm.as_ref().is_some_and(|m| m.mtp_cached && ht > 0));
+                    s.prompt_tokens.len().saturating_sub(ht) + extra
+                })
+                .sum();
+            let all_short = adm_ok
+                .iter()
+                .zip(adm_pmatch.iter())
+                .all(|(s, pm)| {
+                    let ht = pm.as_ref().map(|m| m.hit_tokens()).unwrap_or(0);
+                    s.prompt_tokens.len().saturating_sub(ht) <= 2048
+                })
+                && eff_mtp_toks <= model.sc.max_t;
             let can_mtp_pf = !disable_mtp
                 && model.w.mtp.is_some()
                 && model.has_screened_lm_head()
@@ -1516,6 +1639,7 @@ fn gpu_worker_loop(
                         .fetch_add(m.hit_tokens() as u64, Ordering::Relaxed);
                 }
             }
+            let mut single_stage_slot: Option<i32> = None;
             let pf_reqs: Vec<PagedPrefillReq<'_>> = adm_ok
                 .iter()
                 .zip(adm_blocks.iter())
@@ -1524,7 +1648,7 @@ fn gpu_worker_loop(
                 .map(|(((s, bt), &gs), pm)| {
                     let hit_tokens = pm.as_ref().map(|m| m.hit_tokens()).unwrap_or(0);
                     let save_boundary = if adm_ok.len() == 1
-                        && s.prompt_tokens.len() > KV_BLOCK_SIZE
+                        && s.prompt_tokens.len() >= min_prefix_save_tokens
                         && pools.prefix_cache.is_enabled()
                     {
                         let sb = ((s.prompt_tokens.len() - 1) / KV_BLOCK_SIZE) * KV_BLOCK_SIZE;
@@ -1533,6 +1657,12 @@ fn gpu_worker_loop(
                         } else {
                             None
                         }
+                    } else {
+                        None
+                    };
+                    let stage_gdp_slot = if save_boundary.is_some() {
+                        single_stage_slot = pools.alloc_gdp();
+                        single_stage_slot
                     } else {
                         None
                     };
@@ -1550,6 +1680,7 @@ fn gpu_worker_loop(
                         start_pos: hit_tokens,
                         has_init_first: pm.is_some(),
                         save_boundary,
+                        stage_gdp_slot,
                         cached_last_h,
                         inv_temp: if s.params.temperature <= 0.0 {
                             1.0
@@ -1583,7 +1714,7 @@ fn gpu_worker_loop(
             };
             model.clear_active_mm_embeds();
             match pf_res {
-                Ok(mut pf_outs) => {
+                Ok(pf_outs) => {
                     let mut first_toks = Vec::with_capacity(adm_ok.len());
                     let mut rngs = Vec::with_capacity(adm_ok.len());
                     let mut seeds = Vec::with_capacity(adm_ok.len());
@@ -1609,22 +1740,22 @@ fn gpu_worker_loop(
                     }
                     // Emit token 0 immediately (fast TTFT) and keep only surviving prompts for MTP prefill.
                     let mut survivors: Vec<(ActiveSeq, usize, usize)> = Vec::new();
-                    let mut hid_off = 0usize;
                     let mut rng_iter = rngs.into_iter();
                     let mut hash_iter = adm_hashes.into_iter();
                     let mut pm_iter = adm_pmatch.into_iter();
+                    let mut emitted_list: Vec<(ActiveSeq, bool, usize, usize, Option<usize>)> =
+                        Vec::with_capacity(adm_ok.len());
                     for (i, ((sub, bt), gs)) in
                         adm_ok.into_iter().zip(adm_blocks).zip(adm_gdp).enumerate()
                     {
                         let tok0 = first_toks[i];
                         let prompt_len = sub.prompt_tokens.len();
-                        let pm_i = pm_iter.next().unwrap();
+                        let pm_i = pm_iter.next().flatten();
                         let hit_tokens = pm_i.as_ref().map(|m| m.hit_tokens()).unwrap_or(0);
                         let cached_mtp_ok = pm_i.as_ref().is_some_and(|m| m.mtp_cached);
-                        let phashes = hash_iter.next().unwrap();
-                        let saved_gdp = pf_outs[i].saved_gdp.take();
-                        let cur_hid_off = hid_off;
-                        hid_off += prompt_len;
+                        let phashes = hash_iter.next().unwrap_or_default();
+                        let cur_hid_off = pf_outs[i].hidden_offset;
+                        let staged_tc = pf_outs[i].staged_save_tokens;
                         let mut seq_params = sub.params;
                         seq_params.max_tokens = seq_params
                             .max_tokens
@@ -1635,6 +1766,8 @@ fn gpu_worker_loop(
                             && (prompt_len - hit_tokens + 1) <= model.sc.max_t
                         {
                             hit_tokens - 1
+                        } else if hit_tokens > 0 {
+                            hit_tokens
                         } else {
                             prompt_len.saturating_sub(model.sc.max_t)
                         };
@@ -1644,14 +1777,14 @@ fn gpu_worker_loop(
                             prompt_tokens_owned: sub.prompt_tokens,
                             mm_salt: sub.mm_salt,
                             prefix_hashes: phashes,
-                            pending_gdp_snap: saved_gdp,
+                            pending_gdp_snap: None,
                             mtp_prefill_done: false,
                             greedy: seq_params.temperature <= 0.0,
                             screened_ok: is_screened_compatible(&seq_params),
                             stop_filter: StopFilter::new(&seq_params.stop),
                             params: seq_params,
                             req_seed: seeds[i],
-                            rng: rng_iter.next().unwrap(),
+                            rng: rng_iter.next().unwrap_or_else(|| SplitMix64::new(seeds[i])),
                             dec: Utf8TokenDecoder::default(),
                             block_table: bt,
                             gdp_slot: gs,
@@ -1664,6 +1797,32 @@ fn gpu_worker_loop(
                             dead: false,
                         };
                         let (_, fin) = emit_tokens(&tok, &mut seq, &[tok0]);
+                        emitted_list.push((seq, fin, cur_hid_off, mtp_start_pos, staged_tc));
+                    }
+                    // Token 0 is already on the wire! Finalize any staged GDP snapshot via pinned DMA.
+                    let finalized_snap = if let Some(st_slot) = single_stage_slot.take() {
+                        let tc_opt = emitted_list.iter().find_map(|x| x.4);
+                        let res = if let Some(tc) = tc_opt {
+                            match (
+                                model.read_gdp_snapshot_pinned(st_slot),
+                                model.read_staged_last_h(),
+                            ) {
+                                (Ok((cb, sb)), Ok(lh)) => Some((tc, cb, sb, lh)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        pools.free_gdp(st_slot);
+                        res
+                    } else {
+                        None
+                    };
+                    let mut snap_slot = finalized_snap;
+                    for (mut seq, fin, cur_hid_off, mtp_start_pos, staged_tc) in emitted_list {
+                        if staged_tc.is_some() {
+                            seq.pending_gdp_snap = snap_slot.take();
+                        }
                         if fin {
                             let n_full = seq
                                 .pending_gdp_snap
@@ -1716,6 +1875,25 @@ fn gpu_worker_loop(
                             }
                         }
                     }
+                    // Immediately publish newly staged prefixes so queued shared-prefix requests hit them!
+                    for (seq, _, _) in &mut survivors {
+                        if let Some(snap) = seq.pending_gdp_snap.take() {
+                            let n_full = snap.0 / KV_BLOCK_SIZE;
+                            let (new_pinned, evicted) = pools.prefix_cache.publish_active_prefix(
+                                &seq.prompt_tokens_owned,
+                                seq.mm_salt,
+                                &seq.block_table,
+                                n_full,
+                                seq.mtp_prefill_done,
+                                Some(snap),
+                                &seq.prefix_hashes,
+                            );
+                            seq.prefix_hashes = new_pinned;
+                            for pb in evicted {
+                                pools.free_kv_blocks.insert(pb);
+                            }
+                        }
+                    }
                     for (seq, _, _) in survivors {
                         active.push(seq);
                     }
@@ -1723,6 +1901,9 @@ fn gpu_worker_loop(
                     dev_draft0_ready = false;
                 }
                 Err(e) => {
+                    if let Some(st_slot) = single_stage_slot.take() {
+                        pools.free_gdp(st_slot);
+                    }
                     eprintln!("[aiko-infer] batched prefill error: {e}");
                     for ((sub, (bt, gs)), ph) in adm_ok
                         .into_iter()
@@ -1751,13 +1932,11 @@ fn gpu_worker_loop(
         let desired_k = if disable_mtp || !all_screened || !all_mtp_synced || model.w.mtp.is_none()
         {
             0
-        } else if b_cnt <= 2 {
+        } else if b_cnt == 1 {
+            bs1_paged_mtp_ctrl.select_k(1) as usize
+        } else if b_cnt == 2 {
             if batch_k_bs2 == 0 {
-                if all_greedy {
-                    1
-                } else {
-                    bs2_mtp_ctrl.select_k(b_cnt as i64) as usize
-                }
+                bs2_mtp_ctrl.select_k(2) as usize
             } else {
                 batch_k_bs2
             }
@@ -1817,13 +1996,33 @@ fn gpu_worker_loop(
 
         // Allocate `k` temporary GDP slots per sequence (slot 0 = existing committed `gdp_slot`).
         let mut dst_slots_all: Vec<Vec<i32>> = Vec::with_capacity(b_cnt);
+        let mut gdp_ok = true;
         for seq in &active {
             let mut v = Vec::with_capacity(k + 1);
             v.push(seq.gdp_slot);
             for _ in 0..k {
-                v.push(pools.alloc_gdp().unwrap());
+                if let Some(sl) = pools.alloc_gdp() {
+                    v.push(sl);
+                } else {
+                    gdp_ok = false;
+                    break;
+                }
             }
             dst_slots_all.push(v);
+            if !gdp_ok {
+                break;
+            }
+        }
+        if !gdp_ok {
+            for ds in dst_slots_all.drain(..) {
+                for &sl in &ds[1..] {
+                    pools.free_gdp(sl);
+                }
+            }
+            k = 0;
+            for seq in &active {
+                dst_slots_all.push(vec![seq.gdp_slot]);
+            }
         }
 
         let decode_seqs: Vec<PagedDecodeSeq<'_>> = active
@@ -1976,7 +2175,11 @@ fn gpu_worker_loop(
                             .pending_gdp_snap
                             .as_ref()
                             .map(|(tc, _, _, _)| tc / KV_BLOCK_SIZE)
-                            .unwrap_or(seq.cached_tokens / KV_BLOCK_SIZE);
+                            .unwrap_or_else(|| {
+                                seq.prefix_hashes
+                                    .len()
+                                    .max(seq.cached_tokens / KV_BLOCK_SIZE)
+                            });
                         pools.commit_and_free(
                             &seq.prompt_tokens_owned,
                             seq.mm_salt,
@@ -1989,7 +2192,9 @@ fn gpu_worker_loop(
                         pools.free_gdp(seq.gdp_slot);
                     } else {
                         seq.target_pos += emitted.len();
-                        seq.last_tok = *emitted.last().unwrap();
+                        if let Some(&last) = emitted.last() {
+                            seq.last_tok = last;
+                        }
                         if k == 0 {
                             seq.mtp_synced = false;
                         }
@@ -1997,8 +2202,10 @@ fn gpu_worker_loop(
                     }
                 }
                 active = next_active;
-                if b_cnt <= 2 && batch_k_bs2 == 0 && !all_greedy && k >= 1 {
-                    let avg_acc = ((total_acc as f64) / (b_cnt as f64)).round() as i64;
+                if b_cnt == 1 && k >= 1 {
+                    bs1_paged_mtp_ctrl.observe(k as i64, (total_acc as i64).clamp(0, k as i64));
+                } else if b_cnt == 2 && batch_k_bs2 == 0 && k >= 1 {
+                    let avg_acc = ((total_acc as f64) / 2.0).round() as i64;
                     bs2_mtp_ctrl.observe(k as i64, avg_acc.clamp(0, k as i64));
                 }
                 if mtp_upd_launched && !dropped_unexpected {
