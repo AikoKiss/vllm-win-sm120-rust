@@ -8,6 +8,10 @@ use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static CALL_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_BOS_ID: u32 = 1;
 pub const DEFAULT_EOS_ID: u32 = 2;
@@ -420,11 +424,17 @@ impl MistralOutputParser {
 
     fn gen_mistral_call_id(&mut self) -> String {
         const ALPHANUM: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let global_seq = CALL_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
         self.id_counter = self.id_counter.wrapping_add(1);
-        let mut z = self
-            .id_counter
+        let mut z = global_seq
+            .wrapping_add(1)
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(0xBF58_476D_1CE4_E5B9);
+            .wrapping_add(nanos.rotate_left(17))
+            .wrapping_add(self.id_counter.wrapping_mul(0xBF58_476D_1CE4_E5B9));
         let mut id = String::with_capacity(9);
         for _ in 0..9 {
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -795,17 +805,26 @@ mod tests {
         }
         p3.finish(&mut ev3);
         assert!(p3.has_tool_calls());
+        let mut id3 = String::new();
         let mut name3 = String::new();
         let mut args3 = String::new();
         for e in ev3 {
             match e {
-                MistralParsedEvent::ToolCallStart { name, .. } => name3 = name,
+                MistralParsedEvent::ToolCallStart { id, name, .. } => {
+                    assert_eq!(id.len(), 9);
+                    assert!(id.chars().all(|c| c.is_ascii_alphanumeric()));
+                    id3 = id;
+                    name3 = name;
+                }
                 MistralParsedEvent::ToolCallArgsDelta { delta, .. } => args3.push_str(&delta),
                 _ => {}
             }
         }
         assert_eq!(name3, "ping");
         assert_eq!(args3, r#"{"ok":true}"#);
+        assert_ne!(calls[0].1, calls[1].1);
+        assert_ne!(calls[0].1, id3);
+        assert_ne!(calls[1].1, id3);
     }
 
     #[test]
