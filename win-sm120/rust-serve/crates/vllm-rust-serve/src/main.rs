@@ -1832,9 +1832,11 @@ vllm:dynamic_mtp_k {}\n",
                                     let _ = self.tx.send(Ok(Frame::data(Bytes::from(line))));
                                 }
                             }
-                            let fr = if has_tools { "tool_calls" } else { "length" };
+                            // Unexpected drop before normal finish_reason: never falsely stamp
+                            // "tool_calls" for potentially incomplete tool arguments.
+                            let _ = has_tools;
                             let fline =
-                                format_native_chat_finish_sse(&self.rid, &self.model_id, fr);
+                                format_native_chat_finish_sse(&self.rid, &self.model_id, "length");
                             let _ = self.tx.send(Ok(Frame::data(Bytes::from(fline))));
                         } else {
                             let fline = format_native_sse_chunk(
@@ -1879,6 +1881,7 @@ vllm:dynamic_mtp_k {}\n",
                             }
                             let mut alive = true;
                             let mut has_tools = false;
+                            let mut has_incomplete_tools = false;
                             let mut events = Vec::with_capacity(4);
                             if let Ok(mut p) = parser.lock() {
                                 if let Some(tid) = chunk.token_id {
@@ -1888,6 +1891,7 @@ vllm:dynamic_mtp_k {}\n",
                                     p.finish(&mut events);
                                 }
                                 has_tools = p.has_tool_calls();
+                                has_incomplete_tools = p.has_incomplete_tool_args();
                             }
                             let mut emitted_dash = false;
                             for ev in events {
@@ -1973,7 +1977,9 @@ vllm:dynamic_mtp_k {}\n",
                                 );
                             }
                             if let Some(fr) = chunk.finish_reason.as_deref() {
-                                let final_fr = if fr == "stop" && has_tools {
+                                let final_fr = if has_incomplete_tools {
+                                    "length"
+                                } else if fr == "stop" && has_tools {
                                     "tool_calls"
                                 } else {
                                     fr
@@ -2097,6 +2103,7 @@ vllm:dynamic_mtp_k {}\n",
                     let mut content = String::new();
                     let mut tool_calls: Vec<ChatToolCall> = Vec::new();
                     let mut events = Vec::new();
+                    let mut has_incomplete_tools = false;
                     let res = eng_c.generate_with_options(
                         prompt_tokens,
                         mm_images,
@@ -2115,6 +2122,7 @@ vllm:dynamic_mtp_k {}\n",
                             }
                             if chunk.finish_reason.is_some() {
                                 parser.finish(&mut events);
+                                has_incomplete_tools = parser.has_incomplete_tool_args();
                             }
                             let mut emitted = false;
                             for ev in events.drain(..) {
@@ -2184,6 +2192,7 @@ vllm:dynamic_mtp_k {}\n",
                             reasoning,
                             content,
                             tool_calls,
+                            has_incomplete_tools,
                             pt,
                             ct,
                             gen_ids,
@@ -2198,6 +2207,7 @@ vllm:dynamic_mtp_k {}\n",
                         reasoning,
                         content,
                         tool_calls,
+                        has_incomplete_tools,
                         pt,
                         ct,
                         gen_ids,
@@ -2206,7 +2216,9 @@ vllm:dynamic_mtp_k {}\n",
                     ))) => {
                         state.dash.finish_request(&rid, 200, None);
                         let has_tools = !tool_calls.is_empty();
-                        let finish_reason = if stop_reason.is_some() {
+                        let finish_reason = if has_incomplete_tools {
+                            "length"
+                        } else if stop_reason.is_some() {
                             "stop"
                         } else if ct >= max_tokens {
                             "length"

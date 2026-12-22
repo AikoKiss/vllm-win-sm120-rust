@@ -559,9 +559,8 @@ impl Ml5HealPatcher {
             if let Some(rest) = name.strip_prefix("DW.") {
                 let norm_k = rest
                     .find("model.layers.")
-                    .map(|i| &rest[i..])
-                    .unwrap_or(rest)
-                    .to_string();
+                    .map(|i| rest[i..].to_string())
+                    .unwrap_or_else(|| rest.to_string());
                 let view = st.tensor(name).map_err(|e| e.to_string())?;
                 deltas.insert(norm_k, load_tensor_f32(&view)?);
             }
@@ -588,11 +587,28 @@ impl Ml5HealPatcher {
         rows: usize,
         cols: usize,
     ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
-        let key = canonical_layer
-            .find("model.layers.")
-            .map(|i| &canonical_layer[i..])
-            .unwrap_or(canonical_layer);
-        let (dw, d_shape) = self.deltas.get(key)?;
+        self.maybe_apply_with_ckpt_key(None, canonical_layer, w_bytes, scale_bytes, rows, cols)
+    }
+
+    pub fn maybe_apply_with_ckpt_key(
+        &self,
+        ckpt_key: Option<&str>,
+        canonical_layer: &str,
+        w_bytes: &[u8],
+        scale_bytes: Option<&[u8]>,
+        rows: usize,
+        cols: usize,
+    ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+        let entry = ckpt_key
+            .and_then(|ck| self.deltas.get(ck))
+            .or_else(|| {
+                let key = canonical_layer
+                    .find("model.layers.")
+                    .map(|i| &canonical_layer[i..])
+                    .unwrap_or(canonical_layer);
+                self.deltas.get(key)
+            })?;
+        let (dw, d_shape) = entry;
         if d_shape.len() != 2 || d_shape[0] != rows || d_shape[1] != cols {
             return None;
         }
@@ -670,5 +686,34 @@ mod tests {
         assert_eq!(bumped, 1);
         assert_eq!(total, 1);
         assert!(new_s >= 2.0 && 600.0 <= new_s * 448.0);
+    }
+
+    #[test]
+    fn heal_patcher_matches_both_legacy_and_consolidated_keys() {
+        let mut deltas = HashMap::new();
+        deltas.insert("model.layers.8.self_attn.o_proj".to_string(), (vec![1.0f32; 4], vec![2, 2]));
+        deltas.insert("layers.14.routed_expert_down_proj.weight".to_string(), (vec![2.0f32; 4], vec![2, 2]));
+        deltas.insert("mtp_layers.0.routed_expert_up_proj.weight".to_string(), (vec![3.0f32; 4], vec![2, 2]));
+        let patcher = Ml5HealPatcher {
+            deltas,
+            bf16_healed: AtomicU64::new(0),
+            mxfp8_healed: AtomicU64::new(0),
+            mxfp8_blocks_bumped: AtomicU64::new(0),
+            mxfp8_blocks_total: AtomicU64::new(0),
+            max_rel_dw: std::sync::Mutex::new(0.0),
+        };
+        let zeros = vec![0u8; 8];
+        let (b1, _) = patcher
+            .maybe_apply_with_ckpt_key(Some("layers.12.attention.wo.weight"), "model.layers.8.self_attn.o_proj", &zeros, None, 2, 2)
+            .expect("legacy key match");
+        assert_eq!(bf16_bits_to_f32(u16::from_le_bytes([b1[0], b1[1]])), 1.0);
+        let (b2, _) = patcher
+            .maybe_apply_with_ckpt_key(Some("layers.14.routed_expert_down_proj.weight"), "model.layers.9.mlp.routed_expert_down_proj", &zeros, None, 2, 2)
+            .expect("consolidated key match");
+        assert_eq!(bf16_bits_to_f32(u16::from_le_bytes([b2[0], b2[1]])), 2.0);
+        let (b3, _) = patcher
+            .maybe_apply_with_ckpt_key(Some("mtp_layers.0.routed_expert_up_proj.weight"), "model.layers.40.mlp.routed_expert_up_proj", &zeros, None, 2, 2)
+            .expect("mtp consolidated key match");
+        assert_eq!(bf16_bits_to_f32(u16::from_le_bytes([b3[0], b3[1]])), 3.0);
     }
 }

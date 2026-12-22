@@ -267,6 +267,36 @@ fn read_bf16_host_f32(cache: &ShardCache, idx: &CheckpointIndex, key: &str) -> R
         .collect())
 }
 
+fn maybe_patch_raw_bytes(
+    data: &[u8],
+    shape: &[usize],
+    ckpt_key: &str,
+    patch: &LoadPatchers<'_>,
+    logical_blk: usize,
+    role: &str,
+) -> Option<Vec<u8>> {
+    if shape.len() != 2 || (patch.ablit.is_none() && patch.heal.is_none()) {
+        return None;
+    }
+    let (rows, cols) = (shape[0], shape[1]);
+    let mut owned: Option<Vec<u8>> = None;
+    if let Some(ab) = patch.ablit {
+        if let Some((nw, _)) = ab.maybe_apply(logical_blk, role, data, None, rows, cols) {
+            owned = Some(nw);
+        }
+    }
+    if let Some(hl) = patch.heal {
+        let cur = owned.as_deref().unwrap_or(data);
+        let canon = format!("model.layers.{logical_blk}.{role}");
+        if let Some((nw, _)) =
+            hl.maybe_apply_with_ckpt_key(Some(ckpt_key), &canon, cur, None, rows, cols)
+        {
+            owned = Some(nw);
+        }
+    }
+    owned
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upload_raw_patched(
     drv: &CudaDriver,
@@ -280,22 +310,7 @@ fn upload_raw_patched(
     total_vram: &mut u64,
 ) -> Result<GpuBuf, String> {
     let (data, shape) = cache.tensor_bytes(idx, key)?;
-    let mut owned: Option<Vec<u8>> = None;
-    if shape.len() == 2 && (patch.ablit.is_some() || patch.heal.is_some()) {
-        let (rows, cols) = (shape[0], shape[1]);
-        if let Some(ab) = patch.ablit {
-            if let Some((nw, _)) = ab.maybe_apply(logical_blk, role, data, None, rows, cols) {
-                owned = Some(nw);
-            }
-        }
-        if let Some(hl) = patch.heal {
-            let cur = owned.as_deref().unwrap_or(data);
-            let canon = format!("model.layers.{logical_blk}.{role}");
-            if let Some((nw, _)) = hl.maybe_apply(&canon, cur, None, rows, cols) {
-                owned = Some(nw);
-            }
-        }
-    }
+    let owned = maybe_patch_raw_bytes(data, &shape, key, patch, logical_blk, role);
     let slice = owned.as_deref().unwrap_or(data);
     let buf = drv.alloc(slice.len())?;
     drv.htod(buf.ptr, slice, stream)?;
@@ -336,7 +351,9 @@ fn load_mxfp8_linear_patched(
             let cw = w_owned.as_deref().unwrap_or(w_bytes);
             let cs = s_owned.as_deref().unwrap_or(s_bytes);
             let canon = format!("model.layers.{logical_blk}.{role}");
-            if let Some((nw, ns)) = hl.maybe_apply(&canon, cw, Some(cs), n, kk) {
+            if let Some((nw, ns)) =
+                hl.maybe_apply_with_ckpt_key(Some(&w_key), &canon, cw, Some(cs), n, kk)
+            {
                 w_owned = Some(nw);
                 s_owned = ns;
             }
@@ -543,6 +560,8 @@ fn load_dsa_layer(
     cache: &ShardCache,
     idx: &CheckpointIndex,
     lp: &str,
+    patch: &LoadPatchers<'_>,
+    logical_blk: usize,
     total_vram: &mut u64,
 ) -> Result<DsaLayerWeights, String> {
     let (b_iwk, _) = cache.tensor_bytes(idx, &format!("{lp}.attention.indexer.wk.weight"))?;
@@ -596,31 +615,40 @@ fn load_dsa_layer(
             total_vram,
         )?,
     };
-    let wq = load_mxfp8_linear(
+    let wq = load_mxfp8_linear_patched(
         drv,
         k,
         stream,
         cache,
         idx,
         &format!("{lp}.attention.wq"),
+        patch,
+        logical_blk,
+        "self_attn.wq",
         total_vram,
     )?;
-    let wk = load_mxfp8_linear(
+    let wk = load_mxfp8_linear_patched(
         drv,
         k,
         stream,
         cache,
         idx,
         &format!("{lp}.attention.wk"),
+        patch,
+        logical_blk,
+        "self_attn.wk",
         total_vram,
     )?;
-    let wv = load_mxfp8_linear(
+    let wv = load_mxfp8_linear_patched(
         drv,
         k,
         stream,
         cache,
         idx,
         &format!("{lp}.attention.wv"),
+        patch,
+        logical_blk,
+        "self_attn.wv",
         total_vram,
     )?;
     let (wqkv, nq, nk, nv) = concat_mxfp8_qkv(drv, stream, wq, wk, wv)?;
@@ -629,13 +657,16 @@ fn load_dsa_layer(
         nq,
         nk,
         nv,
-        wo: load_mxfp8_linear(
+        wo: load_mxfp8_linear_patched(
             drv,
             k,
             stream,
             cache,
             idx,
             &format!("{lp}.attention.wo"),
+            patch,
+            logical_blk,
+            "self_attn.o_proj",
             total_vram,
         )?,
         indexer,
@@ -745,12 +776,15 @@ fn load_moe_experts(
         &format!("{lp}.router_biases"),
         total_vram,
     )?;
-    let down_proj = upload_raw(
+    let down_proj = upload_raw_patched(
         drv,
         stream,
         cache,
         idx,
         &format!("{lp}.routed_expert_down_proj.weight"),
+        patch,
+        logical_blk,
+        "mlp.routed_expert_down_proj",
         total_vram,
     )?;
     let down_proj_c12 = try_encode_bf16_c12(drv, k, stream, &down_proj, e_l, cfg.dim, total_vram)?;
@@ -774,22 +808,28 @@ fn load_moe_experts(
         total_vram,
     )?;
     let up_proj_c12 = try_encode_bf16_c12(drv, k, stream, &up_proj, cfg.dim, e_l, total_vram)?;
-    let shared_w1 = load_mxfp8_linear(
+    let shared_w1 = load_mxfp8_linear_patched(
         drv,
         k,
         stream,
         cache,
         idx,
         &format!("{lp}.shared_experts.w1"),
+        patch,
+        logical_blk,
+        "mlp.shared_experts.w1",
         total_vram,
     )?;
-    let shared_w2 = load_mxfp8_linear(
+    let shared_w2 = load_mxfp8_linear_patched(
         drv,
         k,
         stream,
         cache,
         idx,
         &format!("{lp}.shared_experts.w2"),
+        patch,
+        logical_blk,
+        "mlp.shared_experts.w2",
         total_vram,
     )?;
     Ok((
@@ -997,18 +1037,45 @@ pub fn load_model_weights(
                 drv.htod(conv_w.ptr + qc.len() as u64, kc, stream)?;
                 drv.htod(conv_w.ptr + (qc.len() + kc.len()) as u64, vc, stream)?;
                 total_vram += conv_w.bytes as u64;
-                let (b_wq, s_wq) =
-                    shards.tensor_bytes(&idx, &format!("{lp}.attention.wq.weight"))?;
-                let (b_wk, s_wk) =
-                    shards.tensor_bytes(&idx, &format!("{lp}.attention.wk.weight"))?;
-                let (b_wv, s_wv) =
-                    shards.tensor_bytes(&idx, &format!("{lp}.attention.wv.weight"))?;
+                let k_wq = format!("{lp}.attention.wq.weight");
+                let k_wk = format!("{lp}.attention.wk.weight");
+                let k_wv = format!("{lp}.attention.wv.weight");
+                let (b_wq, s_wq) = shards.tensor_bytes(&idx, &k_wq)?;
+                let (b_wk, s_wk) = shards.tensor_bytes(&idx, &k_wk)?;
+                let (b_wv, s_wv) = shards.tensor_bytes(&idx, &k_wv)?;
+                let p_wq = maybe_patch_raw_bytes(
+                    b_wq,
+                    &s_wq,
+                    &k_wq,
+                    &patch,
+                    spec.logical_block_idx,
+                    "self_attn.wq",
+                );
+                let p_wk = maybe_patch_raw_bytes(
+                    b_wk,
+                    &s_wk,
+                    &k_wk,
+                    &patch,
+                    spec.logical_block_idx,
+                    "self_attn.wk",
+                );
+                let p_wv = maybe_patch_raw_bytes(
+                    b_wv,
+                    &s_wv,
+                    &k_wv,
+                    &patch,
+                    spec.logical_block_idx,
+                    "self_attn.wv",
+                );
+                let u_wq = p_wq.as_deref().unwrap_or(b_wq);
+                let u_wk = p_wk.as_deref().unwrap_or(b_wk);
+                let u_wv = p_wv.as_deref().unwrap_or(b_wv);
                 let qkv_n = s_wq[0] + s_wk[0] + s_wv[0];
                 let qkv_k = s_wq[1];
-                let wqkv = drv.alloc(b_wq.len() + b_wk.len() + b_wv.len())?;
-                drv.htod(wqkv.ptr, b_wq, stream)?;
-                drv.htod(wqkv.ptr + b_wq.len() as u64, b_wk, stream)?;
-                drv.htod(wqkv.ptr + (b_wq.len() + b_wk.len()) as u64, b_wv, stream)?;
+                let wqkv = drv.alloc(u_wq.len() + u_wk.len() + u_wv.len())?;
+                drv.htod(wqkv.ptr, u_wq, stream)?;
+                drv.htod(wqkv.ptr + u_wq.len() as u64, u_wk, stream)?;
+                drv.htod(wqkv.ptr + (u_wq.len() + u_wk.len()) as u64, u_wv, stream)?;
                 total_vram += wqkv.bytes as u64;
                 let wqkv_c12 =
                     try_encode_bf16_c12(&drv, &k, stream, &wqkv, qkv_n, qkv_k, &mut total_vram)?;
@@ -1175,31 +1242,40 @@ pub fn load_model_weights(
                         &mut total_vram,
                     )?,
                 };
-                let wq = load_mxfp8_linear(
+                let wq = load_mxfp8_linear_patched(
                     &drv,
                     &k,
                     stream,
                     &shards,
                     &idx,
                     &format!("{lp}.attention.wq"),
+                    &patch,
+                    spec.logical_block_idx,
+                    "self_attn.wq",
                     &mut total_vram,
                 )?;
-                let wk = load_mxfp8_linear(
+                let wk = load_mxfp8_linear_patched(
                     &drv,
                     &k,
                     stream,
                     &shards,
                     &idx,
                     &format!("{lp}.attention.wk"),
+                    &patch,
+                    spec.logical_block_idx,
+                    "self_attn.wk",
                     &mut total_vram,
                 )?;
-                let wv = load_mxfp8_linear(
+                let wv = load_mxfp8_linear_patched(
                     &drv,
                     &k,
                     stream,
                     &shards,
                     &idx,
                     &format!("{lp}.attention.wv"),
+                    &patch,
+                    spec.logical_block_idx,
+                    "self_attn.wv",
                     &mut total_vram,
                 )?;
                 let (wqkv, nq, nk, nv) = concat_mxfp8_qkv(&drv, stream, wq, wk, wv)?;
@@ -1247,13 +1323,16 @@ pub fn load_model_weights(
                     &mut total_vram,
                 )?;
                 let df = DenseFfnWeights {
-                    w1: load_mxfp8_linear(
+                    w1: load_mxfp8_linear_patched(
                         &drv,
                         &k,
                         stream,
                         &shards,
                         &idx,
                         &format!("{lp}.ffn.ffn.w1"),
+                        &patch,
+                        spec.logical_block_idx,
+                        "mlp.w1",
                         &mut total_vram,
                     )?,
                     w2: load_mxfp8_linear_patched(
@@ -1343,12 +1422,15 @@ pub fn load_model_weights(
                 drop(ew2_sf_raw);
                 total_vram += (ew1.bytes + ew1_sf.bytes + ew2.bytes + ew2_sf.bytes) as u64;
 
-                let down_proj = upload_raw(
+                let down_proj = upload_raw_patched(
                     &drv,
                     stream,
                     &shards,
                     &idx,
                     &format!("{lp}.routed_expert_down_proj.weight"),
+                    &patch,
+                    spec.logical_block_idx,
+                    "mlp.routed_expert_down_proj",
                     &mut total_vram,
                 )?;
                 let down_proj_c12 = try_encode_bf16_c12(
@@ -1436,13 +1518,16 @@ pub fn load_model_weights(
                     experts_w2_fp4: ew2,
                     experts_w2_sf: ew2_sf,
                     experts_sf_swizzled: true,
-                    shared_w1: load_mxfp8_linear(
+                    shared_w1: load_mxfp8_linear_patched(
                         &drv,
                         &k,
                         stream,
                         &shards,
                         &idx,
                         &format!("{lp}.shared_experts.w1"),
+                        &patch,
+                        spec.logical_block_idx,
+                        "mlp.shared_experts.w1",
                         &mut total_vram,
                     )?,
                     shared_w2: load_mxfp8_linear_patched(
@@ -1511,12 +1596,15 @@ pub fn load_model_weights(
             "mtp_norm.weight",
             &mut total_vram,
         )?;
-        let eagle_linear = load_mxfp8_linear(
+        let eagle_linear = load_mxfp8_linear_patched(
             &drv,
             &k,
             stream,
             &shards,
             &idx,
+            "mtp_linear",
+            &patch,
+            40,
             "mtp_linear",
             &mut total_vram,
         )?;
@@ -1528,7 +1616,7 @@ pub fn load_model_weights(
             &format!("{lp}.attention_norm.weight"),
             &mut total_vram,
         )?;
-        let dsa = load_dsa_layer(&drv, &k, stream, &shards, &idx, lp, &mut total_vram)?;
+        let dsa = load_dsa_layer(&drv, &k, stream, &shards, &idx, lp, &patch, 40, &mut total_vram)?;
         let ffn_norm = upload_raw(
             &drv,
             stream,

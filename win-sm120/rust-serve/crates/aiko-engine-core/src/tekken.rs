@@ -440,18 +440,33 @@ enum MistralParseState {
     Content,
     Reasoning,
     ToolName,
+    ToolCallId,
     ToolArgs,
+    ToolJsonArray,
 }
 
 /// Streaming token-ID parser for Mistral v15 `[THINK]`/`[/THINK]` reasoning and
-/// `[TOOL_CALLS]name[ARGS]{...}` (plus fallback `name{...}`) tool calls.
+/// `[TOOL_CALLS]name[ARGS]{...}` (plus `[CALL_ID]`, `name{...}`, and JSON-array
+/// `[TOOL_CALLS][{"name":...,"arguments":...}]` fallbacks).
 pub struct MistralOutputParser {
     state: MistralParseState,
     dec: Utf8TokenDecoder,
     cur_tool_name: String,
+    cur_tool_id: String,
     tool_count: usize,
     active_tool_index: Option<usize>,
     id_counter: u64,
+    // JSON brace tracking for active ToolArgs to detect truncated/unclosed args
+    args_seen_content: bool,
+    args_depth: i32,
+    args_in_str: bool,
+    args_escape: bool,
+    any_incomplete_args: bool,
+    // Buffer for `[TOOL_CALLS][{...}]` JSON-array fallback
+    json_array_buf: String,
+    json_array_depth: i32,
+    json_array_in_str: bool,
+    json_array_escape: bool,
 }
 
 impl Default for MistralOutputParser {
@@ -466,14 +481,160 @@ impl MistralOutputParser {
             state: MistralParseState::Content,
             dec: Utf8TokenDecoder::default(),
             cur_tool_name: String::new(),
+            cur_tool_id: String::new(),
             tool_count: 0,
             active_tool_index: None,
             id_counter: 0,
+            args_seen_content: false,
+            args_depth: 0,
+            args_in_str: false,
+            args_escape: false,
+            any_incomplete_args: false,
+            json_array_buf: String::new(),
+            json_array_depth: 0,
+            json_array_in_str: false,
+            json_array_escape: false,
         }
     }
 
     pub fn has_tool_calls(&self) -> bool {
         self.tool_count > 0
+    }
+
+    /// Returns true if any emitted tool call's JSON arguments ended unclosed/incomplete,
+    /// or if a `[TOOL_CALLS]` JSON array remained unclosed at EOF.
+    pub fn has_incomplete_tool_args(&self) -> bool {
+        if self.any_incomplete_args {
+            return true;
+        }
+        match self.state {
+            MistralParseState::ToolArgs => {
+                self.args_in_str || self.args_depth > 0 || !self.args_seen_content
+            }
+            MistralParseState::ToolJsonArray => !self.json_array_buf.trim().is_empty(),
+            MistralParseState::ToolName | MistralParseState::ToolCallId => {
+                !self.cur_tool_name.trim().is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    fn reset_args_tracker(&mut self) {
+        self.args_seen_content = false;
+        self.args_depth = 0;
+        self.args_in_str = false;
+        self.args_escape = false;
+    }
+
+    fn track_args_delta(&mut self, s: &str) {
+        for ch in s.chars() {
+            if !self.args_seen_content && !ch.is_whitespace() {
+                self.args_seen_content = true;
+            }
+            if self.args_in_str {
+                if self.args_escape {
+                    self.args_escape = false;
+                } else if ch == '\\' {
+                    self.args_escape = true;
+                } else if ch == '"' {
+                    self.args_in_str = false;
+                }
+            } else {
+                match ch {
+                    '"' => self.args_in_str = true,
+                    '{' | '[' => self.args_depth += 1,
+                    '}' | ']' => self.args_depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn check_close_prev_args(&mut self) {
+        if self.state == MistralParseState::ToolArgs
+            && (self.args_in_str || self.args_depth > 0 || !self.args_seen_content)
+        {
+            self.any_incomplete_args = true;
+        }
+    }
+
+    fn take_or_gen_call_id(&mut self) -> String {
+        let explicit = self.cur_tool_id.trim().to_string();
+        self.cur_tool_id.clear();
+        if explicit.len() == 9 && explicit.chars().all(|c| c.is_ascii_alphanumeric()) {
+            explicit
+        } else {
+            self.gen_mistral_call_id()
+        }
+    }
+
+    fn flush_json_array(&mut self, out: &mut Vec<MistralParsedEvent>) {
+        let raw = self.json_array_buf.trim().to_string();
+        self.json_array_buf.clear();
+        self.json_array_depth = 0;
+        self.json_array_in_str = false;
+        self.json_array_escape = false;
+        if raw.is_empty() {
+            return;
+        }
+        if let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            let mut emitted_any = false;
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let name = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        obj.get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let args_val = obj.get("arguments").or_else(|| {
+                    obj.get("function").and_then(|f| f.get("arguments"))
+                });
+                let args = match args_val {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(v) => v.to_string(),
+                    None => "{}".to_string(),
+                };
+                let explicit_id = obj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let id = if explicit_id.len() == 9
+                    && explicit_id.chars().all(|c| c.is_ascii_alphanumeric())
+                {
+                    explicit_id
+                } else {
+                    self.gen_mistral_call_id()
+                };
+                let index = self.tool_count;
+                self.tool_count += 1;
+                self.active_tool_index = Some(index);
+                out.push(MistralParsedEvent::ToolCallStart { index, id, name });
+                out.push(MistralParsedEvent::ToolCallArgsDelta { index, delta: args });
+                emitted_any = true;
+            }
+            if emitted_any {
+                return;
+            }
+        }
+        // Unparseable JSON array — treat as incomplete tool output if it started like a tool call
+        if raw.contains("\"name\"") {
+            self.any_incomplete_args = true;
+        }
+        out.push(MistralParsedEvent::Content(raw));
     }
 
     fn gen_mistral_call_id(&mut self) -> String {
@@ -507,11 +668,14 @@ impl MistralOutputParser {
             MistralParseState::Content => out.push(MistralParsedEvent::Content(text)),
             MistralParseState::Reasoning => out.push(MistralParsedEvent::Reasoning(text)),
             MistralParseState::ToolName => self.cur_tool_name.push_str(&text),
+            MistralParseState::ToolCallId => self.cur_tool_id.push_str(&text),
             MistralParseState::ToolArgs => {
                 if let Some(index) = self.active_tool_index {
+                    self.track_args_delta(&text);
                     out.push(MistralParsedEvent::ToolCallArgsDelta { index, delta: text });
                 }
             }
+            MistralParseState::ToolJsonArray => self.json_array_buf.push_str(&text),
         }
     }
 
@@ -526,14 +690,18 @@ impl MistralOutputParser {
             let index = self.tool_count;
             self.tool_count += 1;
             self.active_tool_index = Some(index);
-            let id = self.gen_mistral_call_id();
+            let id = self.take_or_gen_call_id();
             out.push(MistralParsedEvent::ToolCallStart { index, id, name });
+            self.reset_args_tracker();
             if default_empty_args {
+                self.track_args_delta("{}");
                 out.push(MistralParsedEvent::ToolCallArgsDelta {
                     index,
                     delta: "{}".to_string(),
                 });
             }
+        } else {
+            self.cur_tool_id.clear();
         }
     }
 
@@ -547,6 +715,14 @@ impl MistralOutputParser {
             THINK_START_ID => {
                 let flushed = self.dec.flush();
                 self.emit_flushed(flushed, out);
+                if matches!(self.state, MistralParseState::ToolName | MistralParseState::ToolCallId)
+                {
+                    self.finalize_pending_tool_name(true, out);
+                } else if self.state == MistralParseState::ToolJsonArray {
+                    self.flush_json_array(out);
+                } else {
+                    self.check_close_prev_args();
+                }
                 self.state = MistralParseState::Reasoning;
                 return;
             }
@@ -563,26 +739,49 @@ impl MistralOutputParser {
             TOOL_CALLS_ID => {
                 let flushed = self.dec.flush();
                 self.emit_flushed(flushed, out);
-                if self.state == MistralParseState::ToolName {
+                if matches!(self.state, MistralParseState::ToolName | MistralParseState::ToolCallId)
+                {
                     self.finalize_pending_tool_name(true, out);
+                } else if self.state == MistralParseState::ToolJsonArray {
+                    self.flush_json_array(out);
+                } else {
+                    self.check_close_prev_args();
                 }
                 self.cur_tool_name.clear();
+                self.cur_tool_id.clear();
                 self.state = MistralParseState::ToolName;
                 return;
             }
-            ARGS_ID => {
+            CALL_ID_TOKEN => {
+                let flushed = self.dec.flush();
+                self.emit_flushed(flushed, out);
                 if self.state == MistralParseState::ToolName {
+                    self.cur_tool_id.clear();
+                    self.state = MistralParseState::ToolCallId;
+                }
+                return;
+            }
+            ARGS_ID => {
+                if matches!(self.state, MistralParseState::ToolName | MistralParseState::ToolCallId)
+                {
                     let flushed = self.dec.flush();
-                    self.cur_tool_name.push_str(&flushed);
+                    self.emit_flushed(flushed, out);
                     let name = self.cur_tool_name.trim().to_string();
                     self.cur_tool_name.clear();
-                    let index = self.tool_count;
-                    self.tool_count += 1;
-                    self.active_tool_index = Some(index);
-                    let id = self.gen_mistral_call_id();
-                    out.push(MistralParsedEvent::ToolCallStart { index, id, name });
-                    self.state = MistralParseState::ToolArgs;
+                    if !name.is_empty() {
+                        let index = self.tool_count;
+                        self.tool_count += 1;
+                        self.active_tool_index = Some(index);
+                        let id = self.take_or_gen_call_id();
+                        out.push(MistralParsedEvent::ToolCallStart { index, id, name });
+                        self.reset_args_tracker();
+                        self.state = MistralParseState::ToolArgs;
+                    } else {
+                        self.cur_tool_id.clear();
+                        self.state = MistralParseState::Content;
+                    }
                 }
+                // Ignore stray ARGS_ID when already inside ToolArgs/Content/Reasoning
                 return;
             }
             _ => {}
@@ -599,29 +798,121 @@ impl MistralOutputParser {
             MistralParseState::Content => out.push(MistralParsedEvent::Content(piece)),
             MistralParseState::ToolName => {
                 self.cur_tool_name.push_str(&piece);
+                let trimmed = self.cur_tool_name.trim_start();
+                if trimmed.starts_with('[') {
+                    let rest = trimmed.to_string();
+                    self.cur_tool_name.clear();
+                    self.cur_tool_id.clear();
+                    self.json_array_buf.clear();
+                    self.json_array_depth = 0;
+                    self.json_array_in_str = false;
+                    self.json_array_escape = false;
+                    self.state = MistralParseState::ToolJsonArray;
+                    self.push_json_array_chunk(&rest, out);
+                    return;
+                }
                 if let Some(brace_pos) = self.cur_tool_name.find('{') {
                     let name = self.cur_tool_name[..brace_pos].trim().to_string();
                     let args_start = self.cur_tool_name[brace_pos..].to_string();
                     self.cur_tool_name.clear();
-                    let index = self.tool_count;
-                    self.tool_count += 1;
-                    self.active_tool_index = Some(index);
-                    let id = self.gen_mistral_call_id();
-                    out.push(MistralParsedEvent::ToolCallStart { index, id, name });
-                    out.push(MistralParsedEvent::ToolCallArgsDelta {
-                        index,
-                        delta: args_start,
-                    });
-                    self.state = MistralParseState::ToolArgs;
+                    if !name.is_empty() {
+                        let index = self.tool_count;
+                        self.tool_count += 1;
+                        self.active_tool_index = Some(index);
+                        let id = self.take_or_gen_call_id();
+                        out.push(MistralParsedEvent::ToolCallStart { index, id, name });
+                        self.reset_args_tracker();
+                        self.track_args_delta(&args_start);
+                        out.push(MistralParsedEvent::ToolCallArgsDelta {
+                            index,
+                            delta: args_start,
+                        });
+                        self.state = MistralParseState::ToolArgs;
+                    } else {
+                        self.cur_tool_id.clear();
+                        out.push(MistralParsedEvent::Content(args_start));
+                        self.state = MistralParseState::Content;
+                    }
+                }
+            }
+            MistralParseState::ToolCallId => {
+                self.cur_tool_id.push_str(&piece);
+                if let Some(brace_pos) = self.cur_tool_id.find('{') {
+                    let args_start = self.cur_tool_id[brace_pos..].to_string();
+                    self.cur_tool_id.truncate(brace_pos);
+                    let name = self.cur_tool_name.trim().to_string();
+                    self.cur_tool_name.clear();
+                    if !name.is_empty() {
+                        let index = self.tool_count;
+                        self.tool_count += 1;
+                        self.active_tool_index = Some(index);
+                        let id = self.take_or_gen_call_id();
+                        out.push(MistralParsedEvent::ToolCallStart { index, id, name });
+                        self.reset_args_tracker();
+                        self.track_args_delta(&args_start);
+                        out.push(MistralParsedEvent::ToolCallArgsDelta {
+                            index,
+                            delta: args_start,
+                        });
+                        self.state = MistralParseState::ToolArgs;
+                    } else {
+                        self.cur_tool_id.clear();
+                        out.push(MistralParsedEvent::Content(args_start));
+                        self.state = MistralParseState::Content;
+                    }
                 }
             }
             MistralParseState::ToolArgs => {
                 if let Some(index) = self.active_tool_index {
+                    self.track_args_delta(&piece);
                     out.push(MistralParsedEvent::ToolCallArgsDelta {
                         index,
                         delta: piece,
                     });
                 }
+            }
+            MistralParseState::ToolJsonArray => {
+                self.push_json_array_chunk(&piece, out);
+            }
+        }
+    }
+
+    fn push_json_array_chunk(&mut self, chunk: &str, out: &mut Vec<MistralParsedEvent>) {
+        let mut rest_after = String::new();
+        let mut closed = false;
+        for (byte_i, ch) in chunk.char_indices() {
+            if closed {
+                rest_after = chunk[byte_i..].to_string();
+                break;
+            }
+            self.json_array_buf.push(ch);
+            if self.json_array_in_str {
+                if self.json_array_escape {
+                    self.json_array_escape = false;
+                } else if ch == '\\' {
+                    self.json_array_escape = true;
+                } else if ch == '"' {
+                    self.json_array_in_str = false;
+                }
+            } else {
+                match ch {
+                    '"' => self.json_array_in_str = true,
+                    '[' => self.json_array_depth += 1,
+                    ']' => {
+                        self.json_array_depth -= 1;
+                        if self.json_array_depth <= 0 {
+                            closed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if closed {
+            self.flush_json_array(out);
+            self.state = MistralParseState::Content;
+            if !rest_after.is_empty() {
+                out.push(MistralParsedEvent::Content(rest_after));
             }
         }
     }
@@ -629,8 +920,18 @@ impl MistralOutputParser {
     pub fn finish(&mut self, out: &mut Vec<MistralParsedEvent>) {
         let flushed = self.dec.flush();
         self.emit_flushed(flushed, out);
-        if self.state == MistralParseState::ToolName {
-            self.finalize_pending_tool_name(true, out);
+        match self.state {
+            MistralParseState::ToolName | MistralParseState::ToolCallId => {
+                self.finalize_pending_tool_name(true, out);
+            }
+            MistralParseState::ToolJsonArray => {
+                self.flush_json_array(out);
+                self.state = MistralParseState::Content;
+            }
+            MistralParseState::ToolArgs => {
+                self.check_close_prev_args();
+            }
+            _ => {}
         }
     }
 }
@@ -879,6 +1180,115 @@ mod tests {
         assert_ne!(calls[0].1, calls[1].1);
         assert_ne!(calls[0].1, id3);
         assert_ne!(calls[1].1, id3);
+
+        // 4. [CALL_ID] token does not corrupt tool name, explicit 9-char alnum ID preserved
+        let mut seq4 = vec![TOOL_CALLS_ID];
+        seq4.extend(tok.encode("write_file", false, false));
+        seq4.push(CALL_ID_TOKEN);
+        seq4.extend(tok.encode("AbC123xYz", false, false));
+        seq4.push(ARGS_ID);
+        seq4.extend(tok.encode(r#"{"path":"a.py","content":"x=1"}"#, false, false));
+        let mut p4 = MistralOutputParser::new();
+        let mut ev4 = Vec::new();
+        for tid in seq4 {
+            p4.push_token(&tok, tid, &mut ev4);
+        }
+        p4.finish(&mut ev4);
+        assert!(!p4.has_incomplete_tool_args());
+        let (mut id4, mut name4, mut args4) = (String::new(), String::new(), String::new());
+        for e in ev4 {
+            match e {
+                MistralParsedEvent::ToolCallStart { id, name, .. } => {
+                    id4 = id;
+                    name4 = name;
+                }
+                MistralParsedEvent::ToolCallArgsDelta { delta, .. } => args4.push_str(&delta),
+                _ => {}
+            }
+        }
+        assert_eq!(name4, "write_file");
+        assert_eq!(id4, "AbC123xYz");
+        assert_eq!(args4, r#"{"path":"a.py","content":"x=1"}"#);
+
+        // 5. JSON-array fallback [TOOL_CALLS][{"name":"a","arguments":{"k":1}},{"name":"b","arguments":{"k":2}}]
+        let mut seq5 = vec![TOOL_CALLS_ID];
+        seq5.extend(tok.encode(
+            r#"[{"name":"read_file","arguments":{"path":"foo.rs"}},{"name":"ping","arguments":{"ok":true}}]"#,
+            false,
+            false,
+        ));
+        let mut p5 = MistralOutputParser::new();
+        let mut ev5 = Vec::new();
+        for tid in seq5 {
+            p5.push_token(&tok, tid, &mut ev5);
+        }
+        p5.finish(&mut ev5);
+        assert!(!p5.has_incomplete_tool_args());
+        let mut arr_calls: Vec<(usize, String, String)> = Vec::new();
+        for e in ev5 {
+            match e {
+                MistralParsedEvent::ToolCallStart { index, name, .. } => {
+                    arr_calls.push((index, name, String::new()));
+                }
+                MistralParsedEvent::ToolCallArgsDelta { index, delta } => {
+                    arr_calls[index].2.push_str(&delta);
+                }
+                other => panic!("unexpected event in json array fallback: {other:?}"),
+            }
+        }
+        assert_eq!(arr_calls.len(), 2);
+        assert_eq!(arr_calls[0].1, "read_file");
+        assert_eq!(arr_calls[0].2, r#"{"path":"foo.rs"}"#);
+        assert_eq!(arr_calls[1].1, "ping");
+        assert_eq!(arr_calls[1].2, r#"{"ok":true}"#);
+
+        // 6. Large 8KB write_file payload with escaped quotes/newlines/braces + stray ARGS_ID ignored
+        let mut big_code = String::new();
+        for i in 0..180 {
+            big_code.push_str(&format!("def fn_{i}(x):\n    return {{\"val\": \"line {i} \\\"quoted\\\"\", \"n\": x + {i}}}\n"));
+        }
+        let big_args = serde_json::json!({
+            "path": "C:/tmp/big_script.py",
+            "content": big_code,
+        })
+        .to_string();
+        assert!(big_args.len() > 8000);
+        let mut seq6 = vec![TOOL_CALLS_ID];
+        seq6.extend(tok.encode("write_file", false, false));
+        seq6.push(ARGS_ID);
+        let half = big_args.len() / 2;
+        seq6.extend(tok.encode(&big_args[..half], false, false));
+        seq6.push(ARGS_ID); // stray ARGS_ID mid-args must be ignored
+        seq6.extend(tok.encode(&big_args[half..], false, false));
+        let mut p6 = MistralOutputParser::new();
+        let mut ev6 = Vec::new();
+        for tid in seq6 {
+            p6.push_token(&tok, tid, &mut ev6);
+        }
+        p6.finish(&mut ev6);
+        assert!(!p6.has_incomplete_tool_args());
+        let mut got6 = String::new();
+        for e in ev6 {
+            if let MistralParsedEvent::ToolCallArgsDelta { delta, .. } = e {
+                got6.push_str(&delta);
+            }
+        }
+        let parsed6: serde_json::Value = serde_json::from_str(&got6).expect("valid 8KB JSON");
+        assert_eq!(parsed6["content"].as_str().unwrap(), big_code);
+
+        // 7. Truncated JSON args detected by has_incomplete_tool_args()
+        let mut seq7 = vec![TOOL_CALLS_ID];
+        seq7.extend(tok.encode("tool_call", false, false));
+        seq7.push(ARGS_ID);
+        seq7.extend(tok.encode(r#"{"calls":[{"arguments":{"code":"print('MAR)"#, false, false));
+        let mut p7 = MistralOutputParser::new();
+        let mut ev7 = Vec::new();
+        for tid in seq7 {
+            p7.push_token(&tok, tid, &mut ev7);
+        }
+        p7.finish(&mut ev7);
+        assert!(p7.has_tool_calls());
+        assert!(p7.has_incomplete_tool_args());
     }
 
     #[test]
