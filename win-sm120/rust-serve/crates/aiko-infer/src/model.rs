@@ -265,6 +265,12 @@ pub struct NemoChonkModel {
     pub graph_disabled: bool,
 }
 
+pub struct PromptLogprobRow {
+    pub target_logprob: f32,
+    pub target_rank: usize,
+    pub top_k: Vec<(u32, f32)>,
+}
+
 impl NemoChonkModel {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -3657,6 +3663,167 @@ impl NemoChonkModel {
             self.read_filtered_batch(1)?.into_iter().next().flatten(),
             saved_gdp,
         ))
+    }
+
+    /// Run chunked prefill computing exact teacher-forced `prompt_logprobs` for every prompt
+    /// position `i in 1..tokens.len()` (index 0 is omitted / returned as `None` by caller).
+    /// Also runs LM head on the final token `tokens.len() - 1` so `read_full_logits` works
+    /// immediately if `max_tokens > 0`. Uses ZERO extra permanent VRAM (reuses `lm_logits_f32`).
+    pub fn forward_prefill_with_prompt_logprobs(
+        &mut self,
+        tokens: &[u32],
+        top_k: usize,
+    ) -> Result<Vec<Option<PromptLogprobRow>>, String> {
+        let m = tokens.len();
+        if m == 0 || m > self.kv.max_seq_len {
+            return Err(format!(
+                "invalid prompt_logprobs length {m} (max_seq_len={})",
+                self.kv.max_seq_len
+            ));
+        }
+        let h = self.w.cfg.dim;
+        let vocab = self.w.cfg.vocab_size as i32;
+        let k_clamped = top_k.min(20);
+        let chunk_cap = self.sc.max_t;
+
+        let mut rows_out: Vec<Option<PromptLogprobRow>> = Vec::with_capacity(m);
+        rows_out.push(None); // Position 0 has no preceding token.
+
+        let tile_max = MAX_BATCH_M;
+        let d_t_lp = self.drv.alloc(tile_max * 4)?;
+        let d_t_rk = self.drv.alloc(tile_max * 4)?;
+        let d_t_ids = self.drv.alloc(tile_max * 4)?;
+        let d_top_ids = self.drv.alloc(tile_max * k_clamped.max(1) * 4)?;
+        let d_top_lps = self.drv.alloc(tile_max * k_clamped.max(1) * 4)?;
+
+        let mut h_t_lp = vec![0f32; tile_max];
+        let mut h_t_rk = vec![0i32; tile_max];
+        let mut h_top_ids = vec![0i32; tile_max * k_clamped.max(1)];
+        let mut h_top_lps = vec![0f32; tile_max * k_clamped.max(1)];
+        let mut t_ids_buf = vec![0i32; tile_max];
+
+        let mut offset = 0usize;
+        while offset < m {
+            let c_len = (m - offset).min(chunk_cap);
+            let is_last_chunk = offset + c_len == m;
+            let chunk_toks = &tokens[offset..offset + c_len];
+            let mut ids_bytes = Vec::with_capacity(c_len * 4);
+            let mut pos_bytes = Vec::with_capacity(c_len * 4);
+            let mut row_ends_bytes = Vec::with_capacity(c_len * 4);
+            for (i, &t) in chunk_toks.iter().enumerate() {
+                ids_bytes.extend_from_slice(&(t as i32).to_le_bytes());
+                pos_bytes.extend_from_slice(&((offset + i) as i32).to_le_bytes());
+                row_ends_bytes.extend_from_slice(&((offset + i + 1) as i32).to_le_bytes());
+            }
+            let qsl_bytes: [u8; 8] = unsafe { std::mem::transmute([0i32, c_len as i32]) };
+            let sidx_bytes: [u8; 4] = 0i32.to_le_bytes();
+            let has_init: [u8; 1] = [u8::from(offset > 0)];
+            self.drv
+                .htod(self.sc.ids_i32.ptr, &ids_bytes, self.stream)?;
+            self.drv
+                .htod(self.sc.pos_i32.ptr, &pos_bytes, self.stream)?;
+            self.drv
+                .htod(self.sc.idx_row_ends.ptr, &row_ends_bytes, self.stream)?;
+            self.drv
+                .htod(self.sc.qsl_i32.ptr, &qsl_bytes, self.stream)?;
+            self.drv
+                .htod(self.sc.state_idx_i32.ptr, &sidx_bytes, self.stream)?;
+            self.drv
+                .htod(self.sc.has_init_u8.ptr, &has_init, self.stream)?;
+            // `run_lm_head = false` keeps `self.sc.norm_x` holding ALL `c_len` final-normed rows!
+            self.enqueue_forward_body(c_len, offset, 0, false, false)?;
+
+            // Predict `tokens[offset + r + 1]` from row `r` for all `offset + r + 1 < m`.
+            let valid_rows = if is_last_chunk {
+                c_len.saturating_sub(1)
+            } else {
+                c_len
+            };
+            let mut r0 = 0usize;
+            while r0 < valid_rows {
+                let rn = (valid_rows - r0).min(tile_max);
+                for j in 0..rn {
+                    t_ids_buf[j] = tokens[offset + r0 + j + 1] as i32;
+                }
+                let h_ptr = self.sc.norm_x.ptr + ((r0 * h * 2) as u64);
+                self.lm_head_batched(h_ptr, rn as i32, vocab, h as i32)?;
+                self.drv
+                    .htod(d_t_ids.ptr, as_bytes(&t_ids_buf[..rn]), self.stream)?;
+                self.k.check("prompt_logprobs_topk_f32", unsafe {
+                    (self.k.prompt_logprobs_topk_f32)(
+                        d_t_lp.ptr,
+                        d_t_rk.ptr,
+                        d_top_ids.ptr,
+                        d_top_lps.ptr,
+                        self.sc.lm_logits_f32.ptr,
+                        d_t_ids.ptr,
+                        rn as i32,
+                        vocab,
+                        k_clamped as i32,
+                        self.stream,
+                    )
+                })?;
+                self.drv.dtoh(
+                    unsafe {
+                        std::slice::from_raw_parts_mut(h_t_lp.as_mut_ptr().cast::<u8>(), rn * 4)
+                    },
+                    d_t_lp.ptr,
+                    self.stream,
+                )?;
+                self.drv.dtoh(
+                    unsafe {
+                        std::slice::from_raw_parts_mut(h_t_rk.as_mut_ptr().cast::<u8>(), rn * 4)
+                    },
+                    d_t_rk.ptr,
+                    self.stream,
+                )?;
+                if k_clamped > 0 {
+                    self.drv.dtoh(
+                        unsafe {
+                            std::slice::from_raw_parts_mut(
+                                h_top_ids.as_mut_ptr().cast::<u8>(),
+                                rn * k_clamped * 4,
+                            )
+                        },
+                        d_top_ids.ptr,
+                        self.stream,
+                    )?;
+                    self.drv.dtoh(
+                        unsafe {
+                            std::slice::from_raw_parts_mut(
+                                h_top_lps.as_mut_ptr().cast::<u8>(),
+                                rn * k_clamped * 4,
+                            )
+                        },
+                        d_top_lps.ptr,
+                        self.stream,
+                    )?;
+                }
+                self.drv.sync_stream(self.stream)?;
+                for j in 0..rn {
+                    let mut top = Vec::with_capacity(k_clamped);
+                    for c in 0..k_clamped {
+                        let id = h_top_ids[j * k_clamped + c];
+                        if id >= 0 {
+                            top.push((id as u32, h_top_lps[j * k_clamped + c]));
+                        }
+                    }
+                    rows_out.push(Some(PromptLogprobRow {
+                        target_logprob: h_t_lp[j],
+                        target_rank: h_t_rk[j].max(1) as usize,
+                        top_k: top,
+                    }));
+                }
+                r0 += rn;
+            }
+            if is_last_chunk {
+                // Leave last token logits in `lm_logits_f32[0..vocab]` for optional generation!
+                let last_h_ptr = self.sc.norm_x.ptr + (((c_len - 1) * h * 2) as u64);
+                self.lm_head(last_h_ptr, vocab, h as i32)?;
+            }
+            offset += c_len;
+        }
+        Ok(rows_out)
     }
 
     pub fn forward_mtp_prefill(

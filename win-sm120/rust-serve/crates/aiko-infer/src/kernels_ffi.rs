@@ -908,6 +908,14 @@ pub struct AikoKernels {
         u64,
     ) -> i32,
     pub stage_batch_draft0_from_dev: unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, u64) -> i32,
+    pub prompt_logprobs_topk_f32:
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, i32, i32, i32, u64) -> i32,
+    pub pixtral_rope_2d_bf16: unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32,
+    pub pixtral_attn_bf16:
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, f32, u64) -> i32,
+    pub pixtral_silu_mul_bf16: unsafe extern "C" fn(u64, u64, u64, i64, u64) -> i32,
+    pub pixtral_gelu_tanh_bf16: unsafe extern "C" fn(u64, u64, i64, u64) -> i32,
+    pub scatter_mm_embeds_bf16: unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32,
 }
 
 unsafe impl Send for AikoKernels {}
@@ -1132,6 +1140,24 @@ impl AikoKernels {
                     .map_err(|e| e.to_string())?,
                 stage_batch_draft0_from_dev: *lib
                     .get(b"aiko_stage_batch_draft0_from_dev\0")
+                    .map_err(|e| e.to_string())?,
+                prompt_logprobs_topk_f32: *lib
+                    .get(b"aiko_prompt_logprobs_topk_f32\0")
+                    .map_err(|e| e.to_string())?,
+                pixtral_rope_2d_bf16: *lib
+                    .get(b"aiko_pixtral_rope_2d_bf16\0")
+                    .map_err(|e| e.to_string())?,
+                pixtral_attn_bf16: *lib
+                    .get(b"aiko_pixtral_attn_bf16\0")
+                    .map_err(|e| e.to_string())?,
+                pixtral_silu_mul_bf16: *lib
+                    .get(b"aiko_pixtral_silu_mul_bf16\0")
+                    .map_err(|e| e.to_string())?,
+                pixtral_gelu_tanh_bf16: *lib
+                    .get(b"aiko_pixtral_gelu_tanh_bf16\0")
+                    .map_err(|e| e.to_string())?,
+                scatter_mm_embeds_bf16: *lib
+                    .get(b"aiko_scatter_mm_embeds_bf16\0")
                     .map_err(|e| e.to_string())?,
                 _lib: lib,
             };

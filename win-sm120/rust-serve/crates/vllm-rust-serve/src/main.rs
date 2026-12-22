@@ -88,12 +88,219 @@ impl Metrics {
     }
 }
 
+struct EngineLaunchDefaults {
+    model_dir: PathBuf,
+    kernels_dll: PathBuf,
+    max_seq_len: usize,
+    gpu_mem_util: f64,
+}
+
 struct AppState {
     gpu_index: i32,
-    served_model_name: String,
+    served_model_name: Arc<tokio::sync::RwLock<String>>,
     metrics: Arc<Metrics>,
     dash: Arc<AikoDashboard>,
-    native_engine: Arc<AikoNativeEngine>,
+    native_engine: Arc<tokio::sync::RwLock<Option<Arc<AikoNativeEngine>>>>,
+    load_lock: Arc<tokio::sync::Mutex<()>>,
+    defaults: EngineLaunchDefaults,
+}
+
+fn unix_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn parse_stop_param(v: Option<&serde_json::Value>) -> Vec<String> {
+    match v {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => vec![s.clone()],
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_chat_messages_json(req_json: &serde_json::Value) -> Vec<ChatMessage> {
+    req_json
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|m| {
+                    let role = m
+                        .get("role")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("user")
+                        .to_string();
+                    let content = extract_openai_content_text(m.get("content"));
+                    let reasoning_content = m
+                        .get("reasoning_content")
+                        .or_else(|| m.get("reasoning"))
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string());
+                    let tool_call_id = m
+                        .get("tool_call_id")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string());
+                    let tool_calls = m
+                        .get("tool_calls")
+                        .and_then(|v| v.as_array())
+                        .map(|tcs| {
+                            tcs.iter()
+                                .filter_map(|tc| {
+                                    let func = tc.get("function")?;
+                                    let name = func.get("name").and_then(|x| x.as_str())?.to_string();
+                                    let arguments = match func.get("arguments") {
+                                        Some(serde_json::Value::String(s)) => s.clone(),
+                                        Some(other) => other.to_string(),
+                                        None => "{}".to_string(),
+                                    };
+                                    let id = tc
+                                        .get("id")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    Some(ChatToolCall {
+                                        id,
+                                        name,
+                                        arguments,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    ChatMessage {
+                        role,
+                        content,
+                        reasoning_content,
+                        tool_calls,
+                        tool_call_id,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_completion_prompts(
+    req_json: &serde_json::Value,
+    eng: &AikoNativeEngine,
+    add_special: bool,
+) -> (Vec<Vec<u32>>, Vec<String>) {
+    match req_json.get("prompt") {
+        Some(serde_json::Value::String(s)) => {
+            (vec![eng.tokenizer.encode(s, add_special, false)], vec![s.clone()])
+        }
+        Some(serde_json::Value::Array(arr)) if !arr.is_empty() => {
+            if arr[0].is_u64() || arr[0].is_i64() {
+                let ids: Vec<u32> = arr
+                    .iter()
+                    .filter_map(|x| x.as_u64().map(|v| v as u32))
+                    .collect();
+                let txt = eng.tokenizer.decode(&ids, false);
+                (vec![ids], vec![txt])
+            } else {
+                let mut toks_list = Vec::with_capacity(arr.len());
+                let mut txts_list = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        toks_list.push(eng.tokenizer.encode(s, add_special, false));
+                        txts_list.push(s.to_string());
+                    } else if let Some(sub) = item.as_array() {
+                        let ids: Vec<u32> = sub
+                            .iter()
+                            .filter_map(|x| x.as_u64().map(|v| v as u32))
+                            .collect();
+                        txts_list.push(eng.tokenizer.decode(&ids, false));
+                        toks_list.push(ids);
+                    }
+                }
+                if toks_list.is_empty() {
+                    (vec![eng.tokenizer.encode("", add_special, false)], vec![String::new()])
+                } else {
+                    (toks_list, txts_list)
+                }
+            }
+        }
+        _ => (
+            vec![eng.tokenizer.encode("", add_special, false)],
+            vec![String::new()],
+        ),
+    }
+}
+
+fn format_prompt_logprobs_json(
+    tok: &aiko_engine_core::tekken::TekkenTokenizer,
+    prompt_tokens: &[u32],
+    rows: &[Option<aiko_infer::model::PromptLogprobRow>],
+) -> serde_json::Value {
+    let mut arr = Vec::with_capacity(prompt_tokens.len());
+    for (i, &tid) in prompt_tokens.iter().enumerate() {
+        if i == 0 {
+            arr.push(serde_json::Value::Null);
+            continue;
+        }
+        let Some(Some(row)) = rows.get(i) else {
+            arr.push(serde_json::Value::Null);
+            continue;
+        };
+        let mut obj = serde_json::Map::new();
+        for (rk, &(cid, clp)) in row.top_k.iter().enumerate() {
+            let decoded = tok.id_to_piece(cid);
+            obj.insert(
+                cid.to_string(),
+                serde_json::json!({
+                    "logprob": clp,
+                    "rank": rk + 1,
+                    "decoded_token": decoded,
+                }),
+            );
+        }
+        // Always include the actual prompt token with its exact logprob and rank.
+        let t_key = tid.to_string();
+        if !obj.contains_key(&t_key) {
+            obj.insert(
+                t_key,
+                serde_json::json!({
+                    "logprob": row.target_logprob,
+                    "rank": row.target_rank,
+                    "decoded_token": tok.id_to_piece(tid),
+                }),
+            );
+        }
+        arr.push(serde_json::Value::Object(obj));
+    }
+    serde_json::Value::Array(arr)
+}
+
+async fn unload_active_engine(state: &AppState) -> bool {
+    let maybe_eng = {
+        let mut g = state.native_engine.write().await;
+        g.take()
+    };
+    if let Some(eng) = maybe_eng {
+        state.dash.set_model_unloaded();
+        // Wait up to 30s for any in-flight request handles to drop before destroying CUDA context.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Arc::strong_count(&eng) > 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::task::spawn_blocking(move || {
+            eng.shutdown();
+            drop(eng);
+        })
+        .await
+        .ok();
+        true
+    } else {
+        false
+    }
 }
 
 #[derive(Serialize)]
@@ -685,15 +892,133 @@ async fn handle_request(
                 ));
             }
             "/v1/load" => {
-                return Ok(full_json(
-                    StatusCode::OK,
-                    r#"{"ok":true,"message":"Model is already loaded."}"#.into(),
-                ));
+                let collected = req.into_body().collect().await?.to_bytes();
+                let body: serde_json::Value = serde_json::from_slice(&collected).unwrap_or_default();
+                let _guard = state.load_lock.lock().await;
+                let model_dir = body
+                    .get("model_dir")
+                    .or_else(|| body.get("model_path"))
+                    .and_then(|x| x.as_str())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| state.defaults.model_dir.clone());
+                let req_model_name = body
+                    .get("model_name")
+                    .or_else(|| body.get("model"))
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string());
+                let max_seq_len = body
+                    .get("max_seq_len")
+                    .or_else(|| body.get("max_model_len"))
+                    .and_then(|x| x.as_u64())
+                    .map(|v| (v as usize).clamp(2048, aiko_infer::model::MAX_BLOCKS_PER_SEQ * aiko_infer::model::KV_BLOCK_SIZE))
+                    .unwrap_or(state.defaults.max_seq_len);
+                let gpu_mem_util = body
+                    .get("gpu_mem_util")
+                    .or_else(|| body.get("gpu_memory_utilization"))
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(state.defaults.gpu_mem_util);
+                if let Some(dm) = body.get("disable_mtp").and_then(|x| x.as_bool()) {
+                    std::env::set_var("AIKO_DISABLE_MTP", if dm { "1" } else { "0" });
+                }
+                if let Some(env_obj) = body.get("env").and_then(|x| x.as_object()) {
+                    for (k, v) in env_obj {
+                        if let Some(s) = v.as_str() {
+                            if s.is_empty() {
+                                std::env::remove_var(k);
+                            } else {
+                                std::env::set_var(k, s);
+                            }
+                        } else if v.is_null() {
+                            std::env::remove_var(k);
+                        } else {
+                            std::env::set_var(k, v.to_string());
+                        }
+                    }
+                }
+                if !model_dir.exists() {
+                    return Ok(full_json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({"error": {"message": format!("model_dir not found: {:?}", model_dir)}}).to_string(),
+                    ));
+                }
+                // Free any currently loaded engine first so GPU 0 VRAM is fully available.
+                let _ = unload_active_engine(&state).await;
+                let dll = state.defaults.kernels_dll.clone();
+                let gpu_idx = state.gpu_index;
+                let wddm_pre = query_wddm_memory(gpu_idx);
+                let local_budget = (wddm_pre.status == 0 && wddm_pre.local_budget_bytes > 0)
+                    .then_some(wddm_pre.local_budget_bytes);
+                let t0 = Instant::now();
+                let load_res = tokio::task::spawn_blocking(move || {
+                    AikoNativeEngine::load(
+                        &model_dir,
+                        &dll,
+                        gpu_idx,
+                        max_seq_len,
+                        6144,
+                        gpu_mem_util,
+                        local_budget,
+                    )
+                })
+                .await;
+                return match load_res {
+                    Ok(Ok(eng)) => {
+                        let secs = t0.elapsed().as_secs_f64();
+                        let mname = req_model_name.unwrap_or_else(|| eng.model_name.clone());
+                        let kv_toks = eng.total_kv_slots;
+                        let eff_ctx = eng.max_seq_len;
+                        {
+                            let mut nm = state.served_model_name.write().await;
+                            *nm = mname.clone();
+                        }
+                        {
+                            let mut g = state.native_engine.write().await;
+                            *g = Some(eng);
+                        }
+                        state.dash.set_model_loaded(&mname, eff_ctx as u64, false);
+                        state.dash.log(
+                            "info",
+                            "aiko",
+                            &format!("Loaded {mname} in {secs:.1}s (kv_tokens={kv_toks})"),
+                        );
+                        Ok(full_json(
+                            StatusCode::OK,
+                            serde_json::json!({
+                                "ok": true,
+                                "model": mname,
+                                "load_secs": secs,
+                                "max_seq_len": eff_ctx,
+                                "kv_tokens": kv_toks,
+                                "vision": false
+                            })
+                            .to_string(),
+                        ))
+                    }
+                    Ok(Err(e)) => Ok(full_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({"error": {"message": e}}).to_string(),
+                    )),
+                    Err(e) => Ok(full_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({"error": {"message": e.to_string()}}).to_string(),
+                    )),
+                };
             }
             "/v1/unload" => {
+                let _guard = state.load_lock.lock().await;
+                let was_loaded = unload_active_engine(&state).await;
+                state.dash.log(
+                    "info",
+                    "aiko",
+                    if was_loaded {
+                        "Model unloaded; GPU 0 VRAM released."
+                    } else {
+                        "Unload requested (no model was loaded)."
+                    },
+                );
                 return Ok(full_json(
-                    StatusCode::BAD_REQUEST,
-                    r#"{"error":{"message":"Dynamic unload is not supported in single-model mode."}}"#.into(),
+                    StatusCode::OK,
+                    serde_json::json!({"ok": true, "unloaded": was_loaded}).to_string(),
                 ));
             }
             _ => {}
@@ -701,17 +1026,43 @@ async fn handle_request(
     }
 
     // Pure-Rust native inference endpoints (zero Python, zero proxy).
-    let eng = &state.native_engine;
+    if method == Method::GET && path == "/health" {
+        return Ok(empty_resp(StatusCode::OK));
+    }
+    if method == Method::GET && path == "/version" {
+        return Ok(full_json(
+            StatusCode::OK,
+            r#"{"version":"0.34.0-aiko-rust-native"}"#.to_string(),
+        ));
+    }
+    let current_eng_opt = { state.native_engine.read().await.clone() };
+    let served_model_name = { state.served_model_name.read().await.clone() };
+    if method == Method::GET && path == "/v1/models" {
+        let data = if let Some(ref eng) = current_eng_opt {
+            vec![serde_json::json!({
+                "id": served_model_name,
+                "object": "model",
+                "owned_by": "aiko-super-inference-engine-rust",
+                "max_model_len": eng.max_seq_len
+            })]
+        } else {
+            Vec::new()
+        };
+        let body = serde_json::json!({
+            "object": "list",
+            "data": data
+        })
+        .to_string();
+        return Ok(full_json(StatusCode::OK, body));
+    }
+    let Some(eng_owned) = current_eng_opt else {
+        return Ok(full_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"error":{"message":"No model is currently loaded. Call POST /v1/load first.","type":"server_error","code":"model_unloaded"}}"#.to_string(),
+        ));
+    };
+    let eng = &eng_owned;
     {
-        if method == Method::GET && path == "/health" {
-            return Ok(empty_resp(StatusCode::OK));
-        }
-        if method == Method::GET && path == "/version" {
-            return Ok(full_json(
-                StatusCode::OK,
-                r#"{"version":"0.34.0-aiko-rust-native"}"#.to_string(),
-            ));
-        }
         if method == Method::GET && path == "/metrics" {
             let snap = eng.telemetry_snapshot();
             let kv_pct = if snap.kv_blocks_total > 0 {
@@ -757,19 +1108,107 @@ vllm:dynamic_mtp_k {}\n",
                 .body(Full::new(Bytes::from(body)).map_err(|e| match e {}).boxed())
                 .unwrap());
         }
-        if method == Method::GET && path == "/v1/models" {
-            let model_obj = serde_json::json!({
-                "id": state.served_model_name,
-                "object": "model",
-                "owned_by": "aiko-super-inference-engine-rust",
-                "max_model_len": eng.max_seq_len
+        if method == Method::POST
+            && (path == "/v1/tokenize"
+                || path == "/v1/detokenize"
+                || path == "/v1/chat/completions/render"
+                || path == "/v1/completions/render")
+        {
+            let raw = req.into_body().collect().await?.to_bytes();
+            let req_json: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+            if path == "/v1/detokenize" {
+                let ids: Vec<u32> = req_json
+                    .get("tokens")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_u64().map(|v| v as u32))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let prompt = eng.tokenizer.decode(&ids, false);
+                return Ok(full_json(
+                    StatusCode::OK,
+                    serde_json::json!({"prompt": prompt}).to_string(),
+                ));
+            }
+            let add_special = req_json
+                .get("add_special_tokens")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true);
+            let is_chat_render = path == "/v1/chat/completions/render"
+                || (path == "/v1/tokenize" && req_json.get("messages").is_some());
+            let token_ids = if is_chat_render {
+                let msgs = parse_chat_messages_json(&req_json);
+                let tools_json = req_json
+                    .get("tools")
+                    .and_then(|v| v.as_array())
+                    .filter(|a| !a.is_empty())
+                    .map(|a| serde_json::to_string(a).unwrap_or_default());
+                let enable_thinking = req_json
+                    .get("chat_template_kwargs")
+                    .and_then(|o| o.get("enable_thinking"))
+                    .and_then(|x| x.as_bool());
+                let reasoning_effort = req_json
+                    .get("reasoning_effort")
+                    .and_then(|x| x.as_str())
+                    .or_else(|| {
+                        req_json
+                            .get("reasoning")
+                            .and_then(|o| o.get("effort"))
+                            .and_then(|x| x.as_str())
+                    });
+                eng.encode_chat_full(&msgs, tools_json.as_deref(), reasoning_effort, enable_thinking)
+            } else {
+                parse_completion_prompts(&req_json, eng, add_special)
+                    .0
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            };
+            if path == "/v1/tokenize" {
+                return Ok(full_json(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "count": token_ids.len(),
+                        "max_model_len": eng.max_seq_len,
+                        "tokens": token_ids,
+                    })
+                    .to_string(),
+                ));
+            }
+            let avail = eng.max_seq_len.saturating_sub(token_ids.len()).max(1);
+            let max_tokens = req_json
+                .get("max_tokens")
+                .or_else(|| req_json.get("max_completion_tokens"))
+                .and_then(|x| x.as_u64())
+                .map(|v| (v as usize).min(avail))
+                .unwrap_or_else(|| avail.clamp(1, 32768));
+            let rid = format!(
+                "{}-{}",
+                if is_chat_render { "chatcmpl" } else { "cmpl" },
+                unix_epoch_secs()
+            );
+            let resp = serde_json::json!({
+                "request_id": rid,
+                "token_ids": token_ids,
+                "model": served_model_name,
+                "stream": req_json.get("stream").and_then(|x| x.as_bool()).unwrap_or(false),
+                "return_token_ids": req_json.get("return_token_ids").and_then(|x| x.as_bool()).unwrap_or(false),
+                "sampling_params": {
+                    "temperature": req_json.get("temperature").and_then(|x| x.as_f64()).unwrap_or(1.0),
+                    "top_p": req_json.get("top_p").and_then(|x| x.as_f64()).unwrap_or(1.0),
+                    "top_k": req_json.get("top_k").and_then(|x| x.as_i64()).unwrap_or(-1),
+                    "min_p": req_json.get("min_p").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    "presence_penalty": req_json.get("presence_penalty").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    "frequency_penalty": req_json.get("frequency_penalty").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    "repetition_penalty": req_json.get("repetition_penalty").and_then(|x| x.as_f64()).unwrap_or(1.0),
+                    "max_tokens": max_tokens,
+                    "stop": parse_stop_param(req_json.get("stop")),
+                    "seed": req_json.get("seed").cloned().unwrap_or(serde_json::Value::Null),
+                }
             });
-            let body = serde_json::json!({
-                "object": "list",
-                "data": [model_obj]
-            })
-            .to_string();
-            return Ok(full_json(StatusCode::OK, body));
+            return Ok(full_json(StatusCode::OK, resp.to_string()));
         }
         if method == Method::POST && (path == "/v1/completions" || path == "/v1/chat/completions") {
             let req_t0 = Instant::now();
@@ -833,87 +1272,74 @@ vllm:dynamic_mtp_k {}\n",
                 .and_then(|x| x.as_f64())
                 .unwrap_or(0.005) as f32;
             let seed = req_json.get("seed").and_then(|x| x.as_u64());
+            let top_k = req_json
+                .get("top_k")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0)
+                .max(0) as i32;
+            let presence_penalty = req_json
+                .get("presence_penalty")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0) as f32;
+            let frequency_penalty = req_json
+                .get("frequency_penalty")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0) as f32;
+            let repetition_penalty = req_json
+                .get("repetition_penalty")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(1.0) as f32;
+            let ignore_eos = req_json
+                .get("ignore_eos")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let stop_strs = parse_stop_param(req_json.get("stop"));
+            let add_special = req_json
+                .get("add_special_tokens")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(true);
+            let return_token_ids = req_json
+                .get("return_token_ids")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let echo = req_json
+                .get("echo")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let n_choices = req_json
+                .get("n")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(1)
+                .clamp(1, 8) as usize;
             let logprobs_k = req_json
                 .get("logprobs")
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0)
                 .min(20) as usize;
-            let prompt_tokens = if is_chat {
-                let msgs: Vec<ChatMessage> = req_json
-                    .get("messages")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|m| {
-                                let role = m
-                                    .get("role")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("user")
-                                    .to_string();
-                                let content = extract_openai_content_text(m.get("content"));
-                                let reasoning_content = m
-                                    .get("reasoning_content")
-                                    .or_else(|| m.get("reasoning"))
-                                    .and_then(|x| x.as_str())
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| s.to_string());
-                                let tool_call_id = m
-                                    .get("tool_call_id")
-                                    .and_then(|x| x.as_str())
-                                    .map(|s| s.to_string());
-                                let tool_calls = m
-                                    .get("tool_calls")
-                                    .and_then(|v| v.as_array())
-                                    .map(|tcs| {
-                                        tcs.iter()
-                                            .filter_map(|tc| {
-                                                let func = tc.get("function")?;
-                                                let name = func
-                                                    .get("name")
-                                                    .and_then(|x| x.as_str())?
-                                                    .to_string();
-                                                let arguments = match func.get("arguments") {
-                                                    Some(serde_json::Value::String(s)) => s.clone(),
-                                                    Some(other) => other.to_string(),
-                                                    None => "{}".to_string(),
-                                                };
-                                                let id = tc
-                                                    .get("id")
-                                                    .and_then(|x| x.as_str())
-                                                    .unwrap_or("")
-                                                    .to_string();
-                                                Some(ChatToolCall {
-                                                    id,
-                                                    name,
-                                                    arguments,
-                                                })
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                ChatMessage {
-                                    role,
-                                    content,
-                                    reasoning_content,
-                                    tool_calls,
-                                    tool_call_id,
-                                }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                eng.encode_chat_full(
-                    &msgs,
-                    tools_json.as_deref(),
-                    reasoning_effort.as_deref(),
-                    enable_thinking,
+            let prompt_logprobs_k: Option<usize> = match req_json.get("prompt_logprobs") {
+                Some(serde_json::Value::Bool(true)) => Some(1),
+                Some(serde_json::Value::Number(num)) => {
+                    num.as_u64().map(|v| (v as usize).min(20))
+                }
+                _ => None,
+            };
+            let (prompt_tokens, prompt_text_echo) = if is_chat {
+                let msgs = parse_chat_messages_json(&req_json);
+                (
+                    eng.encode_chat_full(
+                        &msgs,
+                        tools_json.as_deref(),
+                        reasoning_effort.as_deref(),
+                        enable_thinking,
+                    ),
+                    String::new(),
                 )
             } else {
-                let p = req_json
-                    .get("prompt")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("");
-                eng.tokenizer.encode(p, true, false)
+                let (plist, tlist) = parse_completion_prompts(&req_json, eng, add_special);
+                (
+                    plist.into_iter().next().unwrap_or_default(),
+                    tlist.into_iter().next().unwrap_or_default(),
+                )
             };
             if prompt_tokens.len() >= eng.max_seq_len {
                 let err_msg = format!(
@@ -940,22 +1366,33 @@ vllm:dynamic_mtp_k {}\n",
                 ));
             }
             let avail = eng.max_seq_len.saturating_sub(prompt_tokens.len()).max(1);
+            let allow_zero_mt = !is_chat && prompt_logprobs_k.is_some();
             let max_tokens = req_json
                 .get("max_tokens")
                 .or_else(|| req_json.get("max_completion_tokens"))
                 .and_then(|x| x.as_u64())
-                .map(|v| (v as usize).min(avail).max(1))
+                .map(|v| {
+                    if allow_zero_mt && v == 0 {
+                        0
+                    } else {
+                        (v as usize).min(avail).max(1)
+                    }
+                })
                 .unwrap_or_else(|| avail.clamp(1, 32768));
             let sp = SamplingParams {
                 temperature,
                 top_p,
-                top_k: 0,
+                top_k,
                 min_p,
+                presence_penalty,
+                frequency_penalty,
+                repetition_penalty,
+                ignore_eos,
                 max_tokens,
                 seed,
-                stop: Vec::new(),
+                stop: stop_strs,
             };
-            let model_id = state.served_model_name.clone();
+            let model_id = served_model_name.clone();
             let eng_c = Arc::clone(eng);
             let dash_c = Arc::clone(&state.dash);
             let metrics_c = Arc::clone(&state.metrics);
@@ -1293,19 +1730,20 @@ vllm:dynamic_mtp_k {}\n",
                 let metrics_ns = Arc::clone(&metrics_c);
                 let ttft_ns = Arc::clone(&ttft_recorded);
                 let rid_ns = rid.clone();
+                let pt_for_resp = prompt_tokens.clone();
                 let out = tokio::task::spawn_blocking(move || {
                     let mut parser = MistralOutputParser::new();
                     let mut reasoning = String::new();
                     let mut content = String::new();
                     let mut tool_calls: Vec<ChatToolCall> = Vec::new();
                     let mut events = Vec::new();
-                    let mut cached_toks = 0usize;
-                    let res = eng_c.generate_text_with_logprobs(
+                    let res = eng_c.generate_with_prompt_logprobs(
                         prompt_tokens,
                         &sp,
                         logprobs_k,
+                        None,
+                        false,
                         |chunk| {
-                            cached_toks = chunk.cached_tokens;
                             if !ttft_ns.swap(true, Ordering::AcqRel) {
                                 metrics_ns.record_ttft(req_t0.elapsed().as_secs_f64() * 1000.0);
                             }
@@ -1379,14 +1817,36 @@ vllm:dynamic_mtp_k {}\n",
                             true
                         },
                     );
-                    res.map(|(_, pt, ct, _)| (reasoning, content, tool_calls, pt, ct, cached_toks))
+                    res.map(|(_, pt, ct, _, _, gen_ids, stop_reason, cached_toks)| {
+                        (
+                            reasoning,
+                            content,
+                            tool_calls,
+                            pt,
+                            ct,
+                            gen_ids,
+                            stop_reason,
+                            cached_toks,
+                        )
+                    })
                 })
                 .await;
                 return match out {
-                    Ok(Ok((reasoning, content, tool_calls, pt, ct, cached_toks))) => {
+                    Ok(Ok((
+                        reasoning,
+                        content,
+                        tool_calls,
+                        pt,
+                        ct,
+                        gen_ids,
+                        stop_reason,
+                        cached_toks,
+                    ))) => {
                         state.dash.finish_request(&rid, 200, None);
                         let has_tools = !tool_calls.is_empty();
-                        let finish_reason = if ct >= max_tokens {
+                        let finish_reason = if stop_reason.is_some() {
+                            "stop"
+                        } else if ct >= max_tokens {
                             "length"
                         } else if has_tools {
                             "tool_calls"
@@ -1420,17 +1880,27 @@ vllm:dynamic_mtp_k {}\n",
                                 .collect();
                             msg_obj.insert("tool_calls".into(), serde_json::Value::Array(tc_json));
                         }
-                        let resp_json = serde_json::json!({
+                        let mut choice_obj = serde_json::json!({
+                            "index": 0,
+                            "message": serde_json::Value::Object(msg_obj),
+                            "finish_reason": finish_reason,
+                            "stop_reason": stop_reason,
+                        });
+                        if return_token_ids {
+                            choice_obj["token_ids"] = serde_json::json!(gen_ids);
+                        }
+                        let mut resp_json = serde_json::json!({
                             "id": rid,
                             "object": "chat.completion",
+                            "created": unix_epoch_secs(),
                             "model": model_id,
-                            "choices": [{
-                                "index": 0,
-                                "message": serde_json::Value::Object(msg_obj),
-                                "finish_reason": finish_reason,
-                            }],
+                            "system_fingerprint": "aiko-rust-sm120",
+                            "choices": [choice_obj],
                             "usage": { "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": { "cached_tokens": cached_toks } }
                         });
+                        if return_token_ids {
+                            resp_json["prompt_token_ids"] = serde_json::json!(pt_for_resp);
+                        }
                         Ok(full_json(StatusCode::OK, resp_json.to_string()))
                     }
                     Ok(Err(e)) => {
@@ -1456,29 +1926,55 @@ vllm:dynamic_mtp_k {}\n",
             let metrics_ns = Arc::clone(&metrics_c);
             let ttft_ns = Arc::clone(&ttft_recorded);
             let rid_ns = rid.clone();
+            let pt_for_resp = prompt_tokens.clone();
+            let pt_for_outer = if return_token_ids {
+                prompt_tokens.clone()
+            } else {
+                Vec::new()
+            };
+            let tok_for_plp = Arc::clone(&eng_c.tokenizer);
             let out = tokio::task::spawn_blocking(move || {
-                let mut cached_toks = 0usize;
-                let res = eng_c.generate_text_with_logprobs(prompt_tokens, &sp, logprobs_k, |chunk| {
-                    cached_toks = chunk.cached_tokens;
-                    if !ttft_ns.swap(true, Ordering::AcqRel) {
-                        metrics_ns.record_ttft(req_t0.elapsed().as_secs_f64() * 1000.0);
+                let mut choices = Vec::with_capacity(n_choices);
+                let mut total_ct = 0usize;
+                let mut final_pt = pt_for_resp.len();
+                let mut final_cached = 0usize;
+                for ci in 0..n_choices {
+                    let mut sp_i = sp.clone();
+                    if let Some(s) = sp_i.seed {
+                        sp_i.seed = Some(s.wrapping_add(ci as u64));
                     }
-                    dash_ns.record_native_token(
-                        &rid_ns,
-                        &chunk.text,
-                        "",
-                        chunk.prompt_tokens,
-                        chunk.completion_tokens,
-                    );
-                    true
-                });
-                res.map(|(text, pt, ct, top_lps)| (text, pt, ct, top_lps, cached_toks))
-            })
-            .await;
-            return match out {
-                Ok(Ok((text, pt, ct, top_lps, cached_toks))) => {
-                    state.dash.finish_request(&rid, 200, None);
-                    let finish_reason = if ct >= max_tokens { "length" } else { "stop" };
+                    let plp_k_i = if ci == 0 { prompt_logprobs_k } else { None };
+                    let (text, pt, ct, top_lps, plp_rows, gen_ids, stop_reason, cached_toks) =
+                        eng_c.generate_with_prompt_logprobs(
+                            prompt_tokens.clone(),
+                            &sp_i,
+                            logprobs_k,
+                            plp_k_i,
+                            allow_zero_mt,
+                            |chunk| {
+                                if !ttft_ns.swap(true, Ordering::AcqRel) {
+                                    metrics_ns.record_ttft(req_t0.elapsed().as_secs_f64() * 1000.0);
+                                }
+                                dash_ns.record_native_token(
+                                    &rid_ns,
+                                    &chunk.text,
+                                    "",
+                                    chunk.prompt_tokens,
+                                    chunk.completion_tokens,
+                                );
+                                true
+                            },
+                        )?;
+                    final_pt = pt;
+                    total_ct += ct;
+                    final_cached = cached_toks;
+                    let finish_reason = if stop_reason.is_some() {
+                        "stop"
+                    } else if ct >= max_tokens {
+                        "length"
+                    } else {
+                        "stop"
+                    };
                     let lp_json = if logprobs_k > 0 {
                         let arr: Vec<serde_json::Value> = top_lps
                             .into_iter()
@@ -1494,18 +1990,45 @@ vllm:dynamic_mtp_k {}\n",
                     } else {
                         serde_json::Value::Null
                     };
-                    let resp_json = serde_json::json!({
+                    let out_text = if echo {
+                        format!("{prompt_text_echo}{text}")
+                    } else {
+                        text
+                    };
+                    let mut c_obj = serde_json::json!({
+                        "index": ci,
+                        "text": out_text,
+                        "logprobs": lp_json,
+                        "finish_reason": finish_reason,
+                        "stop_reason": stop_reason,
+                    });
+                    if let Some(ref rows) = plp_rows {
+                        c_obj["prompt_logprobs"] =
+                            format_prompt_logprobs_json(&tok_for_plp, &pt_for_resp, rows);
+                    }
+                    if return_token_ids {
+                        c_obj["token_ids"] = serde_json::json!(gen_ids);
+                    }
+                    choices.push(c_obj);
+                }
+                Ok::<_, String>((choices, final_pt, total_ct, final_cached))
+            })
+            .await;
+            return match out {
+                Ok(Ok((choices, pt, ct, cached_toks))) => {
+                    state.dash.finish_request(&rid, 200, None);
+                    let mut resp_json = serde_json::json!({
                         "id": rid,
                         "object": "text_completion",
+                        "created": unix_epoch_secs(),
                         "model": model_id,
-                        "choices": [{
-                            "index": 0,
-                            "text": text,
-                            "logprobs": lp_json,
-                            "finish_reason": finish_reason,
-                        }],
+                        "system_fingerprint": "aiko-rust-sm120",
+                        "choices": choices,
                         "usage": { "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "prompt_tokens_details": { "cached_tokens": cached_toks } }
                     });
+                    if return_token_ids {
+                        resp_json["prompt_token_ids"] = serde_json::json!(pt_for_outer);
+                    }
                     Ok(full_json(StatusCode::OK, resp_json.to_string()))
                 }
                 Ok(Err(e)) => {
@@ -1748,13 +2271,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         cfg.ssd_report.clone(),
     );
 
+    let native_engine_slot = Arc::new(tokio::sync::RwLock::new(Some(Arc::clone(&native_engine))));
     {
-        let tel_eng = Arc::clone(&native_engine);
+        let tel_slot = Arc::clone(&native_engine_slot);
         let tel_dash = Arc::clone(&dash);
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_millis(500));
             loop {
                 iv.tick().await;
+                let maybe_eng = tel_slot.read().await.clone();
+                let Some(tel_eng) = maybe_eng else {
+                    continue;
+                };
                 let s = tel_eng.telemetry_snapshot();
                 let kv_pct = if s.kv_blocks_total > 0 {
                     (s.kv_blocks_used as f64) / (s.kv_blocks_total as f64)
@@ -1779,10 +2307,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let state = Arc::new(AppState {
         gpu_index: cfg.gpu_index,
-        served_model_name,
+        served_model_name: Arc::new(tokio::sync::RwLock::new(served_model_name)),
         metrics: Arc::new(Metrics::new()),
         dash,
-        native_engine,
+        native_engine: native_engine_slot,
+        load_lock: Arc::new(tokio::sync::Mutex::new(())),
+        defaults: EngineLaunchDefaults {
+            model_dir,
+            kernels_dll: dll_path,
+            max_seq_len: native_max_seq_len,
+            gpu_mem_util: cfg.gpu_memory_utilization,
+        },
     });
 
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port).parse()?;

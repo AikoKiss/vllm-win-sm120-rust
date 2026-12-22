@@ -6559,3 +6559,361 @@ AIKO_API int32_t aiko_stage_batch_draft0_from_dev(
 }
 
 }  // extern "C"
+
+namespace {
+
+__global__ void __launch_bounds__(256)
+prompt_logprobs_topk_f32_kernel(
+    float* __restrict__ out_target_lp,
+    int32_t* __restrict__ out_target_rank,
+    int32_t* __restrict__ out_top_ids,
+    float* __restrict__ out_top_lps,
+    const float* __restrict__ logits_f32,
+    const int32_t* __restrict__ target_ids,
+    int32_t V, int32_t top_k) {
+  const int32_t r = blockIdx.x;
+  const int32_t tid = threadIdx.x;
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const float* row = logits_f32 + static_cast<int64_t>(r) * V;
+  const int32_t tv = target_ids[r];
+  const float t_logit = (tv >= 0 && tv < V) ? row[tv] : -FLT_MAX;
+
+  // Pass 1: exact row max.
+  float mx = -FLT_MAX;
+  for (int32_t v = tid; v < V; v += 256) {
+    float z = row[v];
+    if (z > mx) mx = z;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+  }
+  __shared__ float s_f[8];
+  __shared__ double s_d[8];
+  __shared__ int32_t s_i[8];
+  __shared__ int32_t s_t[8];
+  if (lane == 0) s_f[warp] = mx;
+  __syncthreads();
+  float row_max = s_f[0];
+#pragma unroll
+  for (int w = 1; w < 8; ++w) row_max = fmaxf(row_max, s_f[w]);
+
+  // Pass 2: FP64 sum_exp + exact target rank (ties broken by lower token id).
+  double sum_exp = 0.0;
+  int32_t greater = 0;
+  for (int32_t v = tid; v < V; v += 256) {
+    float z = row[v];
+    if (isfinite(z)) {
+      sum_exp += exp(static_cast<double>(z - row_max));
+    }
+    if (z > t_logit || (z == t_logit && v < tv)) {
+      greater += 1;
+    }
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    sum_exp += __shfl_xor_sync(0xffffffffu, sum_exp, off);
+    greater += __shfl_xor_sync(0xffffffffu, greater, off);
+  }
+  if (lane == 0) {
+    s_d[warp] = sum_exp;
+    s_i[warp] = greater;
+  }
+  __syncthreads();
+  double total_exp = 0.0;
+  int32_t total_greater = 0;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) {
+    total_exp += s_d[w];
+    total_greater += s_i[w];
+  }
+  const float lse = row_max + static_cast<float>(log(fmax(total_exp, 1e-300)));
+  if (tid == 0) {
+    out_target_lp[r] = t_logit - lse;
+    out_target_rank[r] = 1 + total_greater;
+  }
+
+  // Pass 3: thread-local top-K (K <= 20) + K-round exact block argmax merge.
+  if (top_k <= 0) return;
+  const int32_t k = (top_k > 20) ? 20 : top_k;
+  float lv[20];
+  int32_t li[20];
+  int32_t cnt = 0;
+  for (int32_t j = 0; j < k; ++j) {
+    lv[j] = -FLT_MAX;
+    li[j] = -1;
+  }
+  for (int32_t v = tid; v < V; v += 256) {
+    float z = row[v];
+    if (cnt < k || z > lv[k - 1] || (z == lv[k - 1] && v < li[k - 1])) {
+      int32_t pos = (cnt < k) ? cnt++ : (k - 1);
+      while (pos > 0 && (z > lv[pos - 1] || (z == lv[pos - 1] && v < li[pos - 1]))) {
+        lv[pos] = lv[pos - 1];
+        li[pos] = li[pos - 1];
+        --pos;
+      }
+      lv[pos] = z;
+      li[pos] = v;
+    }
+  }
+  int32_t ptr = 0;
+  for (int32_t out_j = 0; out_j < k; ++out_j) {
+    float bv = (ptr < cnt) ? lv[ptr] : -FLT_MAX;
+    int32_t bi = (ptr < cnt) ? li[ptr] : -1;
+    int32_t bt = tid;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+      int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+      int32_t ot = __shfl_xor_sync(0xffffffffu, bt, off);
+      if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {
+        bv = ov;
+        bi = oi;
+        bt = ot;
+      }
+    }
+    if (lane == 0) {
+      s_f[warp] = bv;
+      s_i[warp] = bi;
+      s_t[warp] = bt;
+    }
+    __syncthreads();
+    float fv = s_f[0];
+    int32_t fi = s_i[0];
+    int32_t ft = s_t[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) {
+      int32_t oi = s_i[w];
+      float ov = s_f[w];
+      if (oi >= 0 && (fi < 0 || ov > fv || (ov == fv && oi < fi))) {
+        fv = ov;
+        fi = oi;
+        ft = s_t[w];
+      }
+    }
+    if (tid == ft && ptr < cnt) {
+      ptr += 1;
+    }
+    if (tid == 0) {
+      out_top_ids[static_cast<int64_t>(r) * k + out_j] = fi;
+      out_top_lps[static_cast<int64_t>(r) * k + out_j] = fv - lse;
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void pixtral_rope_2d_bf16_kernel(
+    __nv_bfloat16* __restrict__ q_bf16,
+    __nv_bfloat16* __restrict__ k_bf16,
+    const float* __restrict__ freqs_cos_sin,
+    int32_t N, int32_t H, int32_t D) {
+  const int32_t half_d = D >> 1;
+  const int64_t total = static_cast<int64_t>(N) * H * half_d;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const int32_t d = static_cast<int32_t>(idx % half_d);
+  const int32_t n = static_cast<int32_t>(idx / (static_cast<int64_t>(H) * half_d));
+  const int64_t f_off = (static_cast<int64_t>(n) * half_d + d) * 2;
+  const float cos_v = freqs_cos_sin[f_off];
+  const float sin_v = freqs_cos_sin[f_off + 1];
+  const int64_t base = idx * 2;
+  float qr = __bfloat162float(q_bf16[base]);
+  float qi = __bfloat162float(q_bf16[base + 1]);
+  q_bf16[base] = __float2bfloat16(qr * cos_v - qi * sin_v);
+  q_bf16[base + 1] = __float2bfloat16(qr * sin_v + qi * cos_v);
+  float kr = __bfloat162float(k_bf16[base]);
+  float ki = __bfloat162float(k_bf16[base + 1]);
+  k_bf16[base] = __float2bfloat16(kr * cos_v - ki * sin_v);
+  k_bf16[base + 1] = __float2bfloat16(kr * sin_v + ki * cos_v);
+}
+
+__global__ void __launch_bounds__(128)
+pixtral_attn_bf16_kernel(
+    __nv_bfloat16* __restrict__ out_bf16,
+    const __nv_bfloat16* __restrict__ q_bf16,
+    const __nv_bfloat16* __restrict__ k_bf16,
+    const __nv_bfloat16* __restrict__ v_bf16,
+    const int32_t* __restrict__ cu_seqlens,
+    int32_t num_imgs, int32_t H, int32_t D, float scale) {
+  const int32_t row = blockIdx.x;
+  const int32_t head = blockIdx.y;
+  const int32_t d = threadIdx.x;
+  if (d >= D) return;
+  int32_t start = 0;
+  int32_t end = 0;
+  for (int32_t img = 0; img < num_imgs; ++img) {
+    int32_t s = cu_seqlens[img];
+    int32_t e = cu_seqlens[img + 1];
+    if (row >= s && row < e) {
+      start = s;
+      end = e;
+      break;
+    }
+  }
+  const int64_t row_stride = static_cast<int64_t>(H) * D;
+  const float q_d = __bfloat162float(q_bf16[static_cast<int64_t>(row) * row_stride + head * D + d]);
+  float m_val = -FLT_MAX;
+  float l_val = 0.0f;
+  float acc = 0.0f;
+  const int32_t warp = d >> 5;
+  const int32_t lane = d & 31;
+  const int32_t n_warps = (D + 31) >> 5;
+  __shared__ float s_dot[8];
+  for (int32_t j = start; j < end; ++j) {
+    const int64_t kv_base = static_cast<int64_t>(j) * row_stride + head * D;
+    float p = q_d * __bfloat162float(k_bf16[kv_base + d]);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      p += __shfl_xor_sync(0xffffffffu, p, off);
+    }
+    if (lane == 0) s_dot[warp] = p;
+    __syncthreads();
+    float dot = 0.0f;
+    for (int w = 0; w < n_warps; ++w) dot += s_dot[w];
+    const float sc = dot * scale;
+    const float m_new = fmaxf(m_val, sc);
+    const float alpha = __expf(m_val - m_new);
+    const float beta = __expf(sc - m_new);
+    l_val = l_val * alpha + beta;
+    acc = acc * alpha + beta * __bfloat162float(v_bf16[kv_base + d]);
+    m_val = m_new;
+    __syncthreads();
+  }
+  out_bf16[static_cast<int64_t>(row) * row_stride + head * D + d] =
+      __float2bfloat16(acc / fmaxf(l_val, 1e-12f));
+}
+
+__global__ void pixtral_silu_mul_bf16_kernel(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ gate,
+    const __nv_bfloat16* __restrict__ up,
+    int64_t n) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n) return;
+  float g = __bfloat162float(gate[idx]);
+  float u = __bfloat162float(up[idx]);
+  out[idx] = __float2bfloat16((g / (1.0f + __expf(-g))) * u);
+}
+
+__global__ void pixtral_gelu_tanh_bf16_kernel(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ in_p,
+    int64_t n) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n) return;
+  const float x = __bfloat162float(in_p[idx]);
+  const float k_sqrt_2_pi = 0.7978845608f;
+  const float t = tanhf(k_sqrt_2_pi * (x + 0.044715f * x * x * x));
+  out[idx] = __float2bfloat16(0.5f * x * (1.0f + t));
+}
+
+__global__ void scatter_mm_embeds_bf16_kernel(
+    __nv_bfloat16* __restrict__ streams_bf16,
+    const __nv_bfloat16* __restrict__ mm_embeds_bf16,
+    const int32_t* __restrict__ tok_indices,
+    int32_t n_mm, int32_t dim, int32_t num_streams) {
+  const int32_t i = blockIdx.x;
+  if (i >= n_mm) return;
+  const int32_t tok = tok_indices[i];
+  const __nv_bfloat16* src = mm_embeds_bf16 + static_cast<int64_t>(i) * dim;
+  __nv_bfloat16* dst = streams_bf16 + static_cast<int64_t>(tok) * dim * num_streams;
+  for (int32_t d = threadIdx.x; d < dim; d += blockDim.x) {
+    const __nv_bfloat16 v = src[d];
+    for (int32_t s = 0; s < num_streams; ++s) {
+      dst[s * dim + d] = v;
+    }
+  }
+}
+
+}  // namespace
+
+extern "C" {
+
+AIKO_API int32_t aiko_prompt_logprobs_topk_f32(
+    float* out_target_lp, int32_t* out_target_rank,
+    int32_t* out_top_ids, float* out_top_lps,
+    const float* logits_f32, const int32_t* target_ids,
+    int32_t B, int32_t V, int32_t top_k, uint64_t stream) {
+  if (B <= 0 || V <= 0) return 0;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+  prompt_logprobs_topk_f32_kernel<<<B, 256, 0, st>>>(
+      out_target_lp, out_target_rank, out_top_ids, out_top_lps,
+      logits_f32, target_ids, V, top_k);
+  return check_cuda(cudaGetLastError(), "prompt_logprobs_topk_f32");
+}
+
+AIKO_API int32_t aiko_pixtral_rope_2d_bf16(
+    void* q_bf16, void* k_bf16, const float* freqs_cos_sin,
+    int32_t N, int32_t H, int32_t D, uint64_t stream) {
+  if (N <= 0 || H <= 0 || D <= 0) return 0;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+  int64_t total = static_cast<int64_t>(N) * H * (D >> 1);
+  int32_t blocks = static_cast<int32_t>((total + 255) / 256);
+  pixtral_rope_2d_bf16_kernel<<<blocks, 256, 0, st>>>(
+      static_cast<__nv_bfloat16*>(q_bf16),
+      static_cast<__nv_bfloat16*>(k_bf16),
+      freqs_cos_sin, N, H, D);
+  return check_cuda(cudaGetLastError(), "pixtral_rope_2d_bf16");
+}
+
+AIKO_API int32_t aiko_pixtral_attn_bf16(
+    void* out_bf16, const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    const int32_t* cu_seqlens, int32_t num_imgs, int32_t H, int32_t D, float scale,
+    uint64_t stream) {
+  if (num_imgs <= 0 || H <= 0 || D <= 0 || D > 128) return set_err(1, "pixtral_attn_bf16: bad dims");
+  int32_t n_total = 0;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+  // Caller provides total rows via grid launch helper? Read cu_seqlens[num_imgs] safely on host if needed:
+  cudaError_t ce = cudaMemcpyAsync(&n_total, cu_seqlens + num_imgs, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+  if (ce != cudaSuccess) return check_cuda(ce, "pixtral_attn_bf16_len");
+  ce = cudaStreamSynchronize(st);
+  if (ce != cudaSuccess) return check_cuda(ce, "pixtral_attn_bf16_sync");
+  if (n_total <= 0) return 0;
+  dim3 grid(n_total, H);
+  pixtral_attn_bf16_kernel<<<grid, D, 0, st>>>(
+      static_cast<__nv_bfloat16*>(out_bf16),
+      static_cast<const __nv_bfloat16*>(q_bf16),
+      static_cast<const __nv_bfloat16*>(k_bf16),
+      static_cast<const __nv_bfloat16*>(v_bf16),
+      cu_seqlens, num_imgs, H, D, scale);
+  return check_cuda(cudaGetLastError(), "pixtral_attn_bf16");
+}
+
+AIKO_API int32_t aiko_pixtral_silu_mul_bf16(
+    void* out_bf16, const void* gate_bf16, const void* up_bf16,
+    int64_t n, uint64_t stream) {
+  if (n <= 0) return 0;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+  int32_t blocks = static_cast<int32_t>((n + 255) / 256);
+  pixtral_silu_mul_bf16_kernel<<<blocks, 256, 0, st>>>(
+      static_cast<__nv_bfloat16*>(out_bf16),
+      static_cast<const __nv_bfloat16*>(gate_bf16),
+      static_cast<const __nv_bfloat16*>(up_bf16), n);
+  return check_cuda(cudaGetLastError(), "pixtral_silu_mul_bf16");
+}
+
+AIKO_API int32_t aiko_pixtral_gelu_tanh_bf16(
+    void* out_bf16, const void* in_bf16, int64_t n, uint64_t stream) {
+  if (n <= 0) return 0;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+  int32_t blocks = static_cast<int32_t>((n + 255) / 256);
+  pixtral_gelu_tanh_bf16_kernel<<<blocks, 256, 0, st>>>(
+      static_cast<__nv_bfloat16*>(out_bf16),
+      static_cast<const __nv_bfloat16*>(in_bf16), n);
+  return check_cuda(cudaGetLastError(), "pixtral_gelu_tanh_bf16");
+}
+
+AIKO_API int32_t aiko_scatter_mm_embeds_bf16(
+    void* streams_bf16, const void* mm_embeds_bf16, const int32_t* tok_indices,
+    int32_t n_mm, int32_t dim, int32_t num_streams, uint64_t stream) {
+  if (n_mm <= 0 || dim <= 0 || num_streams <= 0) return 0;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+  scatter_mm_embeds_bf16_kernel<<<n_mm, 256, 0, st>>>(
+      static_cast<__nv_bfloat16*>(streams_bf16),
+      static_cast<const __nv_bfloat16*>(mm_embeds_bf16),
+      tok_indices, n_mm, dim, num_streams);
+  return check_cuda(cudaGetLastError(), "scatter_mm_embeds_bf16");
+}
+
+}  // extern "C"

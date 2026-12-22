@@ -12,9 +12,63 @@ pub struct SamplingParams {
     pub top_p: f32,
     pub top_k: i32,
     pub min_p: f32,
+    #[serde(default)]
+    pub presence_penalty: f32,
+    #[serde(default)]
+    pub frequency_penalty: f32,
+    #[serde(default = "default_rep_penalty")]
+    pub repetition_penalty: f32,
+    #[serde(default)]
+    pub ignore_eos: bool,
     pub max_tokens: usize,
     pub seed: Option<u64>,
     pub stop: Vec<String>,
+}
+
+fn default_rep_penalty() -> f32 {
+    1.0
+}
+
+impl SamplingParams {
+    #[inline]
+    pub fn has_penalties(&self) -> bool {
+        self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
+            || (self.repetition_penalty - 1.0).abs() > 1e-6
+    }
+}
+
+/// Apply OpenAI/vLLM `repetition_penalty`, `frequency_penalty`, and `presence_penalty`
+/// in-place onto `logits` given per-token counts (matching vLLM's exact formula).
+pub fn apply_penalties_f32(
+    logits: &mut [f32],
+    token_counts: &std::collections::HashMap<u32, u32>,
+    params: &SamplingParams,
+) {
+    if !params.has_penalties() || token_counts.is_empty() {
+        return;
+    }
+    let rep = params.repetition_penalty;
+    let freq = params.frequency_penalty;
+    let pres = params.presence_penalty;
+    let v = logits.len();
+    for (&tid, &cnt) in token_counts {
+        let i = tid as usize;
+        if i >= v || cnt == 0 {
+            continue;
+        }
+        let mut l = logits[i];
+        if (rep - 1.0).abs() > 1e-6 {
+            l = if l > 0.0 { l / rep } else { l * rep };
+        }
+        if freq != 0.0 {
+            l -= freq * (cnt as f32);
+        }
+        if pres != 0.0 {
+            l -= pres;
+        }
+        logits[i] = l;
+    }
 }
 
 impl Default for SamplingParams {
@@ -24,6 +78,10 @@ impl Default for SamplingParams {
             top_p: 1.0,
             top_k: 0,
             min_p: 0.005,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            ignore_eos: false,
             max_tokens: 256,
             seed: None,
             stop: Vec::new(),

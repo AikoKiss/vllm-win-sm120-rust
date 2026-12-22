@@ -7,17 +7,18 @@ use crate::kernels_ffi::{AikoKernels, AikoSampleFilterOut, CudaDriver};
 use crate::loader::load_model_weights;
 use crate::model::{
     NemoChonkModel, PagedDecodeBatch, PagedDecodeSeq, PagedMtpPrefillReq, PagedMtpUpdate,
-    PagedPrefillReq, KV_BLOCK_SIZE, MAX_BATCH_M, MAX_BATCH_SEQS, MAX_BLOCKS_PER_SEQ, MAX_GDP_SLOTS,
-    MAX_SPEC_K,
+    PagedPrefillReq, PromptLogprobRow, KV_BLOCK_SIZE, MAX_BATCH_M, MAX_BATCH_SEQS,
+    MAX_BLOCKS_PER_SEQ, MAX_GDP_SLOTS, MAX_SPEC_K,
 };
 use crate::prefix_cache::{PendingGdpSnap, PrefixCache, PrefixMatch};
 use aiko_engine_core::dynamic_mtp::{DynamicMtpConfig, DynamicMtpController};
-use aiko_engine_core::sampler::{sample_logits_f32, SamplingParams, SplitMix64};
+use aiko_engine_core::sampler::{apply_penalties_f32, sample_logits_f32, SamplingParams, SplitMix64};
 use aiko_engine_core::tekken::{ChatMessage, TekkenTokenizer, Utf8TokenDecoder};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 static REQ_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -40,10 +41,79 @@ pub struct GenerationChunk {
     pub text: String,
     pub token_id: Option<u32>,
     pub finish_reason: Option<String>,
+    pub stop_reason: Option<String>,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub cached_tokens: usize,
     pub top_logprobs: Vec<(String, f32)>,
+}
+
+struct StopFilter {
+    stops: Vec<String>,
+    buf: String,
+}
+
+impl StopFilter {
+    fn new(stops: &[String]) -> Self {
+        let filtered: Vec<String> = stops.iter().filter(|s| !s.is_empty()).cloned().collect();
+        Self {
+            stops: filtered,
+            buf: String::new(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.stops.is_empty()
+    }
+
+    fn push(&mut self, piece: &str) -> (String, Option<String>) {
+        if self.stops.is_empty() {
+            return (piece.to_string(), None);
+        }
+        self.buf.push_str(piece);
+        // Find earliest stop match.
+        let mut best: Option<(usize, &str)> = None;
+        for s in &self.stops {
+            if let Some(pos) = self.buf.find(s.as_str()) {
+                if best.is_none_or(|(bp, _)| pos < bp) {
+                    best = Some((pos, s.as_str()));
+                }
+            }
+        }
+        if let Some((pos, matched)) = best {
+            let emit = self.buf[..pos].to_string();
+            let matched_s = matched.to_string();
+            self.buf.clear();
+            return (emit, Some(matched_s));
+        }
+        // Hold back the longest suffix of `buf` that is a proper prefix of any stop string.
+        let mut hold = 0usize;
+        for s in &self.stops {
+            let max_chk = self.buf.len().min(s.len().saturating_sub(1));
+            for len in (1..=max_chk).rev() {
+                if len <= hold {
+                    break;
+                }
+                if self.buf.is_char_boundary(self.buf.len() - len)
+                    && s.as_bytes().starts_with(&self.buf.as_bytes()[self.buf.len() - len..])
+                {
+                    hold = len;
+                    break;
+                }
+            }
+        }
+        let emit_end = self.buf.len() - hold;
+        let emit = self.buf[..emit_end].to_string();
+        if emit_end > 0 {
+            self.buf.drain(..emit_end);
+        }
+        (emit, None)
+    }
+
+    fn flush(&mut self) -> String {
+        std::mem::take(&mut self.buf)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -119,6 +189,9 @@ struct WorkerSubmit {
     prompt_tokens: Vec<u32>,
     params: SamplingParams,
     top_logprobs_k: usize,
+    prompt_logprobs_k: Option<usize>,
+    prompt_lp_tx: Option<mpsc::Sender<Result<Vec<Option<PromptLogprobRow>>, String>>>,
+    allow_zero_max_tokens: bool,
     chunk_tx: ChunkSink,
 }
 
@@ -130,6 +203,7 @@ struct ActiveSeq {
     pending_gdp_snap: Option<PendingGdpSnap>,
     mtp_prefill_done: bool,
     params: SamplingParams,
+    stop_filter: StopFilter,
     req_seed: u64,
     rng: SplitMix64,
     dec: Utf8TokenDecoder,
@@ -155,7 +229,8 @@ pub struct AikoNativeEngine {
     pub total_kv_slots: usize,
     pub disable_mtp: bool,
     pub telemetry: Arc<EngineTelemetry>,
-    req_tx: mpsc::Sender<WorkerSubmit>,
+    req_tx: Mutex<Option<mpsc::Sender<WorkerSubmit>>>,
+    worker_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Lossless sample from the compact 2,064 B GPU-filtered candidate set (`temperature > 0`).
@@ -221,7 +296,10 @@ fn sample_from_filtered(
 
 #[inline]
 fn is_screened_compatible(params: &SamplingParams) -> bool {
-    params.temperature <= 0.0 || (params.min_p > 0.0 && params.top_p >= 1.0 && params.top_k <= 0)
+    !params.has_penalties()
+        && !params.ignore_eos
+        && (params.temperature <= 0.0
+            || (params.min_p > 0.0 && params.top_p >= 1.0 && params.top_k <= 0))
 }
 
 #[inline]
@@ -363,12 +441,19 @@ fn emit_tokens(tok: &TekkenTokenizer, seq: &mut ActiveSeq, emitted: &[u32]) -> (
     let mut finished = false;
     for &tid in &emitted[..emit_len] {
         seq.generated += 1;
-        if tid == tok.eos_id {
+        if tid == tok.eos_id && !seq.params.ignore_eos {
             let tail = seq.dec.flush();
+            let (out_txt, sr) = seq.stop_filter.push(&tail);
+            let final_txt = if sr.is_some() {
+                out_txt
+            } else {
+                out_txt + &seq.stop_filter.flush()
+            };
             let _ = seq.chunk_tx.send(Ok(GenerationChunk {
-                text: tail,
-                token_id: None,
+                text: final_txt,
+                token_id: Some(tid),
                 finish_reason: Some("stop".into()),
+                stop_reason: sr,
                 prompt_tokens: seq.prompt_len,
                 completion_tokens: seq.generated,
                 cached_tokens: seq.cached_tokens,
@@ -377,21 +462,35 @@ fn emit_tokens(tok: &TekkenTokenizer, seq: &mut ActiveSeq, emitted: &[u32]) -> (
             finished = true;
             break;
         }
-        let piece = seq.dec.push_token(tok, tid, true);
+        let raw_piece = seq.dec.push_token(tok, tid, true);
+        let (piece, matched_stop) = seq.stop_filter.push(&raw_piece);
         let is_last = seq.generated >= seq.params.max_tokens;
+        let fr = if matched_stop.is_some() {
+            Some("stop".into())
+        } else if is_last {
+            Some("length".into())
+        } else {
+            None
+        };
+        let final_piece = if matched_stop.is_none() && is_last && !seq.stop_filter.is_empty() {
+            piece + &seq.stop_filter.flush()
+        } else {
+            piece
+        };
         let ok = seq
             .chunk_tx
             .send(Ok(GenerationChunk {
-                text: piece,
+                text: final_piece,
                 token_id: Some(tid),
-                finish_reason: if is_last { Some("length".into()) } else { None },
+                finish_reason: fr,
+                stop_reason: matched_stop.clone(),
                 prompt_tokens: seq.prompt_len,
                 completion_tokens: seq.generated,
                 cached_tokens: seq.cached_tokens,
                 top_logprobs: Vec::new(),
             }))
             .is_ok();
-        if !ok || is_last {
+        if !ok || is_last || matched_stop.is_some() {
             finished = true;
             break;
         }
@@ -430,17 +529,62 @@ fn run_non_mtp_request(
     let mut scratch = Vec::with_capacity(256);
     let mut rng = SplitMix64::new(params.seed.unwrap_or_else(fresh_request_seed));
     let mut dec = Utf8TokenDecoder::default();
+    let mut stop_filter = StopFilter::new(&params.stop);
+    let use_penalties = params.has_penalties();
+    let mut tok_counts: HashMap<u32, u32> = if use_penalties {
+        let mut m = HashMap::with_capacity(prompt_len + params.max_tokens.min(1024));
+        for &t in &sub.prompt_tokens {
+            *m.entry(t).or_insert(0) += 1;
+        }
+        m
+    } else {
+        HashMap::new()
+    };
 
-    let eff_max = params
-        .max_tokens
-        .min(model.kv.max_seq_len.saturating_sub(prompt_len))
-        .max(1);
-    let mut filtered = model.forward_filtered(&sub.prompt_tokens, 0, inv_temp, min_p_cutoff)?;
+    let want_zero = sub.allow_zero_max_tokens && params.max_tokens == 0;
+    let eff_max = if want_zero {
+        0
+    } else {
+        params
+            .max_tokens
+            .min(model.kv.max_seq_len.saturating_sub(prompt_len))
+            .max(1)
+    };
+
+    let mut filtered = if let Some(plp_k) = sub.prompt_logprobs_k {
+        let plp_res = model.forward_prefill_with_prompt_logprobs(&sub.prompt_tokens, plp_k);
+        if let Some(tx) = sub.prompt_lp_tx {
+            let _ = tx.send(plp_res);
+        } else {
+            plp_res?;
+        }
+        if want_zero {
+            let _ = sub.chunk_tx.send(Ok(GenerationChunk {
+                text: String::new(),
+                token_id: None,
+                finish_reason: Some("length".into()),
+                stop_reason: None,
+                prompt_tokens: prompt_len,
+                completion_tokens: 0,
+                cached_tokens: 0,
+                top_logprobs: Vec::new(),
+            }));
+            return Ok(());
+        }
+        None // Last token logits are already in `lm_logits_f32`!
+    } else {
+        model.forward_filtered(&sub.prompt_tokens, 0, inv_temp, min_p_cutoff)?
+    };
+    let force_full_logits =
+        sub.top_logprobs_k > 0 || sub.prompt_logprobs_k.is_some() || use_penalties;
     for (step, pos) in (0..eff_max).zip(prompt_len..) {
         let generated = step + 1;
-        let (token_id, top_lp) = if sub.top_logprobs_k > 0 {
+        let (token_id, top_lp) = if force_full_logits {
             let buf = logits_fallback.get_or_insert_with(|| vec![0.0_f32; vocab_size]);
             model.read_full_logits(buf)?;
+            if use_penalties {
+                apply_penalties_f32(buf, &tok_counts, params);
+            }
             let out = sample_logits_f32(buf, params, &mut rng, &mut scratch, sub.top_logprobs_k);
             let decoded_lp: Vec<(String, f32)> = out
                 .top_logprobs
@@ -465,12 +609,22 @@ fn run_non_mtp_request(
                 Vec::new(),
             )
         };
-        if token_id == tok.eos_id {
+        if use_penalties {
+            *tok_counts.entry(token_id).or_insert(0) += 1;
+        }
+        if token_id == tok.eos_id && !params.ignore_eos {
             let tail = dec.flush();
+            let (out_txt, sr) = stop_filter.push(&tail);
+            let final_txt = if sr.is_some() {
+                out_txt
+            } else {
+                out_txt + &stop_filter.flush()
+            };
             let _ = sub.chunk_tx.send(Ok(GenerationChunk {
-                text: tail,
-                token_id: None,
+                text: final_txt,
+                token_id: Some(token_id),
                 finish_reason: Some("stop".into()),
+                stop_reason: sr,
                 prompt_tokens: prompt_len,
                 completion_tokens: generated,
                 cached_tokens: 0,
@@ -478,21 +632,35 @@ fn run_non_mtp_request(
             }));
             break;
         }
-        let piece = dec.push_token(tok, token_id, true);
+        let raw_piece = dec.push_token(tok, token_id, true);
+        let (piece, matched_stop) = stop_filter.push(&raw_piece);
         let is_last = step + 1 == eff_max;
+        let fr = if matched_stop.is_some() {
+            Some("stop".into())
+        } else if is_last {
+            Some("length".into())
+        } else {
+            None
+        };
+        let final_piece = if matched_stop.is_none() && is_last && !stop_filter.is_empty() {
+            piece + &stop_filter.flush()
+        } else {
+            piece
+        };
         let ok = sub
             .chunk_tx
             .send(Ok(GenerationChunk {
-                text: piece,
+                text: final_piece,
                 token_id: Some(token_id),
-                finish_reason: if is_last { Some("length".into()) } else { None },
+                finish_reason: fr,
+                stop_reason: matched_stop.clone(),
                 prompt_tokens: prompt_len,
                 completion_tokens: generated,
                 cached_tokens: 0,
                 top_logprobs: top_lp,
             }))
             .is_ok();
-        if !ok || is_last {
+        if !ok || is_last || matched_stop.is_some() {
             break;
         }
         filtered = model.forward_filtered(&[token_id], pos, inv_temp, min_p_cutoff)?;
@@ -592,6 +760,7 @@ fn run_solo_bs1_or_promote(
     let req_seed = params.seed.unwrap_or_else(fresh_request_seed);
     let mut rng = SplitMix64::new(req_seed);
     let mut dec = Utf8TokenDecoder::default();
+    let mut stop_filter = StopFilter::new(&params.stop);
     let mut logits_fallback: Option<Vec<f32>> = None;
     let mut scratch = Vec::with_capacity(256);
     let mut generated = 0usize;
@@ -654,10 +823,17 @@ fn run_solo_bs1_or_promote(
     let mut stopped = last_tok == tok.eos_id;
     if stopped {
         let tail = dec.flush();
+        let (out_txt, sr) = stop_filter.push(&tail);
+        let final_txt = if sr.is_some() {
+            out_txt
+        } else {
+            out_txt + &stop_filter.flush()
+        };
         let _ = sub.chunk_tx.send(Ok(GenerationChunk {
-            text: tail,
-            token_id: None,
+            text: final_txt,
+            token_id: Some(last_tok),
             finish_reason: Some("stop".into()),
+            stop_reason: sr,
             prompt_tokens: prompt_len,
             completion_tokens: generated,
             cached_tokens: hit_tokens,
@@ -677,19 +853,22 @@ fn run_solo_bs1_or_promote(
         }
         return Ok(None);
     }
-    let piece = dec.push_token(tok, last_tok, true);
+    let raw_piece = dec.push_token(tok, last_tok, true);
+    let (piece, matched_stop0) = stop_filter.push(&raw_piece);
     if sub
         .chunk_tx
         .send(Ok(GenerationChunk {
             text: piece,
             token_id: Some(last_tok),
-            finish_reason: None,
+            finish_reason: matched_stop0.as_ref().map(|_| "stop".into()),
+            stop_reason: matched_stop0.clone(),
             prompt_tokens: prompt_len,
             completion_tokens: generated,
             cached_tokens: hit_tokens,
             top_logprobs: Vec::new(),
         }))
         .is_err()
+        || matched_stop0.is_some()
     {
         pools.commit_and_free(
             &sub.prompt_tokens,
@@ -776,6 +955,7 @@ fn run_solo_bs1_or_promote(
                 pending_gdp_snap,
                 mtp_prefill_done: mtp_cached_commit,
                 params,
+                stop_filter,
                 req_seed,
                 rng,
                 dec,
@@ -841,10 +1021,17 @@ fn run_solo_bs1_or_promote(
             generated += 1;
             if tid == tok.eos_id {
                 let tail = dec.flush();
+                let (out_txt, sr) = stop_filter.push(&tail);
+                let final_txt = if sr.is_some() {
+                    out_txt
+                } else {
+                    out_txt + &stop_filter.flush()
+                };
                 let _ = sub.chunk_tx.send(Ok(GenerationChunk {
-                    text: tail,
-                    token_id: None,
+                    text: final_txt,
+                    token_id: Some(tid),
                     finish_reason: Some("stop".into()),
+                    stop_reason: sr,
                     prompt_tokens: prompt_len,
                     completion_tokens: generated,
                     cached_tokens: hit_tokens,
@@ -854,21 +1041,35 @@ fn run_solo_bs1_or_promote(
                 stopped = true;
                 break;
             }
-            let piece = dec.push_token(tok, tid, true);
+            let raw_piece = dec.push_token(tok, tid, true);
+            let (piece, matched_stop) = stop_filter.push(&raw_piece);
             let is_last = generated >= params.max_tokens;
+            let fr = if matched_stop.is_some() {
+                Some("stop".into())
+            } else if is_last {
+                Some("length".into())
+            } else {
+                None
+            };
+            let final_piece = if matched_stop.is_none() && is_last && !stop_filter.is_empty() {
+                piece + &stop_filter.flush()
+            } else {
+                piece
+            };
             let keep = sub
                 .chunk_tx
                 .send(Ok(GenerationChunk {
-                    text: piece,
+                    text: final_piece,
                     token_id: Some(tid),
-                    finish_reason: if is_last { Some("length".into()) } else { None },
+                    finish_reason: fr,
+                    stop_reason: matched_stop.clone(),
                     prompt_tokens: prompt_len,
                     completion_tokens: generated,
                     cached_tokens: hit_tokens,
                     top_logprobs: Vec::new(),
                 }))
                 .is_ok();
-            if is_last || !keep {
+            if is_last || !keep || matched_stop.is_some() {
                 sent_finish = true;
                 stopped = true;
                 break;
@@ -877,10 +1078,17 @@ fn run_solo_bs1_or_promote(
     }
     if !sent_finish {
         let tail = dec.flush();
+        let (out_txt, sr) = stop_filter.push(&tail);
+        let final_txt = if sr.is_some() {
+            out_txt
+        } else {
+            out_txt + &stop_filter.flush()
+        };
         let _ = sub.chunk_tx.send(Ok(GenerationChunk {
-            text: tail,
+            text: final_txt,
             token_id: None,
-            finish_reason: Some("length".into()),
+            finish_reason: Some(if sr.is_some() { "stop" } else { "length" }.into()),
+            stop_reason: sr,
             prompt_tokens: prompt_len,
             completion_tokens: generated,
             cached_tokens: hit_tokens,
@@ -981,6 +1189,8 @@ fn gpu_worker_loop(
             let use_scr = model.has_screened_lm_head() && is_screened_compatible(&sub.params);
             let use_solo_mtp = !disable_mtp
                 && sub.top_logprobs_k == 0
+                && sub.prompt_logprobs_k.is_none()
+                && !sub.allow_zero_max_tokens
                 && model.w.mtp.is_some()
                 && sub.params.max_tokens > 1
                 && use_scr;
@@ -1030,6 +1240,8 @@ fn gpu_worker_loop(
                     pending.push_front(sub);
                 }
             } else if sub.top_logprobs_k > 0
+                || sub.prompt_logprobs_k.is_some()
+                || sub.allow_zero_max_tokens
                 || disable_mtp
                 || sub.params.max_tokens <= 1
                 || !use_scr
@@ -1286,6 +1498,7 @@ fn gpu_worker_loop(
                             mtp_prefill_done: false,
                             greedy: seq_params.temperature <= 0.0,
                             screened_ok: is_screened_compatible(&seq_params),
+                            stop_filter: StopFilter::new(&seq_params.stop),
                             params: seq_params,
                             req_seed: seeds[i],
                             rng: rng_iter.next().unwrap(),
@@ -1724,7 +1937,7 @@ impl AikoNativeEngine {
         let (req_tx, req_rx) = mpsc::channel();
         let tok_w = Arc::clone(&tokenizer);
         let tel_w = Arc::clone(&telemetry);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("aiko-gpu-worker".into())
             .spawn(move || gpu_worker_loop(model, tok_w, vocab_size, disable_mtp, tel_w, req_rx))
             .map_err(|e| format!("failed to spawn gpu worker: {e}"))?;
@@ -1737,8 +1950,33 @@ impl AikoNativeEngine {
             total_kv_slots,
             disable_mtp,
             telemetry,
-            req_tx,
+            req_tx: Mutex::new(Some(req_tx)),
+            worker_handle: Mutex::new(Some(handle)),
         }))
+    }
+
+    /// Cleanly stop the GPU worker thread and drop `NemoChonkModel` so all GPU VRAM is freed.
+    pub fn shutdown(&self) {
+        if let Ok(mut g) = self.req_tx.lock() {
+            g.take();
+        }
+        if let Ok(mut h) = self.worker_handle.lock() {
+            if let Some(jh) = h.take() {
+                let _ = jh.join();
+            }
+        }
+    }
+
+    fn send_submit(&self, sub: WorkerSubmit) -> Result<(), String> {
+        let g = self
+            .req_tx
+            .lock()
+            .map_err(|_| "engine req_tx lock poisoned".to_string())?;
+        let tx = g
+            .as_ref()
+            .ok_or_else(|| "engine is shutting down / unloaded".to_string())?;
+        tx.send(sub)
+            .map_err(|_| "GPU worker thread exited".to_string())
     }
 
     pub fn telemetry_snapshot(&self) -> EngineTelemetrySnapshot {
@@ -1762,41 +2000,73 @@ impl AikoNativeEngine {
         top_logprobs_k: usize,
         cb: StreamCallback,
     ) -> Result<(), String> {
-        self.req_tx
-            .send(WorkerSubmit {
-                prompt_tokens,
-                params: params.clone(),
-                top_logprobs_k,
-                chunk_tx: ChunkSink::Cb(cb),
-            })
-            .map_err(|_| "GPU worker thread exited".to_string())
+        self.send_submit(WorkerSubmit {
+            prompt_tokens,
+            params: params.clone(),
+            top_logprobs_k,
+            prompt_logprobs_k: None,
+            prompt_lp_tx: None,
+            allow_zero_max_tokens: false,
+            chunk_tx: ChunkSink::Cb(cb),
+        })
     }
 
     #[allow(clippy::type_complexity)]
-    pub fn generate_text_with_logprobs(
+    pub fn generate_with_prompt_logprobs(
         &self,
         prompt_tokens: Vec<u32>,
         params: &SamplingParams,
         top_logprobs_k: usize,
+        prompt_logprobs_k: Option<usize>,
+        allow_zero_max_tokens: bool,
         mut on_chunk: impl FnMut(GenerationChunk) -> bool,
-    ) -> Result<(String, usize, usize, Vec<Vec<(String, f32)>>), String> {
+    ) -> Result<
+        (
+            String,
+            usize,
+            usize,
+            Vec<Vec<(String, f32)>>,
+            Option<Vec<Option<PromptLogprobRow>>>,
+            Vec<u32>,
+            Option<String>,
+            usize,
+        ),
+        String,
+    > {
         let prompt_len = prompt_tokens.len();
         let (chunk_tx, chunk_rx) = mpsc::channel();
-        self.req_tx
-            .send(WorkerSubmit {
-                prompt_tokens,
-                params: params.clone(),
-                top_logprobs_k,
-                chunk_tx: ChunkSink::Chan(chunk_tx),
-            })
-            .map_err(|_| "GPU worker thread exited".to_string())?;
+        let (plp_tx, plp_rx) = if prompt_logprobs_k.is_some() {
+            let (a, b) = mpsc::channel();
+            (Some(a), Some(b))
+        } else {
+            (None, None)
+        };
+        self.send_submit(WorkerSubmit {
+            prompt_tokens,
+            params: params.clone(),
+            top_logprobs_k,
+            prompt_logprobs_k,
+            prompt_lp_tx: plp_tx,
+            allow_zero_max_tokens,
+            chunk_tx: ChunkSink::Chan(chunk_tx),
+        })?;
         let mut full_text = String::new();
         let mut generated = 0usize;
+        let mut cached_toks = 0usize;
         let mut all_top_lp = Vec::new();
+        let mut gen_ids = Vec::new();
+        let mut stop_reason = None;
         while let Ok(item) = chunk_rx.recv() {
             let chunk = item?;
             full_text.push_str(&chunk.text);
             generated = chunk.completion_tokens;
+            cached_toks = chunk.cached_tokens;
+            if let Some(tid) = chunk.token_id {
+                gen_ids.push(tid);
+            }
+            if chunk.stop_reason.is_some() {
+                stop_reason = chunk.stop_reason.clone();
+            }
             if top_logprobs_k > 0 && !chunk.top_logprobs.is_empty() {
                 all_top_lp.push(chunk.top_logprobs.clone());
             }
@@ -1805,7 +2075,39 @@ impl AikoNativeEngine {
                 break;
             }
         }
-        Ok((full_text, prompt_len, generated, all_top_lp))
+        let plp_rows = match plp_rx {
+            Some(rx) => Some(rx.recv().map_err(|_| "prompt_logprobs channel closed".to_string())??),
+            None => None,
+        };
+        Ok((
+            full_text,
+            prompt_len,
+            generated,
+            all_top_lp,
+            plp_rows,
+            gen_ids,
+            stop_reason,
+            cached_toks,
+        ))
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn generate_text_with_logprobs(
+        &self,
+        prompt_tokens: Vec<u32>,
+        params: &SamplingParams,
+        top_logprobs_k: usize,
+        on_chunk: impl FnMut(GenerationChunk) -> bool,
+    ) -> Result<(String, usize, usize, Vec<Vec<(String, f32)>>), String> {
+        self.generate_with_prompt_logprobs(
+            prompt_tokens,
+            params,
+            top_logprobs_k,
+            None,
+            false,
+            on_chunk,
+        )
+        .map(|(text, pt, ct, top_lps, _, _, _, _)| (text, pt, ct, top_lps))
     }
 
     pub fn encode_chat_full(

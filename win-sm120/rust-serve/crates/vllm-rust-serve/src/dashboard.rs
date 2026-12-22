@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
@@ -118,6 +118,10 @@ struct DashboardInner {
 pub struct AikoDashboard {
     pub model_name: String,
     pub max_context: u64,
+    active_model_name: Mutex<String>,
+    active_max_context: AtomicU64,
+    model_loaded: AtomicBool,
+    has_vision: AtomicBool,
     pub max_slots: u64,
     pub engine_mode: String,
     pub web_dir: PathBuf,
@@ -153,8 +157,12 @@ impl AikoDashboard {
         let (state_tx, _) = broadcast::channel(32);
         let telemetry = TelemetryStore::new();
         let dash = Arc::new(Self {
-            model_name,
+            model_name: model_name.clone(),
             max_context,
+            active_model_name: Mutex::new(model_name),
+            active_max_context: AtomicU64::new(max_context),
+            model_loaded: AtomicBool::new(true),
+            has_vision: AtomicBool::new(false),
             max_slots,
             engine_mode,
             web_dir,
@@ -215,6 +223,36 @@ impl AikoDashboard {
 
     pub fn log(&self, level: &str, source: &str, text: &str) {
         self.logs.push(level, source, text, unix_secs_f64());
+    }
+
+    pub fn set_model_loaded(&self, name: &str, max_ctx: u64, vision: bool) {
+        if let Ok(mut g) = self.active_model_name.lock() {
+            *g = name.to_string();
+        }
+        self.active_max_context.store(max_ctx, Ordering::Relaxed);
+        self.has_vision.store(vision, Ordering::Relaxed);
+        self.model_loaded.store(true, Ordering::Relaxed);
+        let _ = self.state_tx.send(self.snapshot_json().to_string());
+    }
+
+    pub fn set_model_unloaded(&self) {
+        self.model_loaded.store(false, Ordering::Relaxed);
+        self.has_vision.store(false, Ordering::Relaxed);
+        let _ = self.state_tx.send(self.snapshot_json().to_string());
+    }
+
+    pub fn active_model_info(&self) -> (String, u64, bool, bool) {
+        let name = self
+            .active_model_name
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.model_name.clone());
+        (
+            name,
+            self.active_max_context.load(Ordering::Relaxed),
+            self.model_loaded.load(Ordering::Relaxed),
+            self.has_vision.load(Ordering::Relaxed),
+        )
     }
 
     pub fn update_bench_metrics(&self, bm: BenchMetrics) {
@@ -510,9 +548,10 @@ impl AikoDashboard {
         };
         let gpu_mem_used: u64 = gpus.iter().map(|g| g.mem_used).sum();
 
+        let (cur_model, cur_max_ctx, is_loaded, has_vis) = self.active_model_info();
         let mut engine_obj = json!({
-            "model": self.model_name,
-            "max_context": self.max_context,
+            "model": cur_model,
+            "max_context": cur_max_ctx,
             "version": ver,
             "commit": "win-sm120-rust",
             "spill": Value::Null,
@@ -535,11 +574,33 @@ impl AikoDashboard {
         if let Some(k) = dyn_k {
             basalt_obj["mtp_k"] = json!(k);
         }
+        let modalities = if has_vis {
+            json!(["text", "image"])
+        } else {
+            json!(["text"])
+        };
+        let models_arr = if is_loaded {
+            json!([{
+                "id": cur_model,
+                "object": "model",
+                "created": self.started_at,
+                "owned_by": "aiko-super-inference-engine",
+                "context_length": cur_max_ctx,
+                "status": { "value": "loaded" },
+                "asleep": false,
+                "running": active_cnt,
+                "queued": bm.num_requests_waiting as u64,
+                "architecture": { "input_modalities": modalities },
+                "basalt": basalt_obj,
+            }])
+        } else {
+            json!([])
+        };
 
         json!({
             "engine": engine_obj,
             "live": {
-                "state": live_state,
+                "state": if is_loaded { live_state } else { "unloaded" },
                 "prompt_tokens": last_pt,
                 "generated": last_gt,
                 "elapsed_s": last_el,
@@ -555,8 +616,8 @@ impl AikoDashboard {
                 },
                 "queue": [],
                 "kv": {
-                    "used_tokens": (bm.kv_cache_usage_perc * (self.max_context as f64)).round() as u64,
-                    "capacity_tokens": self.max_context,
+                    "used_tokens": (bm.kv_cache_usage_perc * (cur_max_ctx as f64)).round() as u64,
+                    "capacity_tokens": cur_max_ctx,
                 },
                 "preempted": bm.num_preemptions as u64,
             },
@@ -581,25 +642,14 @@ impl AikoDashboard {
             "hardware": tel.hardware,
             "hardware_static": tel.hardware_static,
             "history": tel.history,
-            "models": [{
-                "id": self.model_name,
-                "object": "model",
-                "created": self.started_at,
-                "owned_by": "aiko-super-inference-engine",
-                "context_length": self.max_context,
-                "status": { "value": "loaded" },
-                "asleep": false,
-                "running": active_cnt,
-                "queued": bm.num_requests_waiting as u64,
-                "architecture": { "input_modalities": ["text"] },
-                "basalt": basalt_obj,
-            }],
+            "models": models_arr,
             "swap": Value::Null,
         })
     }
 
     pub fn props_json(&self) -> Value {
         let bm = self.get_bench_metrics();
+        let (cur_model, cur_max_ctx, _is_loaded, has_vis) = self.active_model_info();
         let ver = match bm.dynamic_mtp_k {
             Some(k) => format!(
                 "vLLM 0.34.0 · Rust · {} · MTP k={}",
@@ -610,16 +660,16 @@ impl AikoDashboard {
         };
         json!({
             "default_generation_settings": {
-                "n_ctx": self.max_context,
+                "n_ctx": cur_max_ctx,
                 "params": { "n_predict": -1 }
             },
             "total_slots": self.max_slots,
-            "model_alias": self.model_name,
-            "modalities": { "vision": false, "video": false },
+            "model_alias": cur_model,
+            "modalities": { "vision": has_vis, "video": false },
             "models_autoload": false,
             "is_sleeping": false,
             "build_info": format!("{ENGINE_NAME} ({ver})"),
-            "basalt": { "version": ver, "capabilities": ["logprobs"] }
+            "basalt": { "version": ver, "capabilities": ["logprobs", "prompt_logprobs"] }
         })
     }
 

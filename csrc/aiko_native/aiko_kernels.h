@@ -469,6 +469,34 @@ AIKO_API int32_t aiko_mqa_bf16_verify_sparse_devpos(
     const int32_t* dev_pos_arr, const int32_t* topk_indices,
     int32_t num_tokens, int32_t H, int32_t index_topk, float sm_scale, uint64_t stream);
 
+/* Exact teacher-forced prompt_logprobs + rank + sorted top-k (k <= 20) */
+AIKO_API int32_t aiko_prompt_logprobs_topk_f32(
+    float* out_target_lp, int32_t* out_target_rank,
+    int32_t* out_top_ids, float* out_top_lps,
+    const float* logits_f32, const int32_t* target_ids,
+    int32_t B, int32_t V, int32_t top_k, uint64_t stream);
+
+/* Pixtral ViT & multimodal scatter kernels */
+AIKO_API int32_t aiko_pixtral_rope_2d_bf16(
+    void* q_bf16, void* k_bf16, const float* freqs_cos_sin,
+    int32_t N, int32_t H, int32_t D, uint64_t stream);
+
+AIKO_API int32_t aiko_pixtral_attn_bf16(
+    void* out_bf16, const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    const int32_t* cu_seqlens, int32_t num_imgs, int32_t H, int32_t D, float scale,
+    uint64_t stream);
+
+AIKO_API int32_t aiko_pixtral_silu_mul_bf16(
+    void* out_bf16, const void* gate_bf16, const void* up_bf16,
+    int64_t n, uint64_t stream);
+
+AIKO_API int32_t aiko_pixtral_gelu_tanh_bf16(
+    void* out_bf16, const void* in_bf16, int64_t n, uint64_t stream);
+
+AIKO_API int32_t aiko_scatter_mm_embeds_bf16(
+    void* streams_bf16, const void* mm_embeds_bf16, const int32_t* tok_indices,
+    int32_t n_mm, int32_t dim, int32_t num_streams, uint64_t stream);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif
