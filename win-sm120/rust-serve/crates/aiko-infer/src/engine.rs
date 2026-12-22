@@ -235,6 +235,9 @@ pub struct AikoNativeEngine {
     pub disable_mtp: bool,
     pub has_vision: bool,
     pub vision_cfg: Option<VisionEncoderConfig>,
+    pub stream_sync_mode: &'static str,
+    pub sm_arch: u32,
+    pub supports_cluster_launch: bool,
     pub telemetry: Arc<EngineTelemetry>,
     req_tx: Mutex<Option<mpsc::Sender<WorkerSubmit>>>,
     worker_handle: Mutex<Option<JoinHandle<()>>>,
@@ -2287,6 +2290,9 @@ impl AikoNativeEngine {
         let effective_max_seq_len = model.kv.max_seq_len;
         let num_kv_blocks = model.kv.num_kv_blocks;
         let total_kv_slots = model.kv.total_kv_slots;
+        let stream_sync_mode = model.done_waiter.mode_name();
+        let sm_arch = model.drv.sm_arch();
+        let supports_cluster_launch = model.drv.supports_cluster_launch();
         let disable_mtp = std::env::var("AIKO_DISABLE_MTP")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -2319,6 +2325,9 @@ impl AikoNativeEngine {
             disable_mtp,
             has_vision,
             vision_cfg: vision.as_ref().map(|v| v.cfg.clone()),
+            stream_sync_mode,
+            sm_arch,
+            supports_cluster_launch,
             telemetry,
             req_tx: Mutex::new(Some(req_tx)),
             worker_handle: Mutex::new(Some(handle)),

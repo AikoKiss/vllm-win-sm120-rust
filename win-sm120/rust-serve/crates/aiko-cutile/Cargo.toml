@@ -1,0 +1,9 @@
+[package]
+name = "aiko-cutile"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust multi-arch CUDA Tile IR kernel compiler & disk cache (NVIDIA/cuda-rust cutile-ir + tileiras)"
+
+[dependencies]
+cutile-ir = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
+sha2 = "0.10"

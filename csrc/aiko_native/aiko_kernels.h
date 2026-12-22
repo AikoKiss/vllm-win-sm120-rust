@@ -497,6 +497,12 @@ AIKO_API int32_t aiko_scatter_mm_embeds_bf16(
     void* streams_bf16, const void* mm_embeds_bf16, const int32_t* tok_indices,
     int32_t n_mm, int32_t dim, int32_t num_streams, uint64_t stream);
 
+/* Vectorized KVBM block compaction/scatter (16B uint4 coalesced copies, 1 CTA/block) */
+AIKO_API int32_t aiko_kvbm_transfer_blocks(
+    void* staging_contiguous, void* kv_pool,
+    const int32_t* block_ids, int32_t num_blocks,
+    int64_t block_bytes, int32_t to_staging, uint64_t stream);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

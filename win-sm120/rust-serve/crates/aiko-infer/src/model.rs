@@ -253,7 +253,7 @@ pub struct NemoChonkModel {
     pub w: LoadedWeights,
     pub kv: KvStatePool,
     pub sc: ModelScratch,
-    pub done_ev: CuEvent,
+    pub done_waiter: crate::kernels_ffi::StreamWaiter,
     pub pin_in: PinnedBuf,     // up to 32 KiB disjoint staged H2D meta
     pub pin_bt: PinnedBuf,     // up to 128 KiB staged block tables
     pub pin_out: PinnedBuf,    // up to 8 KiB staged D2H screened outputs
@@ -512,7 +512,13 @@ impl NemoChonkModel {
             },
             max_t,
         };
-        let done_ev = drv.create_event()?;
+        let done_waiter = drv.create_stream_waiter(stream)?;
+        eprintln!(
+            "[aiko-infer] Stream sync: {} (sm_{}, cluster={})",
+            done_waiter.mode_name(),
+            drv.sm_arch(),
+            drv.supports_cluster_launch(),
+        );
         let mut pin_in = drv.alloc_pinned(32_768)?;
         let mut pin_bt = drv.alloc_pinned(MAX_BATCH_SEQS * MAX_BLOCKS_PER_SEQ * 4)?;
         let pin_out = drv.alloc_pinned(8_192)?;
@@ -609,7 +615,7 @@ impl NemoChonkModel {
                 total_kv_slots,
             },
             sc,
-            done_ev,
+            done_waiter,
             pin_in,
             pin_bt,
             pin_out,
@@ -729,8 +735,7 @@ impl NemoChonkModel {
                 )?;
             }
         }
-        self.done_ev.record(self.stream)?;
-        self.done_ev.spin_wait(SPIN_LIMIT_US)?;
+        self.done_waiter.record_and_wait(self.stream, SPIN_LIMIT_US)?;
         let pin = self.pin_gdp.as_slice();
         Ok((
             Arc::new(pin[..conv_total].to_vec()),
@@ -797,8 +802,7 @@ impl NemoChonkModel {
             self.sc.verify_meta_dev.ptr + 4,
             self.stream,
         )?;
-        self.done_ev.record(self.stream)?;
-        self.done_ev.spin_wait(SPIN_LIMIT_US)?;
+        self.done_waiter.record_and_wait(self.stream, SPIN_LIMIT_US)?;
         Ok(i32::from_le_bytes(self.pin_out.as_slice()[0..4].try_into().unwrap()) as u32)
     }
 
@@ -3150,8 +3154,7 @@ impl NemoChonkModel {
             self.sc.filter_out_dev.ptr,
             self.stream,
         )?;
-        self.done_ev.record(self.stream)?;
-        self.done_ev.spin_wait(SPIN_LIMIT_US)?;
+        self.done_waiter.record_and_wait(self.stream, SPIN_LIMIT_US)?;
         let mut res = Vec::with_capacity(m);
         for i in 0..m {
             let ptr = unsafe {
@@ -3892,8 +3895,7 @@ impl NemoChonkModel {
                 self.stream,
             )?;
         }
-        self.done_ev.record(self.stream)?;
-        self.done_ev.spin_wait(SPIN_LIMIT_US)?;
+        self.done_waiter.record_and_wait(self.stream, SPIN_LIMIT_US)?;
 
         let ob = self.pin_out.as_slice();
         out_emitted.clear();
@@ -4727,8 +4729,7 @@ impl NemoChonkModel {
         };
         let src = self.sc.lm_logits_f32.ptr + (row * vocab * 4) as u64;
         self.drv.dtoh(out_bytes, src, self.stream)?;
-        self.done_ev.record(self.stream)?;
-        self.done_ev.spin_wait(SPIN_LIMIT_US)
+        self.done_waiter.record_and_wait(self.stream, SPIN_LIMIT_US)
     }
 
     /// Execute the full 44-block forward pass over `total_tokens` tokens packed across `num_seqs`
@@ -6429,8 +6430,7 @@ impl NemoChonkModel {
             sb + BSCR_OFF_OUT_DRAFT_TOK_I64,
             self.stream,
         )?;
-        self.done_ev.record(self.stream)?;
-        self.done_ev.spin_wait(SPIN_LIMIT_US)?;
+        self.done_waiter.record_and_wait(self.stream, SPIN_LIMIT_US)?;
         let ob = self.pin_out.as_slice();
         Ok((0..b_cnt)
             .map(|b| i64::from_le_bytes(ob[b * 8..b * 8 + 8].try_into().unwrap()) as u32)
@@ -6919,8 +6919,7 @@ impl NemoChonkModel {
                         self.stream,
                     )?;
                 }
-                self.done_ev.record(self.stream)?;
-                self.done_ev.spin_wait(SPIN_LIMIT_US)?;
+                self.done_waiter.record_and_wait(self.stream, SPIN_LIMIT_US)?;
                 let ob = self.pin_out.as_slice();
                 let mut outs = Vec::with_capacity(b_cnt);
                 for b in 0..b_cnt {
@@ -6964,8 +6963,7 @@ impl NemoChonkModel {
                     sb + BSCR_OFF_OUT_NUM_SAMPLED_I32,
                     self.stream,
                 )?;
-                self.done_ev.record(self.stream)?;
-                self.done_ev.spin_wait(SPIN_LIMIT_US)?;
+                self.done_waiter.record_and_wait(self.stream, SPIN_LIMIT_US)?;
                 let ob = self.pin_out.as_slice();
                 let mut outs = Vec::with_capacity(b_cnt);
                 for b in 0..b_cnt {

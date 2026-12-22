@@ -612,9 +612,10 @@ __global__ void sparse_mqa_fp8_prefill_causal_kernel(
     __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ q,
     const uint8_t* __restrict__ kv_528b, const int32_t* __restrict__ q_positions,
     int32_t num_tokens, int32_t H, int32_t seq_kv, float sm_scale) {
-  int32_t tok = blockIdx.x;
+  // LPT scheduling: longest causal rows launch first to eliminate wave-tail stalls.
+  int32_t tok = static_cast<int32_t>(gridDim.x - 1 - blockIdx.x);
   int32_t h = blockIdx.y;
-  if (tok >= num_tokens || h >= H) return;
+  if (tok < 0 || tok >= num_tokens || h >= H) return;
   int32_t max_pos = q_positions[tok];
   if (seq_kv > 0 && max_pos >= seq_kv) max_pos = seq_kv - 1;
   const __nv_bfloat16* qr = q + (static_cast<int64_t>(tok) * H + h) * 256;
@@ -1627,7 +1628,8 @@ mqa_bf16_prefill_causal_mma_kernel(
   const int32_t lane = tid & 31;
   const int32_t gid = lane >> 2;      // 0..7
   const int32_t tid_g = lane & 3;     // 0..3
-  const int32_t q_tile0 = blockIdx.x * kMqaBq;
+  // LPT scheduling: longest causal query tiles launch first (cutile-kernels pattern).
+  const int32_t q_tile0 = static_cast<int32_t>(gridDim.x - 1 - blockIdx.x) * kMqaBq;
   const int32_t h = blockIdx.y;
   const int32_t wq0 = warp * 16;
 
@@ -2156,8 +2158,9 @@ indexer_mqa_logits_prefill_kernel(
     const uint8_t* __restrict__ idx_k_132b,
     const int32_t* __restrict__ row_ends,
     int32_t num_tokens, int32_t score_stride) {
-  int32_t tok = blockIdx.x;
-  if (tok >= num_tokens) return;
+  // LPT scheduling: longest causal rows launch first.
+  int32_t tok = static_cast<int32_t>(gridDim.x - 1 - blockIdx.x);
+  if (tok < 0 || tok >= num_tokens) return;
   int32_t end = row_ends[tok];
   if (end > score_stride) end = score_stride;
   int32_t k_start = static_cast<int32_t>(blockIdx.y) * 64;
@@ -2240,7 +2243,8 @@ indexer_mqa_logits_prefill_mma_kernel(
   __shared__ float smem_k_scale[64];
   __shared__ int32_t smem_end_max;
 
-  const int32_t q_base = static_cast<int32_t>(blockIdx.x) * 16;
+  // LPT scheduling: longest causal query blocks launch first.
+  const int32_t q_base = static_cast<int32_t>(gridDim.x - 1 - blockIdx.x) * 16;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
@@ -5156,7 +5160,8 @@ indexer_mqa_logits_paged_mma_kernel(
   __shared__ int32_t smem_same_seq;
   __shared__ int32_t smem_seq0;
 
-  const int32_t q_base = static_cast<int32_t>(blockIdx.x) * 16;
+  // LPT scheduling: longest causal query blocks launch first.
+  const int32_t q_base = static_cast<int32_t>(gridDim.x - 1 - blockIdx.x) * 16;
   const int32_t q_lim = min(q_base + 16, num_tokens);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
@@ -6914,6 +6919,57 @@ AIKO_API int32_t aiko_scatter_mm_embeds_bf16(
       static_cast<const __nv_bfloat16*>(mm_embeds_bf16),
       tok_indices, n_mm, dim, num_streams);
   return check_cuda(cudaGetLastError(), "scatter_mm_embeds_bf16");
+}
+
+/* Vectorized KVBM block gather/scatter (cutile-kernels/tileir/kvbm.rs pattern).
+ * Compacts scattered paged KV blocks into a contiguous DMA buffer (or vice versa)
+ * in a single kernel launch using 16B uint4 coalesced loads/stores. */
+__global__ void __launch_bounds__(256)
+kvbm_transfer_blocks_kernel(
+    uint8_t* __restrict__ staging_contiguous,
+    uint8_t* __restrict__ kv_pool,
+    const int32_t* __restrict__ block_ids,
+    int32_t num_blocks,
+    int64_t block_bytes,
+    int32_t to_staging) {
+  const int32_t bi = static_cast<int32_t>(blockIdx.x);
+  if (bi >= num_blocks) return;
+  const int32_t phys = block_ids[bi];
+  if (phys < 0) return;
+  uint8_t* stage_blk = staging_contiguous + static_cast<int64_t>(bi) * block_bytes;
+  uint8_t* pool_blk = kv_pool + static_cast<int64_t>(phys) * block_bytes;
+  const uint8_t* src = to_staging ? pool_blk : stage_blk;
+  uint8_t* dst = to_staging ? stage_blk : pool_blk;
+
+  if ((block_bytes & 15) == 0 &&
+      ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15) == 0) {
+    const int64_t n_vec = block_bytes >> 4;
+    const uint4* __restrict__ src_v = reinterpret_cast<const uint4*>(src);
+    uint4* __restrict__ dst_v = reinterpret_cast<uint4*>(dst);
+    for (int64_t i = static_cast<int64_t>(threadIdx.x); i < n_vec; i += 256) {
+      dst_v[i] = src_v[i];
+    }
+  } else {
+    for (int64_t i = static_cast<int64_t>(threadIdx.x); i < block_bytes; i += 256) {
+      dst[i] = src[i];
+    }
+  }
+}
+
+AIKO_API int32_t aiko_kvbm_transfer_blocks(
+    void* staging_contiguous, void* kv_pool,
+    const int32_t* block_ids, int32_t num_blocks,
+    int64_t block_bytes, int32_t to_staging, uint64_t stream) {
+  if (num_blocks <= 0 || block_bytes <= 0) return 0;
+  if (staging_contiguous == nullptr || kv_pool == nullptr || block_ids == nullptr) {
+    return set_err(1, "kvbm_transfer_blocks: null pointer");
+  }
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(stream));
+  kvbm_transfer_blocks_kernel<<<num_blocks, 256, 0, st>>>(
+      static_cast<uint8_t*>(staging_contiguous),
+      static_cast<uint8_t*>(kv_pool),
+      block_ids, num_blocks, block_bytes, to_staging);
+  return check_cuda(cudaGetLastError(), "kvbm_transfer_blocks");
 }
 
 }  // extern "C"

@@ -1,8 +1,9 @@
 //! Zero-Python, zero-LibTorch FFI bindings to `nvcuda.dll` and `aiko_kernels.dll`.
 
 use libloading::Library;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub type CuDevicePtr = u64;
 pub type CuStream = u64;
@@ -12,15 +13,102 @@ const CUDA_ERROR_NOT_READY: i32 = 600;
 const CU_EVENT_DISABLE_TIMING: u32 = 0x02;
 const CU_STREAM_NON_BLOCKING: u32 = 0x01;
 const CU_MEMHOSTALLOC_DEFAULT: u32 = 0x00;
+const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 0x02;
 const CU_STREAM_CAPTURE_MODE_GLOBAL: i32 = 0;
+const CU_STREAM_WRITE_VALUE_DEFAULT: u32 = 0x0;
+
+const CU_DEV_ATTR_CAN_MAP_HOST_MEMORY: i32 = 19;
+const CU_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
+const CU_DEV_ATTR_COMPUTE_CAPABILITY_MINOR: i32 = 76;
+const CU_DEV_ATTR_CAN_USE_STREAM_MEM_OPS_V1: i32 = 104;
+const CU_DEV_ATTR_CLUSTER_LAUNCH: i32 = 120;
+
+const CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION: u32 = 4;
+const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: u32 = 6;
+
+/// ABI-exact mirror of CUDA 13.4 `CUlaunchAttribute` (72 bytes, align 8).
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct CuLaunchAttribute {
+    pub id: u32,
+    pub _pad: u32,
+    pub value: [u8; 64],
+}
+
+impl Default for CuLaunchAttribute {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            _pad: 0,
+            value: [0u8; 64],
+        }
+    }
+}
+
+impl CuLaunchAttribute {
+    #[inline]
+    pub fn cluster_dim(x: u32, y: u32, z: u32) -> Self {
+        let mut attr = Self {
+            id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+            ..Self::default()
+        };
+        attr.value[0..4].copy_from_slice(&x.to_le_bytes());
+        attr.value[4..8].copy_from_slice(&y.to_le_bytes());
+        attr.value[8..12].copy_from_slice(&z.to_le_bytes());
+        attr
+    }
+
+    #[inline]
+    pub fn programmatic_stream_serialization(allowed: bool) -> Self {
+        let mut attr = Self {
+            id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+            ..Self::default()
+        };
+        let v: i32 = i32::from(allowed);
+        attr.value[0..4].copy_from_slice(&v.to_le_bytes());
+        attr
+    }
+}
+
+/// ABI-exact mirror of CUDA 13.4 `CUlaunchConfig` (56 bytes, align 8).
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct CuLaunchConfig {
+    pub grid_dim_x: u32,
+    pub grid_dim_y: u32,
+    pub grid_dim_z: u32,
+    pub block_dim_x: u32,
+    pub block_dim_y: u32,
+    pub block_dim_z: u32,
+    pub shared_mem_bytes: u32,
+    pub _pad: u32,
+    pub h_stream: CuStream,
+    pub attrs: *mut CuLaunchAttribute,
+    pub num_attrs: u32,
+    pub _pad2: u32,
+}
+
+/// High-level extensible launch configuration (`cuLaunchKernelEx`).
+#[derive(Clone, Copy, Debug)]
+pub struct LaunchExConfig {
+    pub grid: [u32; 3],
+    pub block: [u32; 3],
+    pub shared_mem_bytes: u32,
+    pub stream: CuStream,
+    pub cluster_dim: Option<[u32; 3]>,
+    pub pdl_serialize: bool,
+}
 
 #[allow(non_snake_case)]
 pub struct CudaDriver {
     _lib: Library,
+    cu_device_get: unsafe extern "C" fn(*mut i32, i32) -> i32,
+    cu_device_get_attribute: unsafe extern "C" fn(*mut i32, i32, i32) -> i32,
     cu_mem_alloc: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> i32,
     cu_mem_free: unsafe extern "C" fn(CuDevicePtr) -> i32,
     cu_mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> i32,
     cu_mem_host_alloc: unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> i32,
+    cu_mem_host_get_device_ptr: unsafe extern "C" fn(*mut CuDevicePtr, *mut c_void, u32) -> i32,
     cu_mem_free_host: unsafe extern "C" fn(*mut c_void) -> i32,
     cu_memcpy_htod_async: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, CuStream) -> i32,
     cu_memcpy_dtoh_async: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize, CuStream) -> i32,
@@ -28,6 +116,8 @@ pub struct CudaDriver {
     cu_memset_d8_async: unsafe extern "C" fn(CuDevicePtr, u8, usize, CuStream) -> i32,
     cu_stream_create: unsafe extern "C" fn(*mut CuStream, u32) -> i32,
     cu_stream_synchronize: unsafe extern "C" fn(CuStream) -> i32,
+    cu_stream_query: unsafe extern "C" fn(CuStream) -> i32,
+    cu_stream_write_value32: Option<unsafe extern "C" fn(CuStream, CuDevicePtr, u32, u32) -> i32>,
     cu_stream_wait_event: unsafe extern "C" fn(CuStream, *mut c_void, u32) -> i32,
     cu_event_create: unsafe extern "C" fn(*mut *mut c_void, u32) -> i32,
     cu_event_destroy_v2: unsafe extern "C" fn(*mut c_void) -> i32,
@@ -41,9 +131,39 @@ pub struct CudaDriver {
     cu_graph_launch: unsafe extern "C" fn(*mut c_void, CuStream) -> i32,
     cu_graph_exec_destroy: unsafe extern "C" fn(*mut c_void) -> i32,
     cu_graph_destroy: unsafe extern "C" fn(*mut c_void) -> i32,
+    cu_module_load_data_ex:
+        unsafe extern "C" fn(*mut *mut c_void, *const c_void, u32, *mut i32, *mut *mut c_void) -> i32,
+    cu_module_unload: unsafe extern "C" fn(*mut c_void) -> i32,
+    cu_module_get_function:
+        unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> i32,
+    cu_launch_kernel: unsafe extern "C" fn(
+        *mut c_void,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        CuStream,
+        *mut *mut c_void,
+        *mut *mut c_void,
+    ) -> i32,
+    cu_launch_kernel_ex: Option<
+        unsafe extern "C" fn(
+            *const CuLaunchConfig,
+            *mut c_void,
+            *mut *mut c_void,
+            *mut *mut c_void,
+        ) -> i32,
+    >,
     cu_device_primary_ctx_retain: unsafe extern "C" fn(*mut *mut c_void, i32) -> i32,
     cu_ctx_set_current: unsafe extern "C" fn(*mut c_void) -> i32,
     ctx: *mut c_void,
+    sm_arch: u32,
+    supports_map_host_mem: bool,
+    supports_stream_mem_ops: bool,
+    supports_cluster_launch: bool,
 }
 
 unsafe impl Send for CudaDriver {}
@@ -60,11 +180,40 @@ impl CudaDriver {
             if rc != 0 {
                 return Err(format!("cuInit failed: {rc}"));
             }
+            let cu_stream_write_value32 = lib
+                .get::<unsafe extern "C" fn(CuStream, CuDevicePtr, u32, u32) -> i32>(
+                    b"cuStreamWriteValue32_v2\0",
+                )
+                .ok()
+                .map(|s| *s)
+                .or_else(|| {
+                    lib.get::<unsafe extern "C" fn(CuStream, CuDevicePtr, u32, u32) -> i32>(
+                        b"cuStreamWriteValue32\0",
+                    )
+                    .ok()
+                    .map(|s| *s)
+                });
+            let cu_launch_kernel_ex = lib
+                .get::<unsafe extern "C" fn(
+                    *const CuLaunchConfig,
+                    *mut c_void,
+                    *mut *mut c_void,
+                    *mut *mut c_void,
+                ) -> i32>(b"cuLaunchKernelEx\0")
+                .ok()
+                .map(|s| *s);
             let mut drv = Self {
+                cu_device_get: *lib.get(b"cuDeviceGet\0").map_err(|e| e.to_string())?,
+                cu_device_get_attribute: *lib
+                    .get(b"cuDeviceGetAttribute\0")
+                    .map_err(|e| e.to_string())?,
                 cu_mem_alloc: *lib.get(b"cuMemAlloc_v2\0").map_err(|e| e.to_string())?,
                 cu_mem_free: *lib.get(b"cuMemFree_v2\0").map_err(|e| e.to_string())?,
                 cu_mem_get_info: *lib.get(b"cuMemGetInfo_v2\0").map_err(|e| e.to_string())?,
                 cu_mem_host_alloc: *lib.get(b"cuMemHostAlloc\0").map_err(|e| e.to_string())?,
+                cu_mem_host_get_device_ptr: *lib
+                    .get(b"cuMemHostGetDevicePointer_v2\0")
+                    .map_err(|e| e.to_string())?,
                 cu_mem_free_host: *lib.get(b"cuMemFreeHost\0").map_err(|e| e.to_string())?,
                 cu_memcpy_htod_async: *lib
                     .get(b"cuMemcpyHtoDAsync_v2\0")
@@ -80,6 +229,8 @@ impl CudaDriver {
                 cu_stream_synchronize: *lib
                     .get(b"cuStreamSynchronize\0")
                     .map_err(|e| e.to_string())?,
+                cu_stream_query: *lib.get(b"cuStreamQuery\0").map_err(|e| e.to_string())?,
+                cu_stream_write_value32,
                 cu_stream_wait_event: *lib
                     .get(b"cuStreamWaitEvent\0")
                     .map_err(|e| e.to_string())?,
@@ -104,13 +255,43 @@ impl CudaDriver {
                     .get(b"cuGraphExecDestroy\0")
                     .map_err(|e| e.to_string())?,
                 cu_graph_destroy: *lib.get(b"cuGraphDestroy\0").map_err(|e| e.to_string())?,
+                cu_module_load_data_ex: *lib
+                    .get(b"cuModuleLoadDataEx\0")
+                    .map_err(|e| e.to_string())?,
+                cu_module_unload: *lib.get(b"cuModuleUnload\0").map_err(|e| e.to_string())?,
+                cu_module_get_function: *lib
+                    .get(b"cuModuleGetFunction\0")
+                    .map_err(|e| e.to_string())?,
+                cu_launch_kernel: *lib.get(b"cuLaunchKernel\0").map_err(|e| e.to_string())?,
+                cu_launch_kernel_ex,
                 cu_device_primary_ctx_retain: *lib
                     .get(b"cuDevicePrimaryCtxRetain\0")
                     .map_err(|e| e.to_string())?,
                 cu_ctx_set_current: *lib.get(b"cuCtxSetCurrent\0").map_err(|e| e.to_string())?,
                 ctx: std::ptr::null_mut(),
+                sm_arch: 0,
+                supports_map_host_mem: false,
+                supports_stream_mem_ops: false,
+                supports_cluster_launch: false,
                 _lib: lib,
             };
+            let mut dev: i32 = 0;
+            if (drv.cu_device_get)(&mut dev, device_id) == CUDA_SUCCESS {
+                let attr_val = |attr: i32| -> i32 {
+                    let mut v: i32 = 0;
+                    if (drv.cu_device_get_attribute)(&mut v, attr, dev) == CUDA_SUCCESS {
+                        v
+                    } else {
+                        0
+                    }
+                };
+                let maj = attr_val(CU_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR).max(0) as u32;
+                let min = attr_val(CU_DEV_ATTR_COMPUTE_CAPABILITY_MINOR).max(0) as u32;
+                drv.sm_arch = maj * 10 + min;
+                drv.supports_map_host_mem = attr_val(CU_DEV_ATTR_CAN_MAP_HOST_MEMORY) != 0;
+                drv.supports_stream_mem_ops = attr_val(CU_DEV_ATTR_CAN_USE_STREAM_MEM_OPS_V1) != 0;
+                drv.supports_cluster_launch = attr_val(CU_DEV_ATTR_CLUSTER_LAUNCH) != 0;
+            }
             let mut ctx: *mut c_void = std::ptr::null_mut();
             let rc = (drv.cu_device_primary_ctx_retain)(&mut ctx, device_id);
             if rc != 0 {
@@ -255,6 +436,183 @@ impl CudaDriver {
             bytes: size,
             free_fn: self.cu_mem_free_host,
         })
+    }
+
+    #[inline]
+    pub fn sm_arch(&self) -> u32 {
+        self.sm_arch
+    }
+
+    #[inline]
+    pub fn supports_stream_mem_ops(&self) -> bool {
+        self.supports_map_host_mem
+            && self.supports_stream_mem_ops
+            && self.cu_stream_write_value32.is_some()
+    }
+
+    #[inline]
+    pub fn supports_cluster_launch(&self) -> bool {
+        self.supports_cluster_launch
+    }
+
+    #[inline]
+    pub fn supports_launch_ex(&self) -> bool {
+        self.cu_launch_kernel_ex.is_some()
+    }
+
+    pub fn create_stream_waiter(&self, test_stream: CuStream) -> Result<StreamWaiter, String> {
+        let fallback_ev = self.create_event()?;
+        let env_enabled = std::env::var("AIKO_FLAG_WAIT")
+            .ok()
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let mut waiter = StreamWaiter {
+            host_ptr: std::ptr::null_mut(),
+            dev_ptr: 0,
+            seq: AtomicU32::new(0),
+            use_flag: false,
+            write_fn: self.cu_stream_write_value32,
+            query_stream_fn: self.cu_stream_query,
+            sync_stream_fn: self.cu_stream_synchronize,
+            free_host_fn: self.cu_mem_free_host,
+            fallback_ev,
+        };
+        if env_enabled && self.supports_stream_mem_ops() {
+            if let Some(write_fn) = self.cu_stream_write_value32 {
+                let mut hptr: *mut c_void = std::ptr::null_mut();
+                let rc = unsafe { (self.cu_mem_host_alloc)(&mut hptr, 64, CU_MEMHOSTALLOC_DEVICEMAP) };
+                if rc == CUDA_SUCCESS && !hptr.is_null() {
+                    let mut dptr: CuDevicePtr = 0;
+                    let drc = unsafe { (self.cu_mem_host_get_device_ptr)(&mut dptr, hptr, 0) };
+                    if drc == CUDA_SUCCESS && dptr != 0 {
+                        unsafe {
+                            std::ptr::write_bytes(hptr.cast::<u8>(), 0, 64);
+                        }
+                        waiter.host_ptr = hptr.cast::<u8>();
+                        waiter.dev_ptr = dptr;
+                        // One-time WDDM self-test: verify GPU write-value reaches host memory cleanly.
+                        let trc = unsafe {
+                            (write_fn)(test_stream, dptr, 1u32, CU_STREAM_WRITE_VALUE_DEFAULT)
+                        };
+                        let src = if trc == CUDA_SUCCESS {
+                            unsafe { (self.cu_stream_synchronize)(test_stream) }
+                        } else {
+                            trc
+                        };
+                        let seen = unsafe { (*(hptr.cast::<AtomicU32>())).load(Ordering::Acquire) };
+                        if src == CUDA_SUCCESS && seen == 1 {
+                            waiter.seq.store(1, Ordering::Relaxed);
+                            waiter.use_flag = true;
+                        } else {
+                            eprintln!(
+                                "[aiko-infer] StreamWaiter flag self-test failed (rc={src}, seen={seen}); falling back to CuEvent"
+                            );
+                        }
+                    } else {
+                        unsafe {
+                            let _ = (self.cu_mem_free_host)(hptr);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(waiter)
+    }
+
+    pub fn load_cubin(&self, cubin: &[u8]) -> Result<CuModule, String> {
+        if cubin.is_empty() {
+            return Err("load_cubin: empty cubin bytes".to_string());
+        }
+        let mut module: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            (self.cu_module_load_data_ex)(
+                &mut module,
+                cubin.as_ptr().cast(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != CUDA_SUCCESS || module.is_null() {
+            return Err(format!("cuModuleLoadDataEx failed: {rc}"));
+        }
+        Ok(CuModule {
+            handle: module,
+            get_fn: self.cu_module_get_function,
+            unload_fn: self.cu_module_unload,
+        })
+    }
+
+    /// Launch a `CuFunction` via `cuLaunchKernelEx` (with cluster / PDL attributes when enabled),
+    /// falling back to `cuLaunchKernel` if `cuLaunchKernelEx` is unavailable.
+    ///
+    /// # Safety
+    /// Caller must ensure `params` matches the kernel signature and all device pointers remain valid.
+    pub unsafe fn launch_kernel_ex(
+        &self,
+        func: CuFunction,
+        cfg: LaunchExConfig,
+        params: &mut [*mut c_void],
+    ) -> Result<(), String> {
+        let mut attrs = [CuLaunchAttribute::default(); 2];
+        let mut num_attrs: u32 = 0;
+        if let Some([cx, cy, cz]) = cfg.cluster_dim {
+            if self.supports_cluster_launch && (cx > 1 || cy > 1 || cz > 1) {
+                attrs[num_attrs as usize] = CuLaunchAttribute::cluster_dim(cx, cy, cz);
+                num_attrs += 1;
+            }
+        }
+        if cfg.pdl_serialize && self.sm_arch >= 90 {
+            attrs[num_attrs as usize] = CuLaunchAttribute::programmatic_stream_serialization(true);
+            num_attrs += 1;
+        }
+        let params_ptr = if params.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            params.as_mut_ptr()
+        };
+        if let Some(launch_ex) = self.cu_launch_kernel_ex {
+            let cu_cfg = CuLaunchConfig {
+                grid_dim_x: cfg.grid[0],
+                grid_dim_y: cfg.grid[1],
+                grid_dim_z: cfg.grid[2],
+                block_dim_x: cfg.block[0],
+                block_dim_y: cfg.block[1],
+                block_dim_z: cfg.block[2],
+                shared_mem_bytes: cfg.shared_mem_bytes,
+                _pad: 0,
+                h_stream: cfg.stream,
+                attrs: if num_attrs > 0 {
+                    attrs.as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                num_attrs,
+                _pad2: 0,
+            };
+            let rc = (launch_ex)(&cu_cfg, func.handle, params_ptr, std::ptr::null_mut());
+            if rc != CUDA_SUCCESS {
+                return Err(format!("cuLaunchKernelEx failed: {rc}"));
+            }
+            return Ok(());
+        }
+        let rc = (self.cu_launch_kernel)(
+            func.handle,
+            cfg.grid[0],
+            cfg.grid[1],
+            cfg.grid[2],
+            cfg.block[0],
+            cfg.block[1],
+            cfg.block[2],
+            cfg.shared_mem_bytes,
+            cfg.stream,
+            params_ptr,
+            std::ptr::null_mut(),
+        );
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuLaunchKernel failed: {rc}"));
+        }
+        Ok(())
     }
 
     pub fn create_event(&self) -> Result<CuEvent, String> {
@@ -405,6 +763,152 @@ impl Drop for CuEvent {
         }
     }
 }
+
+/// Userspace pinned-flag completion waiter modeled on `NVIDIA/cuda-rust` `cuda-async`.
+///
+/// Enqueues a single GPU `cuStreamWriteValue32_v2` into device-mapped pinned host memory and
+/// polls an `AtomicU32` in pure userspace (zero WDDM driver thunks per spin iteration), while
+/// probing `cuStreamQuery` periodically to surface sticky CUDA device faults immediately.
+/// Automatically falls back to `CuEvent` when disabled (`AIKO_FLAG_WAIT=0`) or unsupported.
+pub struct StreamWaiter {
+    host_ptr: *mut u8,
+    dev_ptr: CuDevicePtr,
+    seq: AtomicU32,
+    use_flag: bool,
+    write_fn: Option<unsafe extern "C" fn(CuStream, CuDevicePtr, u32, u32) -> i32>,
+    query_stream_fn: unsafe extern "C" fn(CuStream) -> i32,
+    sync_stream_fn: unsafe extern "C" fn(CuStream) -> i32,
+    free_host_fn: unsafe extern "C" fn(*mut c_void) -> i32,
+    fallback_ev: CuEvent,
+}
+
+unsafe impl Send for StreamWaiter {}
+unsafe impl Sync for StreamWaiter {}
+
+impl StreamWaiter {
+    #[inline]
+    pub fn mode_name(&self) -> &'static str {
+        if self.use_flag {
+            "pinned-flag"
+        } else {
+            "event"
+        }
+    }
+
+    #[inline]
+    pub fn is_flag_mode(&self) -> bool {
+        self.use_flag
+    }
+
+    #[inline]
+    pub fn record_and_wait(&self, stream: CuStream, spin_limit_us: u32) -> Result<(), String> {
+        if !self.use_flag {
+            self.fallback_ev.record(stream)?;
+            return self.fallback_ev.spin_wait(spin_limit_us);
+        }
+        let Some(write_fn) = self.write_fn else {
+            self.fallback_ev.record(stream)?;
+            return self.fallback_ev.spin_wait(spin_limit_us);
+        };
+        let mut next_seq = self.seq.load(Ordering::Relaxed).wrapping_add(1);
+        if next_seq == 0 {
+            next_seq = 1;
+        }
+        self.seq.store(next_seq, Ordering::Relaxed);
+        let rc =
+            unsafe { (write_fn)(stream, self.dev_ptr, next_seq, CU_STREAM_WRITE_VALUE_DEFAULT) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuStreamWriteValue32_v2 failed: {rc}"));
+        }
+        let flag = unsafe { &*(self.host_ptr.cast::<AtomicU32>()) };
+        if flag.load(Ordering::Acquire) == next_seq {
+            return Ok(());
+        }
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_micros(spin_limit_us as u64);
+        let mut iter: u32 = 0;
+        loop {
+            for _ in 0..4 {
+                std::hint::spin_loop();
+            }
+            if flag.load(Ordering::Acquire) == next_seq {
+                return Ok(());
+            }
+            iter = iter.wrapping_add(1);
+            if (iter & 16383) == 0 {
+                // Probe stream health to abort promptly on sticky CUDA device faults.
+                let qrc = unsafe { (self.query_stream_fn)(stream) };
+                if qrc != CUDA_SUCCESS && qrc != CUDA_ERROR_NOT_READY {
+                    return Err(format!("CUDA stream fault during flag wait: {qrc}"));
+                }
+                if qrc == CUDA_SUCCESS && flag.load(Ordering::Acquire) == next_seq {
+                    return Ok(());
+                }
+            }
+            if (iter & 1023) == 0 && std::time::Instant::now() >= deadline {
+                let src = unsafe { (self.sync_stream_fn)(stream) };
+                return if src == CUDA_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(format!("cuStreamSynchronize failed after flag timeout: {src}"))
+                };
+            }
+        }
+    }
+}
+
+impl Drop for StreamWaiter {
+    fn drop(&mut self) {
+        if !self.host_ptr.is_null() {
+            unsafe {
+                let _ = (self.free_host_fn)(self.host_ptr.cast());
+            }
+            self.host_ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// RAII CUDA driver module loaded from cubin/PTX bytes (`cuModuleLoadDataEx`).
+pub struct CuModule {
+    handle: *mut c_void,
+    get_fn: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> i32,
+    unload_fn: unsafe extern "C" fn(*mut c_void) -> i32,
+}
+
+unsafe impl Send for CuModule {}
+unsafe impl Sync for CuModule {}
+
+impl CuModule {
+    pub fn get_function(&self, name: &str) -> Result<CuFunction, String> {
+        let cname = CString::new(name).map_err(|e| format!("invalid kernel name: {e}"))?;
+        let mut func: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.get_fn)(&mut func, self.handle, cname.as_ptr()) };
+        if rc != CUDA_SUCCESS || func.is_null() {
+            return Err(format!("cuModuleGetFunction({name}) failed: {rc}"));
+        }
+        Ok(CuFunction { handle: func })
+    }
+}
+
+impl Drop for CuModule {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = (self.unload_fn)(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Copyable handle to a function inside a live `CuModule`.
+#[derive(Clone, Copy, Debug)]
+pub struct CuFunction {
+    handle: *mut c_void,
+}
+
+unsafe impl Send for CuFunction {}
+unsafe impl Sync for CuFunction {}
 
 /// RAII instantiated CUDA graph (`CUgraphExec`).
 pub struct CudaGraphExec {
@@ -916,6 +1420,7 @@ pub struct AikoKernels {
     pub pixtral_silu_mul_bf16: unsafe extern "C" fn(u64, u64, u64, i64, u64) -> i32,
     pub pixtral_gelu_tanh_bf16: unsafe extern "C" fn(u64, u64, i64, u64) -> i32,
     pub scatter_mm_embeds_bf16: unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32,
+    pub kvbm_transfer_blocks: unsafe extern "C" fn(u64, u64, u64, i32, i64, i32, u64) -> i32,
 }
 
 unsafe impl Send for AikoKernels {}
@@ -1159,6 +1664,9 @@ impl AikoKernels {
                 scatter_mm_embeds_bf16: *lib
                     .get(b"aiko_scatter_mm_embeds_bf16\0")
                     .map_err(|e| e.to_string())?,
+                kvbm_transfer_blocks: *lib
+                    .get(b"aiko_kvbm_transfer_blocks\0")
+                    .map_err(|e| e.to_string())?,
                 _lib: lib,
             };
             let rc = (k.init)(device_id);
@@ -1188,5 +1696,19 @@ impl Drop for AikoKernels {
         unsafe {
             (self.destroy)();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuda134_launch_abi_layouts() {
+        // Verified against CUDA 13.4 include/cuda.h on Windows x64 MSVC.
+        assert_eq!(std::mem::size_of::<CuLaunchAttribute>(), 72);
+        assert_eq!(std::mem::align_of::<CuLaunchAttribute>(), 8);
+        assert_eq!(std::mem::size_of::<CuLaunchConfig>(), 56);
+        assert_eq!(std::mem::align_of::<CuLaunchConfig>(), 8);
     }
 }

@@ -498,6 +498,25 @@ struct RustStatusResponse {
     ttft_ms_p95: Option<f64>,
     wddm: WddmJson,
     nvml: NvmlJson,
+    stream_sync: StreamSyncJson,
+    cutile: CutileJson,
+}
+
+#[derive(Serialize)]
+struct StreamSyncJson {
+    mode: &'static str,
+    sm_arch: u32,
+    cluster_launch: bool,
+}
+
+#[derive(Serialize)]
+struct CutileJson {
+    feature_enabled: bool,
+    available: bool,
+    tileiras_path: Option<String>,
+    tileiras_version: Option<String>,
+    bytecode_version: Option<String>,
+    cache_dir: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -821,6 +840,34 @@ async fn handle_request(
         let n = query_nvml_clocks(state.gpu_index.max(0) as u32);
         let (last, p50, p95) = state.metrics.ttft_stats();
         let gib = (1024.0_f64).powi(3);
+        let (stream_mode, sm_arch, cluster_launch) = {
+            let g = state.native_engine.read().await;
+            match g.as_ref() {
+                Some(eng) => (eng.stream_sync_mode, eng.sm_arch, eng.supports_cluster_launch),
+                None => ("unloaded", 0, false),
+            }
+        };
+        #[cfg(feature = "cutile")]
+        let cutile_info = {
+            let st = aiko_cutile::TileIrCompiler::probe_status();
+            CutileJson {
+                feature_enabled: true,
+                available: st.available,
+                tileiras_path: st.tileiras_path,
+                tileiras_version: st.tileiras_version,
+                bytecode_version: st.bytecode_version,
+                cache_dir: Some(st.cache_dir),
+            }
+        };
+        #[cfg(not(feature = "cutile"))]
+        let cutile_info = CutileJson {
+            feature_enabled: false,
+            available: false,
+            tileiras_path: None,
+            tileiras_version: None,
+            bytecode_version: None,
+            cache_dir: None,
+        };
         let payload = RustStatusResponse {
             server: "vllm-rust-serve/0.2.0",
             mode: "native",
@@ -852,6 +899,12 @@ async fn handle_request(
                 graphics_offset_mhz: n.graphics_offset_mhz,
                 mem_offset_mhz: n.mem_offset_mhz,
             },
+            stream_sync: StreamSyncJson {
+                mode: stream_mode,
+                sm_arch,
+                cluster_launch,
+            },
+            cutile: cutile_info,
         };
         let json = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
         return Ok(full_json(StatusCode::OK, json));

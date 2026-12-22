@@ -4,7 +4,12 @@ version = "0.2.0"
 edition = "2021"
 description = "Zero-shim native Rust HTTP/1.1 + SSE server and Aiko Super Inference Engine dashboard"
 
+[features]
+default = []
+cutile = ["dep:aiko-cutile", "aiko-infer/cutile"]
+
 [dependencies]
+aiko-cutile = { path = "../aiko-cutile", optional = true }
 aiko-engine-core = { path = "../aiko-engine-core" }
 aiko-infer = { path = "../aiko-infer" }
 vllm-cuda-rt = { path = "../vllm-cuda-rt" }

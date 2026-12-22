@@ -4,7 +4,12 @@ version = "0.1.0"
 edition = "2021"
 description = "100% pure-Rust + CUDA (zero Python, zero LibTorch) NemoChonk-Nano-95B inference engine"
 
+[features]
+default = []
+cutile = ["dep:aiko-cutile"]
+
 [dependencies]
+aiko-cutile = { path = "../aiko-cutile", optional = true }
 aiko-engine-core = { path = "../aiko-engine-core" }
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
