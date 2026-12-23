@@ -125,6 +125,7 @@ pub struct CudaDriver {
     cu_event_record: unsafe extern "C" fn(*mut c_void, CuStream) -> i32,
     cu_event_query: unsafe extern "C" fn(*mut c_void) -> i32,
     cu_event_synchronize: unsafe extern "C" fn(*mut c_void) -> i32,
+    cu_event_elapsed_time: unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> i32,
     cu_stream_begin_capture: unsafe extern "C" fn(CuStream, i32) -> i32,
     cu_stream_end_capture: unsafe extern "C" fn(CuStream, *mut *mut c_void) -> i32,
     cu_graph_instantiate_with_flags:
@@ -244,6 +245,9 @@ impl CudaDriver {
                 cu_event_query: *lib.get(b"cuEventQuery\0").map_err(|e| e.to_string())?,
                 cu_event_synchronize: *lib
                     .get(b"cuEventSynchronize\0")
+                    .map_err(|e| e.to_string())?,
+                cu_event_elapsed_time: *lib
+                    .get(b"cuEventElapsedTime\0")
                     .map_err(|e| e.to_string())?,
                 cu_stream_begin_capture: *lib
                     .get(b"cuStreamBeginCapture_v2\0")
@@ -658,6 +662,30 @@ impl CudaDriver {
             query_fn: self.cu_event_query,
             sync_fn: self.cu_event_synchronize,
         })
+    }
+
+    pub fn create_timed_event(&self) -> Result<CuEvent, String> {
+        let mut ev: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.cu_event_create)(&mut ev, 0) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuEventCreate(timed) failed: {rc}"));
+        }
+        Ok(CuEvent {
+            handle: ev,
+            destroy_fn: self.cu_event_destroy_v2,
+            record_fn: self.cu_event_record,
+            query_fn: self.cu_event_query,
+            sync_fn: self.cu_event_synchronize,
+        })
+    }
+
+    pub fn event_elapsed_ms(&self, start: &CuEvent, end: &CuEvent) -> Result<f32, String> {
+        let mut ms = 0.0_f32;
+        let rc = unsafe { (self.cu_event_elapsed_time)(&mut ms, start.handle, end.handle) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuEventElapsedTime failed: {rc}"));
+        }
+        Ok(ms)
     }
 
     pub fn begin_capture(&self, stream: CuStream) -> Result<(), String> {
@@ -1729,6 +1757,35 @@ pub struct AikoKernels {
             u64, u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, f32, u64,
         ) -> i32,
     >,
+    pub q4_qsa_prep_qkv_strided: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, f32, f32, u64,
+        ) -> i32,
+    >,
+    pub q4_qsa_attn_flash_gated_bf16: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, i32, i32, f32, u64,
+        ) -> i32,
+    >,
+    pub q4_nvfp4_moe_grouped_bf16: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, i32, u64,
+        ) -> i32,
+    >,
+    pub q4_moe_prep_fused_bf16: Option<
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, u64) -> i32,
+    >,
+    pub q4_add_shared_mhc_inject_bf16: Option<
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, i32, i32, i32, u64) -> i32,
+    >,
+    pub q4_gdn_forward_devslot_strided: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, i32, i32, i32, f32, u64,
+        ) -> i32,
+    >,
 }
 
 unsafe impl Send for AikoKernels {}
@@ -2105,6 +2162,30 @@ impl AikoKernels {
                     .map(|s| *s),
                 q4_qsa_attn_sparse_bf16: lib
                     .get(b"aiko_q4_qsa_attn_sparse_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_qsa_prep_qkv_strided: lib
+                    .get(b"aiko_q4_qsa_prep_qkv_strided\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_qsa_attn_flash_gated_bf16: lib
+                    .get(b"aiko_q4_qsa_attn_flash_gated_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_nvfp4_moe_grouped_bf16: lib
+                    .get(b"aiko_q4_nvfp4_moe_grouped_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_moe_prep_fused_bf16: lib
+                    .get(b"aiko_q4_moe_prep_fused_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_add_shared_mhc_inject_bf16: lib
+                    .get(b"aiko_q4_add_shared_mhc_inject_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_gdn_forward_devslot_strided: lib
+                    .get(b"aiko_q4_gdn_forward_devslot_strided\0")
                     .ok()
                     .map(|s| *s),
                 _lib: lib,

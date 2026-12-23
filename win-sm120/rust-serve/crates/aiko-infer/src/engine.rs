@@ -2804,6 +2804,7 @@ struct Q4ActiveSeq {
     last_tok: u32,
     target_pos: usize,
     generated: usize,
+    cached_tokens: usize,
     chunk_tx: ChunkSink,
     dead: bool,
 }
@@ -3064,20 +3065,55 @@ fn run_qwen4_solo_dflash2_bs1(
     let max_new = sub.params.max_tokens.max(1);
     let blk = model.dflash.as_ref().unwrap().block_size();
     let total_need = prompt_len + max_new + blk + 2;
-    let Some(mut bt) = q4_alloc_blocks_ref(free_blks, block_refs, total_need) else {
-        return Err("Qwen4 out of KV blocks for DFlash-2 BS=1".to_string());
-    };
     if free_slots.len() < blk + 1 {
-        q4_release_blocks(free_blks, block_refs, bt);
         return Err("Qwen4 need at least block_size+1 state slots for DFlash-2".to_string());
     }
+    // Zero-cost DFlash-2 prefix cache hit when cached prefix matches `model.last_df_tokens`.
+    telemetry.prefix_cache_queries.fetch_add(1, Ordering::Relaxed);
+    let common_df = model
+        .last_df_tokens
+        .iter()
+        .zip(&sub.prompt_tokens)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let hit = prefix_cache.lookup(&sub.prompt_tokens).and_then(|(c, hs, hb)| {
+        if c <= common_df {
+            Some((c, hs, hb))
+        } else {
+            None
+        }
+    });
     let mut commit_slot = free_slots.pop().unwrap();
+    let (start_pos, mut bt) = if let Some((cached, hit_snap, hit_blks)) = hit {
+        match q4_alloc_tail_blocks_ref(free_blks, block_refs, &hit_blks, total_need) {
+            Some(bt) => {
+                if let Err(e) = model.copy_state_slot(hit_snap, commit_slot) {
+                    q4_release_blocks(free_blks, block_refs, bt);
+                    free_slots.push(commit_slot);
+                    return Err(e);
+                }
+                telemetry.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+                (cached, bt)
+            }
+            None => {
+                free_slots.push(commit_slot);
+                return Err("Qwen4 out of KV blocks for DFlash-2 BS=1".to_string());
+            }
+        }
+    } else {
+        match q4_alloc_blocks_ref(free_blks, block_refs, total_need) {
+            Some(bt) => (0usize, bt),
+            None => {
+                free_slots.push(commit_slot);
+                return Err("Qwen4 out of KV blocks for DFlash-2 BS=1".to_string());
+            }
+        }
+    };
     let mut scratch_slots: Vec<i32> = (0..blk).map(|_| free_slots.pop().unwrap()).collect();
 
-    // Always prefill DFlash-2 from pos=0 so its drafter captures all context taps,
-    // while still saving a prefix snapshot for concurrent/non-DFlash requests.
     let save_boundary = q4_pick_save_boundary(&sub.prompt_tokens).filter(|&sb| {
-        !prefix_cache.contains_exact(&sub.prompt_tokens[..sb])
+        sb > start_pos
+            && !prefix_cache.contains_exact(&sub.prompt_tokens[..sb])
             && free_blks.len() >= sb / Q4_KV_BLOCK_SIZE + 64
     });
     let snap_slot = save_boundary.and_then(|_| prefix_cache.reserve_slot(free_blks, block_refs));
@@ -3085,12 +3121,13 @@ fn run_qwen4_solo_dflash2_bs1(
         &sub.prompt_tokens,
         &bt,
         commit_slot,
-        0,
+        start_pos,
         save_boundary,
         snap_slot,
         true,
     );
     if let Err(e) = pf_res {
+        model.last_df_tokens.clear();
         if let Some(ss) = snap_slot {
             prefix_cache.free_snaps.push(ss);
         }
@@ -3099,6 +3136,8 @@ fn run_qwen4_solo_dflash2_bs1(
         free_slots.extend(scratch_slots);
         return Err(e);
     }
+    model.last_df_tokens.clear();
+    model.last_df_tokens.extend_from_slice(&sub.prompt_tokens);
     if let (Some(sb), Some(ss)) = (save_boundary, snap_slot) {
         let nb = sb / Q4_KV_BLOCK_SIZE;
         prefix_cache.commit(
@@ -3143,7 +3182,7 @@ fn run_qwen4_solo_dflash2_bs1(
         tok,
         &mut stop_filter,
         prompt_len,
-        0,
+        start_pos,
         max_new,
         &mut generated,
         first_tok,
@@ -3183,6 +3222,7 @@ fn run_qwen4_solo_dflash2_bs1(
                 last_tok: anchor_tok,
                 target_pos,
                 generated,
+                cached_tokens: start_pos,
                 chunk_tx: sub.chunk_tx,
                 dead: false,
             });
@@ -3240,6 +3280,7 @@ fn run_qwen4_solo_dflash2_bs1(
         for &et in emitted.iter().take(n_acc) {
             hist_stream.push(et);
         }
+        model.last_df_tokens.extend_from_slice(&hist_stream);
         for t in hist_stream {
             prev_tokens[0] = prev_tokens[1];
             prev_tokens[1] = t as i64;
@@ -3251,7 +3292,7 @@ fn run_qwen4_solo_dflash2_bs1(
                 tok,
                 &mut stop_filter,
                 prompt_len,
-                0,
+                start_pos,
                 max_new,
                 &mut generated,
                 tid,
@@ -3302,6 +3343,7 @@ fn run_qwen4_solo_dflash2_bs1(
             last_tok: anchor_tok,
             target_pos,
             generated,
+            cached_tokens: start_pos,
             chunk_tx: sub.chunk_tx,
             dead: false,
         });
@@ -3524,6 +3566,7 @@ fn qwen4_gpu_worker_loop(
                 last_tok: tok0,
                 target_pos: p_len,
                 generated,
+                cached_tokens: start_pos,
                 chunk_tx: sub.chunk_tx,
                 dead: false,
             });
@@ -3600,7 +3643,7 @@ fn qwen4_gpu_worker_loop(
                             &tok,
                             &mut seq.stop_filter,
                             seq.prompt_len,
-                            0,
+                            seq.cached_tokens,
                             max_new,
                             &mut seq.generated,
                             next_tok,

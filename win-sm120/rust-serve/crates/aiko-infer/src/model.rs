@@ -7850,6 +7850,7 @@ impl NemoChonkModel {
                 &self.k,
                 self.w.tok_embeddings.ptr,
                 out_w_ptr,
+                None,
                 self.sc.lt_ws.ptr,
                 self.sc.lt_ws.bytes as u64,
                 target_pos,

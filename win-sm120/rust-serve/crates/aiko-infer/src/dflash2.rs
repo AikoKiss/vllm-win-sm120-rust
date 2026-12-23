@@ -8,7 +8,7 @@
 //!
 //! Zero Python, zero LibTorch. Uses `dflash2_kernels.cu` compiled into `aiko_kernels.dll`.
 
-use crate::kernels_ffi::{AikoKernels, CudaDriver, CudaGraphExec, GpuBuf};
+use crate::kernels_ffi::{AikoKernels, CudaDriver, CudaGraphExec, GpuBuf, StreamWaiter};
 use safetensors::SafeTensors;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -349,7 +349,9 @@ pub struct DFlash2State {
     pub max_t: usize,
     pub tap_active: bool,
     pub tap_row_offset: usize,
+    pub done_waiter: StreamWaiter,
     pub draft_graphs_bs1: HashMap<u8, CudaGraphExec>,
+    pub ingest_graphs: HashMap<usize, CudaGraphExec>,
 }
 
 impl DFlash2State {
@@ -464,7 +466,9 @@ impl DFlash2State {
             max_t: max_tok,
             tap_active: false,
             tap_row_offset: 0,
+            done_waiter: drv.create_stream_waiter(0)?,
             draft_graphs_bs1: HashMap::new(),
+            ingest_graphs: HashMap::new(),
         })
     }
 
@@ -501,6 +505,7 @@ impl DFlash2State {
     /// Clear captured CUDA graphs (must be called before drop/stream destroy).
     pub fn clear_graphs(&mut self) {
         self.draft_graphs_bs1.clear();
+        self.ingest_graphs.clear();
     }
 
     /// Scatter one target layer's `[rows, H]` BF16 hidden states into `tap_buf`
@@ -683,7 +688,7 @@ impl DFlash2State {
         drv.dtoh(&mut emit_b, self.verify_emitted_dev.ptr, stream)?;
         drv.dtoh(&mut acc_b, self.verify_num_acc_dev.ptr, stream)?;
         drv.dtoh(&mut tot_b, self.verify_total_dev.ptr, stream)?;
-        drv.sync_stream(stream)?;
+        self.done_waiter.record_and_wait(stream, 2000)?;
         let n_acc = i32::from_le_bytes(acc_b).clamp(0, k_steps as i32) as usize;
         let n_tot = i32::from_le_bytes(tot_b).clamp(1, m as i32) as usize;
         out_emitted.clear();
@@ -841,6 +846,41 @@ impl DFlash2State {
         Ok(())
     }
 
+    /// CUDA-graph-cached `ingest_context` for small verify commits (`n_ctx in 1..=8`).
+    /// Assumes `positions_dev` and `slots_dev` point to fixed device addresses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_context_graphed(
+        &mut self,
+        drv: &CudaDriver,
+        k: &AikoKernels,
+        ws_ptr: u64,
+        ws_bytes: u64,
+        n_ctx: usize,
+        positions_dev: u64,
+        slots_dev: u64,
+        stream: u64,
+    ) -> Result<(), String> {
+        let use_graph = std::env::var("AIKO_DFLASH2_GRAPH")
+            .ok()
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        if !use_graph || n_ctx == 0 || n_ctx > 8 {
+            return self.ingest_context(k, ws_ptr, ws_bytes, n_ctx, positions_dev, slots_dev, stream);
+        }
+        if let Some(g) = self.ingest_graphs.get(&n_ctx) {
+            return g.launch(stream);
+        }
+        self.ingest_context(k, ws_ptr, ws_bytes, n_ctx, positions_dev, slots_dev, stream)?;
+        drv.sync_stream(stream)?;
+        drv.begin_capture(stream)?;
+        let cap = self.ingest_context(k, ws_ptr, ws_bytes, n_ctx, positions_dev, slots_dev, stream);
+        let g = drv.end_capture_instantiate(stream)?;
+        cap?;
+        g.launch(stream)?;
+        self.ingest_graphs.insert(n_ctx, g);
+        Ok(())
+    }
+
     /// Run DFlash-2 parallel block draft forward pass for `b_cnt` requests (CUDA-graph safe!).
     /// Assumes metadata buffers (`q_ids_dev`, `q_pos_dev`, `q_slots_dev`, `q_tok_seq_dev`,
     /// `ctx_lens_dev`, `anchors_dev`, `sample_pos_dev`, `temps_dev`, `seeds_dev`) and
@@ -854,6 +894,7 @@ impl DFlash2State {
         k: &AikoKernels,
         target_embed_ptr: u64,
         target_lm_head_ptr: u64,
+        target_lm_head_c12: Option<u64>,
         ws_ptr: u64,
         ws_bytes: u64,
         block_tables_dev: u64,
@@ -1207,28 +1248,44 @@ impl DFlash2State {
         }
 
         // Compute target LM head unary logits [B * K, vocab] -> FP32 -> Top-K.
-        k.check("df2_lm_head", unsafe {
-            (k.gemm_bf16_ws)(
-                self.logits_bf16.ptr,
-                self.pred_h.ptr,
-                target_lm_head_ptr,
-                total_k,
-                vocab_i,
-                h_i,
-                0,
-                ws_ptr,
-                ws_bytes,
-                stream,
-            )
-        })?;
-        k.check("df2_logits_f32", unsafe {
-            (k.bf16_to_f32)(
-                self.logits_f32.ptr,
-                self.logits_bf16.ptr,
-                (total_k as i64) * (vocab_i as i64),
-                stream,
-            )
-        })?;
+        if let (Some(c12_ptr), true) = (target_lm_head_c12, total_k <= 4 && h_i % 256 == 0) {
+            k.check("df2_lm_head_c12", unsafe {
+                (k.bf16_c12_gemv)(
+                    self.logits_f32.ptr,
+                    self.pred_h.ptr,
+                    c12_ptr,
+                    total_k,
+                    vocab_i,
+                    h_i,
+                    1,
+                    0,
+                    stream,
+                )
+            })?;
+        } else {
+            k.check("df2_lm_head", unsafe {
+                (k.gemm_bf16_ws)(
+                    self.logits_bf16.ptr,
+                    self.pred_h.ptr,
+                    target_lm_head_ptr,
+                    total_k,
+                    vocab_i,
+                    h_i,
+                    0,
+                    ws_ptr,
+                    ws_bytes,
+                    stream,
+                )
+            })?;
+            k.check("df2_logits_f32", unsafe {
+                (k.bf16_to_f32)(
+                    self.logits_f32.ptr,
+                    self.logits_bf16.ptr,
+                    (total_k as i64) * (vocab_i as i64),
+                    stream,
+                )
+            })?;
+        }
         if let Some(topk_ws) = k.topk_f32_batched_ws {
             k.check("df2_topk_ws", unsafe {
                 topk_ws(
@@ -1320,6 +1377,7 @@ impl DFlash2State {
         k: &AikoKernels,
         target_embed_ptr: u64,
         target_lm_head_ptr: u64,
+        target_lm_head_c12: Option<u64>,
         ws_ptr: u64,
         ws_bytes: u64,
         ctx_len: usize,
@@ -1335,6 +1393,7 @@ impl DFlash2State {
                 k,
                 target_embed_ptr,
                 target_lm_head_ptr,
+                target_lm_head_c12,
                 ws_ptr,
                 ws_bytes,
                 self.linear_bt_dev.ptr,
@@ -1361,6 +1420,7 @@ impl DFlash2State {
             k,
             target_embed_ptr,
             target_lm_head_ptr,
+            target_lm_head_c12,
             ws_ptr,
             ws_bytes,
             self.linear_bt_dev.ptr,
@@ -1375,6 +1435,7 @@ impl DFlash2State {
             k,
             target_embed_ptr,
             target_lm_head_ptr,
+            target_lm_head_c12,
             ws_ptr,
             ws_bytes,
             self.linear_bt_dev.ptr,

@@ -30,6 +30,7 @@ pub const Q4_IDX_N_Q_HEADS: usize = 4;
 pub const Q4_IDX_BUDGET_GROUPS: usize = 512; // 512 * 4 = 2048 tokens
 pub const Q4_IDX_MAX_GROUPS_CAP: usize = 32_768; // 131k ctx in sparse selector buffer
 const Q4_IDX_SCORES_ROWS: usize = 256; // 256 * 32768 * 4 B = 32 MiB scratch (tiled for M > 256)
+const Q4_QSA_FLASH_SPLITS: usize = 16;
 const Q4_SPIN_LIMIT_US: u32 = 20_000;
 
 #[allow(clippy::type_complexity)]
@@ -44,34 +45,36 @@ struct Q4Kernels {
         i32, i32, i32, i32, f32, u64,
     ) -> i32,
     ple_history_rollback: unsafe extern "C" fn(u64, u64, u64, i32, i32, u64) -> i32,
-    router_topk8: unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32,
+    moe_prep_fused:
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, u64) -> i32,
     nvfp4_moe: unsafe extern "C" fn(
         u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
         i32, i32, i32, i32, u64,
     ) -> i32,
-    add_gated_shared: unsafe extern "C" fn(u64, u64, u64, i32, i32, u64) -> i32,
-    qsa_split_q_gate_norm_rope:
-        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, i32, f32, f32, u64) -> i32,
-    qsa_store_kv:
-        unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, f32, f32, u64) -> i32,
-    qsa_attn_sparse: unsafe extern "C" fn(
-        u64, u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, f32, u64,
+    nvfp4_moe_grouped: unsafe extern "C" fn(
+        u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+        i32, i32, i32, i32, i32, u64,
     ) -> i32,
+    add_shared_mhc_inject:
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, i32, i32, i32, u64) -> i32,
     qsa_idx_store_k: unsafe extern "C" fn(
         u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, f32, f32, u64,
     ) -> i32,
     qsa_idx_select_topk: unsafe extern "C" fn(
         u64, u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32, i32, f32, f32, u64,
     ) -> i32,
-    sigmoid_mul: unsafe extern "C" fn(u64, u64, u64, i64, u64) -> i32,
-    gdn_forward_devslot: unsafe extern "C" fn(
-        u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
-        u64, u64, i32, i32, i32, i32, i32, i32, i32, f32, u64,
+    gdn_forward_devslot_strided: unsafe extern "C" fn(
+        u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+        i32, i32, i32, i32, i32, i32, i32, f32, u64,
     ) -> i32,
     split_hc_down_inject: unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32,
-    split_gdn_in: unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32,
-    split_qsa_qkv: unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, u64) -> i32,
-    split_moe_in: unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32,
+    qsa_prep_qkv_strided: unsafe extern "C" fn(
+        u64, u64, u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, f32, f32, u64,
+    ) -> i32,
+    qsa_attn_flash_gated: unsafe extern "C" fn(
+        u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+        i32, i32, i32, i32, i32, i32, f32, u64,
+    ) -> i32,
 }
 
 impl Q4Kernels {
@@ -87,28 +90,187 @@ impl Q4Kernels {
             mhc_post_inject: req(k.q4_mhc_post_inject_bf16, "aiko_q4_mhc_post_inject_bf16")?,
             ple_postops_devslot: req(k.q4_ple_postops_devslot, "aiko_q4_ple_postops_devslot")?,
             ple_history_rollback: req(k.q4_ple_history_rollback, "aiko_q4_ple_history_rollback")?,
-            router_topk8: req(k.q4_router_topk8, "aiko_q4_router_topk8")?,
+            moe_prep_fused: req(k.q4_moe_prep_fused_bf16, "aiko_q4_moe_prep_fused_bf16")?,
             nvfp4_moe: req(k.q4_nvfp4_moe_bf16, "aiko_q4_nvfp4_moe_bf16")?,
-            add_gated_shared: req(k.q4_add_gated_shared_bf16, "aiko_q4_add_gated_shared_bf16")?,
-            qsa_split_q_gate_norm_rope: req(
-                k.q4_qsa_split_q_gate_norm_rope,
-                "aiko_q4_qsa_split_q_gate_norm_rope",
+            nvfp4_moe_grouped: req(
+                k.q4_nvfp4_moe_grouped_bf16,
+                "aiko_q4_nvfp4_moe_grouped_bf16",
             )?,
-            qsa_store_kv: req(k.q4_qsa_store_kv_bf16, "aiko_q4_qsa_store_kv_bf16")?,
-            qsa_attn_sparse: req(k.q4_qsa_attn_sparse_bf16, "aiko_q4_qsa_attn_sparse_bf16")?,
+            add_shared_mhc_inject: req(
+                k.q4_add_shared_mhc_inject_bf16,
+                "aiko_q4_add_shared_mhc_inject_bf16",
+            )?,
             qsa_idx_store_k: req(k.q4_qsa_idx_store_k_bf16, "aiko_q4_qsa_idx_store_k_bf16")?,
             qsa_idx_select_topk: req(k.q4_qsa_idx_select_topk, "aiko_q4_qsa_idx_select_topk")?,
-            sigmoid_mul: req(k.q4_sigmoid_mul_bf16, "aiko_q4_sigmoid_mul_bf16")?,
-            gdn_forward_devslot: req(k.q4_gdn_forward_devslot, "aiko_q4_gdn_forward_devslot")?,
+            gdn_forward_devslot_strided: req(
+                k.q4_gdn_forward_devslot_strided,
+                "aiko_q4_gdn_forward_devslot_strided",
+            )?,
             split_hc_down_inject: req(
                 k.q4_split_hc_down_inject_bf16,
                 "aiko_q4_split_hc_down_inject_bf16",
             )?,
-            split_gdn_in: req(k.q4_split_gdn_in_bf16, "aiko_q4_split_gdn_in_bf16")?,
-            split_qsa_qkv: req(k.q4_split_qsa_qkv_bf16, "aiko_q4_split_qsa_qkv_bf16")?,
-            split_moe_in: req(k.q4_split_moe_in_bf16, "aiko_q4_split_moe_in_bf16")?,
+            qsa_prep_qkv_strided: req(
+                k.q4_qsa_prep_qkv_strided,
+                "aiko_q4_qsa_prep_qkv_strided",
+            )?,
+            qsa_attn_flash_gated: req(
+                k.q4_qsa_attn_flash_gated_bf16,
+                "aiko_q4_qsa_attn_flash_gated_bf16",
+            )?,
         })
     }
+}
+
+#[derive(Default)]
+struct Q4C12Layer {
+    attn_hc_di: Option<GpuBuf>,
+    attn_hc_up: Option<GpuBuf>,
+    mlp_hc_di: Option<GpuBuf>,
+    mlp_hc_up: Option<GpuBuf>,
+    ple_key: Option<GpuBuf>,
+    ple_val: Option<GpuBuf>,
+    gdn_in: Option<GpuBuf>,
+    gdn_out: Option<GpuBuf>,
+    qsa_qkv: Option<GpuBuf>,
+    qsa_o: Option<GpuBuf>,
+    qsa_idx_qk: Option<GpuBuf>,
+    moe_in: Option<GpuBuf>,
+    sh_down: Option<GpuBuf>,
+}
+
+struct Q4C12Weights {
+    lm_head: Option<GpuBuf>,
+    final_hc_down: Option<GpuBuf>,
+    final_hc_up: Option<GpuBuf>,
+    layers: Vec<Q4C12Layer>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_encode_c12(
+    drv: &CudaDriver,
+    k: &AikoKernels,
+    src_ptr: u64,
+    n: usize,
+    kk: usize,
+    flag_dev: u64,
+    stream: CuStream,
+    enc_cnt: &mut usize,
+    saved_bytes: &mut usize,
+) -> Result<Option<GpuBuf>, String> {
+    if kk == 0 || (kk & 255) != 0 || ((n * kk) & 255) != 0 {
+        return Ok(None);
+    }
+    let blocks = (n * kk) / 256;
+    let c12_bytes = blocks * 400;
+    let bf16_bytes = n * kk * 2;
+    let buf = drv.alloc(c12_bytes)?;
+    drv.memset_zero(flag_dev, 4, stream)?;
+    k.check("q4_c12_encode", unsafe {
+        (k.bf16_c12_encode)(buf.ptr, flag_dev, src_ptr, n as i32, kk as i32, stream)
+    })?;
+    let mut fb = [0u8; 4];
+    drv.dtoh(&mut fb, flag_dev, stream)?;
+    drv.sync_stream(stream)?;
+    if i32::from_le_bytes(fb) == 0 {
+        *enc_cnt += 1;
+        *saved_bytes += bf16_bytes.saturating_sub(c12_bytes);
+        Ok(Some(buf))
+    } else {
+        Ok(None)
+    }
+}
+
+fn build_q4_c12(
+    drv: &CudaDriver,
+    k: &AikoKernels,
+    w: &Qwen4LoadedWeights,
+    stream: CuStream,
+) -> Result<Q4C12Weights, String> {
+    let enabled = std::env::var("AIKO_Q4_BF16_C12")
+        .ok()
+        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
+    if !enabled {
+        return Ok(Q4C12Weights {
+            lm_head: None,
+            final_hc_down: None,
+            final_hc_up: None,
+            layers: (0..w.layers.len()).map(|_| Q4C12Layer::default()).collect(),
+        });
+    }
+    let tc = &w.cfg.text_config;
+    let h = tc.hidden_size;
+    let hc = tc.hc_count;
+    let hc_lr = tc.hc_lowrank;
+    let h_d = h * hc;
+    let gdn_fused_n = tc.gdn_qkv_dim() + tc.gdn_value_dim() + 2 * tc.linear_num_value_heads;
+    let gdn_v = tc.gdn_value_dim();
+    let q_dim = tc.num_attention_heads * tc.head_dim;
+    let kv_dim = tc.num_key_value_heads * tc.head_dim;
+    let idx_qk_dim = (Q4_IDX_N_Q_HEADS + 1) * Q4_IDX_HEAD_DIM;
+    let inter = tc.moe_intermediate_size;
+    let vocab = tc.vocab_size;
+
+    let flag = drv.alloc(4)?;
+    let mut enc_cnt = 0usize;
+    let mut saved_bytes = 0usize;
+    let t0 = std::time::Instant::now();
+    let lm_head = try_encode_c12(drv, k, w.lm_head.ptr, vocab, h, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?;
+    let final_hc_down = try_encode_c12(drv, k, w.final_hc_down.ptr, hc_lr, h_d, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?;
+    let final_hc_up = try_encode_c12(drv, k, w.final_hc_up.ptr, h_d, hc_lr, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?;
+    let mut layers = Vec::with_capacity(w.layers.len());
+    for l in &w.layers {
+        let (ple_key, ple_val) = if let Some(ref pw) = l.ple {
+            (
+                try_encode_c12(drv, k, pw.key_proj.ptr, h_d, h, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?,
+                try_encode_c12(drv, k, pw.value_proj.ptr, h, h, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?,
+            )
+        } else {
+            (None, None)
+        };
+        let (gdn_in, gdn_out, qsa_qkv, qsa_o, qsa_idx_qk) = match &l.mixer {
+            Qwen4MixerWeights::Gdn(gw) => (
+                try_encode_c12(drv, k, gw.in_proj_all.ptr, gdn_fused_n, h, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?,
+                try_encode_c12(drv, k, gw.out_proj.ptr, h, gdn_v, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?,
+                None,
+                None,
+                None,
+            ),
+            Qwen4MixerWeights::Qsa(qw) => (
+                None,
+                None,
+                try_encode_c12(drv, k, qw.qkv_proj.ptr, 2 * q_dim + 2 * kv_dim, h, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?,
+                try_encode_c12(drv, k, qw.o_proj.ptr, h, q_dim, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?,
+                try_encode_c12(drv, k, qw.idx_qk_proj.ptr, idx_qk_dim, h, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?,
+            ),
+        };
+        layers.push(Q4C12Layer {
+            attn_hc_di: try_encode_c12(drv, k, l.attn_hc.down_inject.ptr, hc_lr + hc, h_d, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?,
+            attn_hc_up: try_encode_c12(drv, k, l.attn_hc.up.ptr, h_d, hc_lr, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?,
+            mlp_hc_di: try_encode_c12(drv, k, l.mlp_hc.down_inject.ptr, hc_lr + hc, h_d, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?,
+            mlp_hc_up: try_encode_c12(drv, k, l.mlp_hc.up.ptr, h_d, hc_lr, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?,
+            ple_key,
+            ple_val,
+            gdn_in,
+            gdn_out,
+            qsa_qkv,
+            qsa_o,
+            qsa_idx_qk,
+            moe_in: try_encode_c12(drv, k, l.moe.in_proj_all.ptr, 1288, h, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?,
+            sh_down: try_encode_c12(drv, k, l.moe.shared_down.ptr, h, inter, flag.ptr, stream, &mut enc_cnt, &mut saved_bytes)?,
+        });
+    }
+    eprintln!(
+        "[aiko-infer][Qwen4] Lossless bf16_c12 encoded {enc_cnt} matrices in {:.2}s (saves {:.1} MiB/step bandwidth)",
+        t0.elapsed().as_secs_f64(),
+        (saved_bytes as f64) / (1024.0 * 1024.0),
+    );
+    Ok(Q4C12Weights {
+        lm_head,
+        final_hc_down,
+        final_hc_up,
+        layers,
+    })
 }
 
 pub struct Q4BatchSeq<'a> {
@@ -125,6 +287,100 @@ pub struct Q4BatchSeq<'a> {
     pub seed: u64,
 }
 
+const Q4_PROF_NAMES: [&str; 15] = [
+    "embed",
+    "ple",
+    "mhc",
+    "gdn_gemm",
+    "gdn_kern",
+    "qsa_gemm",
+    "qsa_idx",
+    "qsa_attn",
+    "moe_in",
+    "moe_nvfp4",
+    "moe_shared",
+    "lm_head",
+    "df2_draft",
+    "df2_ingest",
+    "ple_rb",
+];
+
+struct Q4Prof {
+    events: Vec<crate::kernels_ffi::CuEvent>,
+    spans: std::cell::RefCell<Vec<(usize, usize)>>,
+    ev_cursor: std::cell::Cell<usize>,
+}
+
+impl Q4Prof {
+    fn new(drv: &CudaDriver) -> Result<Self, String> {
+        let mut events = Vec::with_capacity(1024);
+        for _ in 0..1024 {
+            events.push(drv.create_timed_event()?);
+        }
+        Ok(Self {
+            events,
+            spans: std::cell::RefCell::new(Vec::with_capacity(256)),
+            ev_cursor: std::cell::Cell::new(0),
+        })
+    }
+
+    fn reset(&self) {
+        self.spans.borrow_mut().clear();
+        self.ev_cursor.set(0);
+    }
+
+    fn mark(&self, stream: CuStream) -> Option<usize> {
+        let i = self.ev_cursor.get();
+        if i >= self.events.len() {
+            return None;
+        }
+        if self.events[i].record(stream).is_err() {
+            return None;
+        }
+        self.ev_cursor.set(i + 1);
+        Some(i)
+    }
+
+    fn span<F: FnOnce() -> Result<(), String>>(
+        &self,
+        slot: usize,
+        stream: CuStream,
+        f: F,
+    ) -> Result<(), String> {
+        let a = self.mark(stream);
+        f()?;
+        let b = self.mark(stream);
+        if let (Some(ia), Some(ib)) = (a, b) {
+            self.spans.borrow_mut().push((slot, (ia << 16) | ib));
+        }
+        Ok(())
+    }
+
+    fn flush(&self, drv: &CudaDriver, tag: &str) {
+        let spans = self.spans.borrow();
+        if spans.is_empty() {
+            return;
+        }
+        let mut tot = [0.0_f64; Q4_PROF_NAMES.len()];
+        let mut grand = 0.0_f64;
+        for &(slot, packed) in spans.iter() {
+            let ia = packed >> 16;
+            let ib = packed & 0xffff;
+            if let Ok(ms) = drv.event_elapsed_ms(&self.events[ia], &self.events[ib]) {
+                tot[slot] += ms as f64;
+                grand += ms as f64;
+            }
+        }
+        let mut parts = Vec::new();
+        for (i, &name) in Q4_PROF_NAMES.iter().enumerate() {
+            if tot[i] > 0.005 {
+                parts.push(format!("{name}={:.3}", tot[i]));
+            }
+        }
+        eprintln!("[Q4PROF] {tag} total={grand:.3}ms | {}", parts.join(" "));
+    }
+}
+
 pub struct Qwen4Model {
     pub drv: Arc<CudaDriver>,
     pub k: Arc<AikoKernels>,
@@ -132,7 +388,11 @@ pub struct Qwen4Model {
     pub stream: CuStream,
     pub done_waiter: StreamWaiter,
     pub w: Qwen4LoadedWeights,
+    c12: Q4C12Weights,
+    max_gemv_m: i32,
+    moe_grouped_min_m: i32,
     pub dflash: Option<DFlash2State>,
+    pub last_df_tokens: Vec<u32>,
     // State pools (allocated with `state_slots + 1` so the last slot is a safe dummy pad slot!)
     pub gdn_conv: Vec<GpuBuf>,       // [total_state_slots, 3, qkv_dim] FP32
     pub gdn_ssm: Vec<GpuBuf>,        // [total_state_slots, h_v, 128_v, 128_k] FP32
@@ -169,32 +429,27 @@ pub struct Qwen4Model {
     ple_gate_tmp: GpuBuf,
     ple_norm_gated: GpuBuf,
     gdn_in_fused: GpuBuf, // [max_t, 12352] BF16
-    gdn_qkv: GpuBuf,
-    gdn_z: GpuBuf,
-    gdn_a: GpuBuf,
-    gdn_b: GpuBuf,
     gdn_qkv_silu_f32: GpuBuf,
     gdn_g_tmp: GpuBuf,
     gdn_beta_tmp: GpuBuf,
     gdn_ssm_out_f32: GpuBuf,
     gdn_out_bf16: GpuBuf,
     qsa_qkv_fused: GpuBuf, // [max_t, 9216] BF16
-    qsa_qg: GpuBuf,
     qsa_q: GpuBuf,
     qsa_gate: GpuBuf,
-    qsa_k: GpuBuf,
-    qsa_v: GpuBuf,
     qsa_idx_qk: GpuBuf,     // [max_t, 640] BF16
     qsa_sel_groups: GpuBuf, // [Q4_MAX_BATCH_SEQS.max(max_t_cap), 512] i32
     qsa_idx_scores: GpuBuf, // [Q4_IDX_SCORES_ROWS, Q4_IDX_MAX_GROUPS_CAP] f32
     qsa_attn_out: GpuBuf,
+    qsa_flash_out: GpuBuf,
+    qsa_flash_ml: GpuBuf,
     moe_in_fused: GpuBuf, // [max_t, 1288] BF16
-    router_f32: GpuBuf,
     topk_ids: GpuBuf,
     topk_w: GpuBuf,
     moe_inter: GpuBuf,
+    moe_down_sorted: GpuBuf,
+    moe_sort_meta: GpuBuf,
     sh_g: GpuBuf,
-    sh_u: GpuBuf,
     sh_o: GpuBuf,
     sh_gate_logit: GpuBuf,
     logits_bf16: GpuBuf,
@@ -221,6 +476,7 @@ pub struct Qwen4Model {
     pin_topk_ids: PinnedBuf,
     pin_topk_vals: PinnedBuf,
     gdn_repeat_interleave: i32,
+    prof: Option<Q4Prof>,
 }
 
 impl Drop for Qwen4Model {
@@ -312,6 +568,16 @@ impl Qwen4Model {
             None
         };
 
+        let c12 = build_q4_c12(&drv, &k, &w, stream)?;
+        let max_gemv_m: i32 = std::env::var("AIKO_Q4_GEMV_MAX_M")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let moe_grouped_min_m: i32 = std::env::var("AIKO_Q4_MOE_GROUPED_MIN_M")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16);
+
         let lt_ws = drv.alloc(32 * 1024 * 1024)?;
         let (cu_free, cu_total) = drv.mem_get_info()?;
         let used_now = cu_total.saturating_sub(cu_free);
@@ -364,9 +630,18 @@ impl Qwen4Model {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1);
-        let graph_disabled = std::env::var("AIKO_Q4_GRAPH")
+        let prof_enabled = std::env::var("AIKO_Q4_PROFILE")
             .ok()
-            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let prof = if prof_enabled {
+            Some(Q4Prof::new(&drv)?)
+        } else {
+            None
+        };
+        let graph_disabled = prof_enabled
+            || std::env::var("AIKO_Q4_GRAPH")
+                .ok()
+                .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
 
         let r_buf = drv.alloc(max_t * h_d * 2)?;
         let r_norm = drv.alloc(max_t * h_d * 2)?;
@@ -382,32 +657,30 @@ impl Qwen4Model {
         let ple_gate_tmp = drv.alloc(max_t * hc * 4)?;
         let ple_norm_gated = drv.alloc(max_t * h_d * 4)?;
         let gdn_in_fused = drv.alloc(max_t * (gdn_qkv_dim + gdn_v_dim + 2 * h_v) * 2)?;
-        let gdn_qkv = drv.alloc(max_t * gdn_qkv_dim * 2)?;
-        let gdn_z = drv.alloc(max_t * gdn_v_dim * 2)?;
-        let gdn_a = drv.alloc(max_t * h_v * 2)?;
-        let gdn_b = drv.alloc(max_t * h_v * 2)?;
         let gdn_qkv_silu_f32 = drv.alloc(max_t * gdn_qkv_dim * 4)?;
         let gdn_g_tmp = drv.alloc(max_t * h_v * 4)?;
         let gdn_beta_tmp = drv.alloc(max_t * h_v * 4)?;
         let gdn_ssm_out_f32 = drv.alloc(max_t * gdn_v_dim * 4)?;
         let gdn_out_bf16 = drv.alloc(max_t * gdn_v_dim * 2)?;
         let qsa_qkv_fused = drv.alloc(max_t * (n_q * 2 * hd + 2 * n_kv * hd) * 2)?;
-        let qsa_qg = drv.alloc(max_t * n_q * 2 * hd * 2)?;
         let qsa_q = drv.alloc(max_t * n_q * hd * 2)?;
         let qsa_gate = drv.alloc(max_t * n_q * hd * 2)?;
-        let qsa_k = drv.alloc(max_t * n_kv * hd * 2)?;
-        let qsa_v = drv.alloc(max_t * n_kv * hd * 2)?;
         let qsa_idx_qk = drv.alloc(max_t * (Q4_IDX_N_Q_HEADS + 1) * Q4_IDX_HEAD_DIM * 2)?;
         let qsa_sel_groups = drv.alloc(max_t * Q4_IDX_BUDGET_GROUPS * 4)?;
         let qsa_idx_scores = drv.alloc(Q4_IDX_SCORES_ROWS * Q4_IDX_MAX_GROUPS_CAP * 4)?;
         let qsa_attn_out = drv.alloc(max_t * n_q * hd * 2)?;
+        let qsa_flash_out = drv.alloc(Q4_MAX_BATCH_SEQS * n_q * Q4_QSA_FLASH_SPLITS * hd * 4)?;
+        let qsa_flash_ml = drv.alloc(Q4_MAX_BATCH_SEQS * n_q * Q4_QSA_FLASH_SPLITS * 2 * 4)?;
         let moe_in_fused = drv.alloc(max_t * 1288 * 2)?;
-        let router_f32 = drv.alloc(max_t * n_experts * 4)?;
         let topk_ids = drv.alloc(max_t * topk * 4)?;
         let topk_w = drv.alloc(max_t * topk * 4)?;
         let moe_inter = drv.alloc(max_t * topk * inter * 2)?;
+        let moe_down_sorted = drv.alloc(max_t * topk * h * 2)?;
+        let moe_total = max_t * topk;
+        let moe_max_tiles = moe_total.div_ceil(16) + n_experts;
+        let moe_sort_meta =
+            drv.alloc(((256 + 257 + 256 + 1) + moe_max_tiles * 3 + moe_total * 3) * 4)?;
         let sh_g = drv.alloc(max_t * inter * 2)?;
-        let sh_u = drv.alloc(max_t * inter * 2)?;
         let sh_o = drv.alloc(max_t * h * 2)?;
         let sh_gate_logit = drv.alloc(max_t * 2)?;
         let logits_bf16 = drv.alloc(max_df_m * vocab * 2)?;
@@ -440,7 +713,11 @@ impl Qwen4Model {
             stream,
             done_waiter,
             w,
+            c12,
+            max_gemv_m,
+            moe_grouped_min_m,
             dflash,
+            last_df_tokens: Vec::new(),
             gdn_conv,
             gdn_ssm,
             qsa_k_cache,
@@ -474,32 +751,27 @@ impl Qwen4Model {
             ple_gate_tmp,
             ple_norm_gated,
             gdn_in_fused,
-            gdn_qkv,
-            gdn_z,
-            gdn_a,
-            gdn_b,
             gdn_qkv_silu_f32,
             gdn_g_tmp,
             gdn_beta_tmp,
             gdn_ssm_out_f32,
             gdn_out_bf16,
             qsa_qkv_fused,
-            qsa_qg,
             qsa_q,
             qsa_gate,
-            qsa_k,
-            qsa_v,
             qsa_idx_qk,
             qsa_sel_groups,
             qsa_idx_scores,
             qsa_attn_out,
+            qsa_flash_out,
+            qsa_flash_ml,
             moe_in_fused,
-            router_f32,
             topk_ids,
             topk_w,
             moe_inter,
+            moe_down_sorted,
+            moe_sort_meta,
             sh_g,
-            sh_u,
             sh_o,
             sh_gate_logit,
             logits_bf16,
@@ -525,6 +797,7 @@ impl Qwen4Model {
             pin_topk_ids,
             pin_topk_vals,
             gdn_repeat_interleave,
+            prof,
         })
     }
 
@@ -556,11 +829,81 @@ impl Qwen4Model {
         )
     }
 
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn q4_linear(
+        &self,
+        label: &str,
+        out_ptr: u64,
+        x_ptr: u64,
+        w_bf16: u64,
+        w_c12: Option<&GpuBuf>,
+        m: i32,
+        n: i32,
+        kk: i32,
+        out_fp32: bool,
+    ) -> Result<(), String> {
+        if m <= self.max_gemv_m {
+            if let Some(c12) = w_c12 {
+                return self.k.check(label, unsafe {
+                    (self.k.bf16_c12_gemv)(
+                        out_ptr,
+                        x_ptr,
+                        c12.ptr,
+                        m,
+                        n,
+                        kk,
+                        i32::from(out_fp32),
+                        0,
+                        self.stream,
+                    )
+                });
+            }
+            return self.k.check(label, unsafe {
+                (self.k.gemv_bf16)(
+                    out_ptr,
+                    x_ptr,
+                    w_bf16,
+                    m,
+                    n,
+                    kk,
+                    i32::from(out_fp32),
+                    0,
+                    self.stream,
+                )
+            });
+        }
+        let dst = if out_fp32 { self.logits_bf16.ptr } else { out_ptr };
+        self.k.check(label, unsafe {
+            (self.k.gemm_bf16_ws)(
+                dst,
+                x_ptr,
+                w_bf16,
+                m,
+                n,
+                kk,
+                0,
+                self.lt_ws.ptr,
+                self.lt_ws.bytes as u64,
+                self.stream,
+            )
+        })?;
+        if out_fp32 {
+            self.k.check("q4_bf16_to_f32", unsafe {
+                (self.k.bf16_to_f32)(out_ptr, dst, (m as i64) * (n as i64), self.stream)
+            })?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn hc_pre_read_fused(
         &self,
         hc_norm_ptr: u64,
         down_inject_ptr: u64,
+        down_inject_c12: Option<&GpuBuf>,
         up_ptr: u64,
+        up_c12: Option<&GpuBuf>,
         m: i32,
     ) -> Result<(), String> {
         let tc = &self.w.cfg.text_config;
@@ -569,21 +912,35 @@ impl Qwen4Model {
         let hc_lr = tc.hc_lowrank as i32;
         let h_d = h * hc;
         let eps = tc.rms_norm_eps;
-        let ws = self.lt_ws.ptr;
-        let wsz = self.lt_ws.bytes as u64;
 
         self.k.check("q4_hc_norm", unsafe {
             (self.q4k.mhc_rms_norm)(self.r_norm.ptr, self.r_buf.ptr, hc_norm_ptr, m, h_d, eps, self.stream)
         })?;
-        self.k.check("q4_hc_down_inj", unsafe {
-            (self.k.gemm_bf16_ws)(self.hc_fused.ptr, self.r_norm.ptr, down_inject_ptr, m, hc_lr + hc, h_d, 0, ws, wsz, self.stream)
-        })?;
+        self.q4_linear(
+            "q4_hc_down_inj",
+            self.hc_fused.ptr,
+            self.r_norm.ptr,
+            down_inject_ptr,
+            down_inject_c12,
+            m,
+            hc_lr + hc,
+            h_d,
+            false,
+        )?;
         self.k.check("q4_split_hc_di", unsafe {
             (self.q4k.split_hc_down_inject)(self.hc_lo.ptr, self.hc_inject.ptr, self.hc_fused.ptr, m, hc_lr, hc, self.stream)
         })?;
-        self.k.check("q4_hc_up", unsafe {
-            (self.k.gemm_bf16_ws)(self.hc_gate.ptr, self.hc_lo.ptr, up_ptr, m, h_d, hc_lr, 0, ws, wsz, self.stream)
-        })?;
+        self.q4_linear(
+            "q4_hc_up",
+            self.hc_gate.ptr,
+            self.hc_lo.ptr,
+            up_ptr,
+            up_c12,
+            m,
+            h_d,
+            hc_lr,
+            false,
+        )?;
         self.k.check("q4_hc_pre_gated", unsafe {
             (self.q4k.mhc_pre_gated)(self.mixed.ptr, self.r_norm.ptr, self.hc_gate.ptr, m, h, hc, self.stream)
         })
@@ -596,21 +953,35 @@ impl Qwen4Model {
         let hc_lr = tc.hc_lowrank as i32;
         let h_d = h * hc;
         let eps = tc.rms_norm_eps;
-        let ws = self.lt_ws.ptr;
-        let wsz = self.lt_ws.bytes as u64;
 
         self.k.check("q4_hc_norm_f", unsafe {
             (self.q4k.mhc_rms_norm)(self.r_norm.ptr, self.r_buf.ptr, self.w.final_hc_norm.ptr, m, h_d, eps, self.stream)
         })?;
-        self.k.check("q4_hc_down_f", unsafe {
-            (self.k.gemm_bf16_ws)(self.hc_lo.ptr, self.r_norm.ptr, self.w.final_hc_down.ptr, m, hc_lr, h_d, 0, ws, wsz, self.stream)
-        })?;
+        self.q4_linear(
+            "q4_hc_down_f",
+            self.hc_lo.ptr,
+            self.r_norm.ptr,
+            self.w.final_hc_down.ptr,
+            self.c12.final_hc_down.as_ref(),
+            m,
+            hc_lr,
+            h_d,
+            false,
+        )?;
         self.k.check("q4_hc_silu_f", unsafe {
             (self.q4k.mhc_down_silu)(self.hc_lo.ptr, (m as i64) * (hc_lr as i64), hc, self.stream)
         })?;
-        self.k.check("q4_hc_up_f", unsafe {
-            (self.k.gemm_bf16_ws)(self.hc_gate.ptr, self.hc_lo.ptr, self.w.final_hc_up.ptr, m, h_d, hc_lr, 0, ws, wsz, self.stream)
-        })?;
+        self.q4_linear(
+            "q4_hc_up_f",
+            self.hc_gate.ptr,
+            self.hc_lo.ptr,
+            self.w.final_hc_up.ptr,
+            self.c12.final_hc_up.as_ref(),
+            m,
+            h_d,
+            hc_lr,
+            false,
+        )?;
         self.k.check("q4_hc_pre_f", unsafe {
             (self.q4k.mhc_pre_gated)(self.mixed.ptr, self.r_norm.ptr, self.hc_gate.ptr, m, h, hc, self.stream)
         })
@@ -636,8 +1007,6 @@ impl Qwen4Model {
         let hc = tc.hc_count as i32;
         let h_d = h * hc;
         let eps = tc.rms_norm_eps;
-        let ws = self.lt_ws.ptr;
-        let wsz = self.lt_ws.bytes as u64;
         let m_i = b_cnt * t_per_seq;
         let m_usize = m_i as usize;
         let gdn_qkv_dim = tc.gdn_qkv_dim() as i32;
@@ -656,63 +1025,75 @@ impl Qwen4Model {
         let topk = tc.num_experts_per_tok as i32;
         let idx_qk_dim = ((Q4_IDX_N_Q_HEADS + 1) * Q4_IDX_HEAD_DIM) as i32;
 
-        self.k.check("q4_embed_broadcast", unsafe {
-            (self.q4k.broadcast_embed)(
-                self.r_buf.ptr,
-                self.w.embed_tokens.ptr,
-                self.ids_dev.ptr,
-                m_i,
-                h,
-                hc,
-                self.stream,
-            )
+        let pspan = |slot: usize, f: &mut dyn FnMut() -> Result<(), String>| -> Result<(), String> {
+            if let Some(ref prof) = self.prof {
+                prof.span(slot, self.stream, f)
+            } else {
+                f()
+            }
+        };
+        pspan(0, &mut || {
+            self.k.check("q4_embed_broadcast", unsafe {
+                (self.q4k.broadcast_embed)(
+                    self.r_buf.ptr,
+                    self.w.embed_tokens.ptr,
+                    self.ids_dev.ptr,
+                    m_i,
+                    h,
+                    hc,
+                    self.stream,
+                )
+            })
         })?;
 
         let mut gdn_idx = 0usize;
         let mut qsa_idx = 0usize;
 
         for (l, layer) in self.w.layers.iter().enumerate() {
+            let c12l = &self.c12.layers[l];
             if let Some(ref pw) = layer.ple {
                 if let Some(f) = ple_inline_fn {
                     f()?;
                 }
-                self.k.check("q4_ple_key", unsafe {
-                    (self.k.gemm_bf16_ws)(self.ple_key.ptr, self.ple_emb_dev.ptr, pw.key_proj.ptr, m_i, h_d, h, 0, ws, wsz, self.stream)
-                })?;
-                self.k.check("q4_ple_val", unsafe {
-                    (self.k.gemm_bf16_ws)(self.ple_val.ptr, self.ple_emb_dev.ptr, pw.value_proj.ptr, m_i, h, h, 0, ws, wsz, self.stream)
-                })?;
-                self.k.check("q4_ple_postops_ds", unsafe {
-                    (self.q4k.ple_postops_devslot)(
-                        self.r_buf.ptr,
-                        self.ple_history.ptr,
-                        self.ple_slots_dev.ptr,
-                        self.ple_gate_tmp.ptr,
-                        self.ple_norm_gated.ptr,
-                        self.ple_key.ptr,
-                        self.ple_val.ptr,
-                        self.r_buf.ptr,
-                        pw.norm_key.ptr,
-                        pw.norm_query.ptr,
-                        pw.norm_conv.ptr,
-                        pw.conv1d.ptr,
-                        b_cnt,
-                        t_per_seq,
-                        h,
-                        hc,
-                        eps,
-                        self.stream,
-                    )
+                pspan(1, &mut || {
+                    self.q4_linear("q4_ple_key", self.ple_key.ptr, self.ple_emb_dev.ptr, pw.key_proj.ptr, c12l.ple_key.as_ref(), m_i, h_d, h, false)?;
+                    self.q4_linear("q4_ple_val", self.ple_val.ptr, self.ple_emb_dev.ptr, pw.value_proj.ptr, c12l.ple_val.as_ref(), m_i, h, h, false)?;
+                    self.k.check("q4_ple_postops_ds", unsafe {
+                        (self.q4k.ple_postops_devslot)(
+                            self.r_buf.ptr,
+                            self.ple_history.ptr,
+                            self.ple_slots_dev.ptr,
+                            self.ple_gate_tmp.ptr,
+                            self.ple_norm_gated.ptr,
+                            self.ple_key.ptr,
+                            self.ple_val.ptr,
+                            self.r_buf.ptr,
+                            pw.norm_key.ptr,
+                            pw.norm_query.ptr,
+                            pw.norm_conv.ptr,
+                            pw.conv1d.ptr,
+                            b_cnt,
+                            t_per_seq,
+                            h,
+                            hc,
+                            eps,
+                            self.stream,
+                        )
+                    })
                 })?;
             }
 
             // Fused Attention mHC pre-read.
-            self.hc_pre_read_fused(
-                layer.attn_hc.hc_norm.ptr,
-                layer.attn_hc.down_inject.ptr,
-                layer.attn_hc.up.ptr,
-                m_i,
-            )?;
+            pspan(2, &mut || {
+                self.hc_pre_read_fused(
+                    layer.attn_hc.hc_norm.ptr,
+                    layer.attn_hc.down_inject.ptr,
+                    c12l.attn_hc_di.as_ref(),
+                    layer.attn_hc.up.ptr,
+                    c12l.attn_hc_up.as_ref(),
+                    m_i,
+                )
+            })?;
 
             if capture_dflash_taps && l > 0 {
                 if let Some(ref df) = self.dflash {
@@ -725,307 +1106,287 @@ impl Qwen4Model {
             match &layer.mixer {
                 Qwen4MixerWeights::Gdn(gw) => {
                     let fused_n = gdn_qkv_dim + gdn_v_dim + 2 * h_v;
-                    self.k.check("q4_gdn_in_all", unsafe {
-                        (self.k.gemm_bf16_ws)(self.gdn_in_fused.ptr, self.mixed.ptr, gw.in_proj_all.ptr, m_i, fused_n, h, 0, ws, wsz, self.stream)
+                    pspan(3, &mut || {
+                        self.q4_linear("q4_gdn_in_all", self.gdn_in_fused.ptr, self.mixed.ptr, gw.in_proj_all.ptr, c12l.gdn_in.as_ref(), m_i, fused_n, h, false)
                     })?;
-                    self.k.check("q4_split_gdn_in", unsafe {
-                        (self.q4k.split_gdn_in)(
-                            self.gdn_qkv.ptr,
-                            self.gdn_z.ptr,
-                            self.gdn_a.ptr,
-                            self.gdn_b.ptr,
-                            self.gdn_in_fused.ptr,
-                            m_i,
-                            gdn_qkv_dim,
-                            gdn_v_dim,
-                            h_v,
-                            self.stream,
-                        )
+                    pspan(4, &mut || {
+                        self.k.check("q4_gdn_devslot_strided", unsafe {
+                            (self.q4k.gdn_forward_devslot_strided)(
+                                self.gdn_out_bf16.ptr,
+                                self.gdn_conv[gdn_idx].ptr,
+                                self.gdn_ssm[gdn_idx].ptr,
+                                self.gdn_qkv_silu_f32.ptr,
+                                self.gdn_g_tmp.ptr,
+                                self.gdn_beta_tmp.ptr,
+                                self.gdn_ssm_out_f32.ptr,
+                                self.gdn_in_fused.ptr,
+                                gw.conv1d.ptr,
+                                gw.dt_bias.ptr,
+                                gw.a_log.ptr,
+                                gw.norm.ptr,
+                                self.prev_slots_dev.ptr,
+                                self.dst_slots_dev.ptr,
+                                b_cnt,
+                                t_per_seq,
+                                h_k,
+                                h_v,
+                                i32::from(has_init),
+                                i32::from(slot_per_tok),
+                                self.gdn_repeat_interleave,
+                                eps,
+                                self.stream,
+                            )
+                        })
                     })?;
-                    self.k.check("q4_gdn_devslot", unsafe {
-                        (self.q4k.gdn_forward_devslot)(
-                            self.gdn_out_bf16.ptr,
-                            self.gdn_conv[gdn_idx].ptr,
-                            self.gdn_ssm[gdn_idx].ptr,
-                            self.gdn_qkv_silu_f32.ptr,
-                            self.gdn_g_tmp.ptr,
-                            self.gdn_beta_tmp.ptr,
-                            self.gdn_ssm_out_f32.ptr,
-                            self.gdn_qkv.ptr,
-                            self.gdn_z.ptr,
-                            self.gdn_a.ptr,
-                            self.gdn_b.ptr,
-                            gw.conv1d.ptr,
-                            gw.dt_bias.ptr,
-                            gw.a_log.ptr,
-                            gw.norm.ptr,
-                            self.prev_slots_dev.ptr,
-                            self.dst_slots_dev.ptr,
-                            b_cnt,
-                            t_per_seq,
-                            h_k,
-                            h_v,
-                            i32::from(has_init),
-                            i32::from(slot_per_tok),
-                            self.gdn_repeat_interleave,
-                            eps,
-                            self.stream,
-                        )
-                    })?;
-                    self.k.check("q4_gdn_out", unsafe {
-                        (self.k.gemm_bf16_ws)(self.block_out.ptr, self.gdn_out_bf16.ptr, gw.out_proj.ptr, m_i, h, gdn_v_dim, 0, ws, wsz, self.stream)
+                    pspan(3, &mut || {
+                        self.q4_linear("q4_gdn_out", self.block_out.ptr, self.gdn_out_bf16.ptr, gw.out_proj.ptr, c12l.gdn_out.as_ref(), m_i, h, gdn_v_dim, false)
                     })?;
                     gdn_idx += 1;
                 }
                 Qwen4MixerWeights::Qsa(qw) => {
                     let qg_dim = 2 * q_dim;
-                    self.k.check("q4_qsa_qkv_all", unsafe {
-                        (self.k.gemm_bf16_ws)(self.qsa_qkv_fused.ptr, self.mixed.ptr, qw.qkv_proj.ptr, m_i, qg_dim + 2 * kv_dim, h, 0, ws, wsz, self.stream)
-                    })?;
-                    self.k.check("q4_split_qsa_qkv", unsafe {
-                        (self.q4k.split_qsa_qkv)(
-                            self.qsa_qg.ptr,
-                            self.qsa_k.ptr,
-                            self.qsa_v.ptr,
-                            self.qsa_qkv_fused.ptr,
-                            m_i,
-                            qg_dim,
-                            kv_dim,
-                            self.stream,
-                        )
-                    })?;
-                    self.k.check("q4_qsa_split_q", unsafe {
-                        (self.q4k.qsa_split_q_gate_norm_rope)(
-                            self.qsa_q.ptr,
-                            self.qsa_gate.ptr,
-                            self.qsa_qg.ptr,
-                            qw.q_norm.ptr,
-                            self.pos_dev.ptr,
-                            m_i,
-                            n_q,
-                            hd,
-                            n_rot,
-                            theta,
-                            eps,
-                            self.stream,
-                        )
-                    })?;
-                    self.k.check("q4_qsa_store_kv", unsafe {
-                        (self.q4k.qsa_store_kv)(
-                            self.qsa_k_cache[qsa_idx].ptr,
-                            self.qsa_v_cache[qsa_idx].ptr,
-                            self.qsa_k.ptr,
-                            self.qsa_v.ptr,
-                            qw.k_norm.ptr,
-                            self.pos_dev.ptr,
-                            self.slots_dev.ptr,
-                            m_i,
-                            n_kv,
-                            n_rot,
-                            theta,
-                            eps,
-                            self.stream,
-                        )
+                    pspan(5, &mut || {
+                        self.q4_linear("q4_qsa_qkv_all", self.qsa_qkv_fused.ptr, self.mixed.ptr, qw.qkv_proj.ptr, c12l.qsa_qkv.as_ref(), m_i, qg_dim + 2 * kv_dim, h, false)?;
+                        self.k.check("q4_qsa_prep_qkv", unsafe {
+                            (self.q4k.qsa_prep_qkv_strided)(
+                                self.qsa_q.ptr,
+                                self.qsa_gate.ptr,
+                                self.qsa_k_cache[qsa_idx].ptr,
+                                self.qsa_v_cache[qsa_idx].ptr,
+                                self.qsa_qkv_fused.ptr,
+                                qw.q_norm.ptr,
+                                qw.k_norm.ptr,
+                                self.pos_dev.ptr,
+                                self.slots_dev.ptr,
+                                m_i,
+                                n_q,
+                                n_kv,
+                                n_rot,
+                                theta,
+                                eps,
+                                self.stream,
+                            )
+                        })
                     })?;
                     // Always populate QSA indexer raw+compressed K so future ctx > 2048 works seamlessly!
-                    self.k.check("q4_qsa_idx_qk", unsafe {
-                        (self.k.gemm_bf16_ws)(self.qsa_idx_qk.ptr, self.mixed.ptr, qw.idx_qk_proj.ptr, m_i, idx_qk_dim, h, 0, ws, wsz, self.stream)
-                    })?;
-                    self.k.check("q4_qsa_idx_store_k", unsafe {
-                        (self.q4k.qsa_idx_store_k)(
-                            self.qsa_idx_raw_k[qsa_idx].ptr,
-                            self.qsa_idx_comp_k[qsa_idx].ptr,
-                            self.qsa_idx_qk.ptr,
-                            qw.idx_k_norm.ptr,
-                            self.pos_dev.ptr,
-                            self.slots_dev.ptr,
-                            m_i,
-                            idx_qk_dim,
-                            (Q4_IDX_N_Q_HEADS * Q4_IDX_HEAD_DIM) as i32,
-                            n_rot,
-                            theta,
-                            eps,
-                            self.stream,
-                        )
-                    })?;
-                    let sel_ptr = if use_sparse_qsa {
-                        let mut row_off = 0usize;
-                        while row_off < m_usize {
-                            let tile = (m_usize - row_off).min(Q4_IDX_SCORES_ROWS);
-                            self.k.check("q4_qsa_idx_select", unsafe {
-                                (self.q4k.qsa_idx_select_topk)(
-                                    self.qsa_sel_groups.ptr
-                                        + (row_off * Q4_IDX_BUDGET_GROUPS * 4) as u64,
-                                    self.qsa_idx_scores.ptr,
-                                    self.qsa_idx_qk.ptr
-                                        + (row_off * (idx_qk_dim as usize) * 2) as u64,
-                                    qw.idx_q_norm.ptr,
-                                    self.qsa_idx_comp_k[qsa_idx].ptr,
-                                    self.pos_dev.ptr + (row_off * 4) as u64,
-                                    self.tok_seq_dev.ptr + (row_off * 4) as u64,
-                                    self.bt_dev.ptr,
-                                    Q4_MAX_BLOCKS_PER_SEQ as i32,
-                                    Q4_IDX_MAX_GROUPS_CAP as i32,
-                                    tile as i32,
-                                    idx_qk_dim,
-                                    Q4_IDX_N_Q_HEADS as i32,
-                                    n_rot,
-                                    Q4_IDX_BUDGET_GROUPS as i32,
-                                    theta,
-                                    eps,
-                                    self.stream,
-                                )
-                            })?;
-                            row_off += tile;
+                    let mut sel_ptr = 0u64;
+                    pspan(6, &mut || {
+                        self.q4_linear("q4_qsa_idx_qk", self.qsa_idx_qk.ptr, self.mixed.ptr, qw.idx_qk_proj.ptr, c12l.qsa_idx_qk.as_ref(), m_i, idx_qk_dim, h, false)?;
+                        self.k.check("q4_qsa_idx_store_k", unsafe {
+                            (self.q4k.qsa_idx_store_k)(
+                                self.qsa_idx_raw_k[qsa_idx].ptr,
+                                self.qsa_idx_comp_k[qsa_idx].ptr,
+                                self.qsa_idx_qk.ptr,
+                                qw.idx_k_norm.ptr,
+                                self.pos_dev.ptr,
+                                self.slots_dev.ptr,
+                                m_i,
+                                idx_qk_dim,
+                                (Q4_IDX_N_Q_HEADS * Q4_IDX_HEAD_DIM) as i32,
+                                n_rot,
+                                theta,
+                                eps,
+                                self.stream,
+                            )
+                        })?;
+                        if use_sparse_qsa {
+                            let mut row_off = 0usize;
+                            while row_off < m_usize {
+                                let tile = (m_usize - row_off).min(Q4_IDX_SCORES_ROWS);
+                                self.k.check("q4_qsa_idx_select", unsafe {
+                                    (self.q4k.qsa_idx_select_topk)(
+                                        self.qsa_sel_groups.ptr
+                                            + (row_off * Q4_IDX_BUDGET_GROUPS * 4) as u64,
+                                        self.qsa_idx_scores.ptr,
+                                        self.qsa_idx_qk.ptr
+                                            + (row_off * (idx_qk_dim as usize) * 2) as u64,
+                                        qw.idx_q_norm.ptr,
+                                        self.qsa_idx_comp_k[qsa_idx].ptr,
+                                        self.pos_dev.ptr + (row_off * 4) as u64,
+                                        self.tok_seq_dev.ptr + (row_off * 4) as u64,
+                                        self.bt_dev.ptr,
+                                        Q4_MAX_BLOCKS_PER_SEQ as i32,
+                                        Q4_IDX_MAX_GROUPS_CAP as i32,
+                                        tile as i32,
+                                        idx_qk_dim,
+                                        Q4_IDX_N_Q_HEADS as i32,
+                                        n_rot,
+                                        Q4_IDX_BUDGET_GROUPS as i32,
+                                        theta,
+                                        eps,
+                                        self.stream,
+                                    )
+                                })?;
+                                row_off += tile;
+                            }
+                            sel_ptr = self.qsa_sel_groups.ptr;
                         }
-                        self.qsa_sel_groups.ptr
-                    } else {
-                        0u64
-                    };
-                    self.k.check("q4_qsa_attn_sp", unsafe {
-                        (self.q4k.qsa_attn_sparse)(
-                            self.qsa_attn_out.ptr,
-                            self.qsa_q.ptr,
-                            self.qsa_k_cache[qsa_idx].ptr,
-                            self.qsa_v_cache[qsa_idx].ptr,
-                            sel_ptr,
-                            self.pos_dev.ptr,
-                            self.tok_seq_dev.ptr,
-                            self.bt_dev.ptr,
-                            Q4_MAX_BLOCKS_PER_SEQ as i32,
-                            m_i,
-                            n_q,
-                            n_kv,
-                            Q4_IDX_BUDGET_GROUPS as i32,
-                            1.0 / (hd as f32).sqrt(),
-                            self.stream,
-                        )
+                        Ok(())
                     })?;
-                    self.k.check("q4_qsa_sig_gate", unsafe {
-                        (self.q4k.sigmoid_mul)(
-                            self.qsa_attn_out.ptr,
-                            self.qsa_attn_out.ptr,
-                            self.qsa_gate.ptr,
-                            (m_usize as i64) * (q_dim as i64),
-                            self.stream,
-                        )
+                    pspan(7, &mut || {
+                        self.k.check("q4_qsa_flash_gated", unsafe {
+                            (self.q4k.qsa_attn_flash_gated)(
+                                self.qsa_attn_out.ptr,
+                                self.qsa_flash_out.ptr,
+                                self.qsa_flash_ml.ptr,
+                                self.qsa_q.ptr,
+                                self.qsa_gate.ptr,
+                                self.qsa_k_cache[qsa_idx].ptr,
+                                self.qsa_v_cache[qsa_idx].ptr,
+                                sel_ptr,
+                                self.pos_dev.ptr,
+                                self.tok_seq_dev.ptr,
+                                self.bt_dev.ptr,
+                                Q4_MAX_BLOCKS_PER_SEQ as i32,
+                                m_i,
+                                n_q,
+                                n_kv,
+                                Q4_IDX_BUDGET_GROUPS as i32,
+                                Q4_QSA_FLASH_SPLITS as i32,
+                                1.0 / (hd as f32).sqrt(),
+                                self.stream,
+                            )
+                        })
                     })?;
-                    self.k.check("q4_qsa_o", unsafe {
-                        (self.k.gemm_bf16_ws)(self.block_out.ptr, self.qsa_attn_out.ptr, qw.o_proj.ptr, m_i, h, q_dim, 0, ws, wsz, self.stream)
+                    pspan(5, &mut || {
+                        self.q4_linear("q4_qsa_o", self.block_out.ptr, self.qsa_attn_out.ptr, qw.o_proj.ptr, c12l.qsa_o.as_ref(), m_i, h, q_dim, false)
                     })?;
                     qsa_idx += 1;
                 }
             }
 
-            self.k.check("q4_attn_inject", unsafe {
-                (self.q4k.mhc_post_inject)(
-                    self.r_buf.ptr,
-                    self.r_buf.ptr,
-                    self.block_out.ptr,
-                    self.hc_inject.ptr,
+            pspan(2, &mut || {
+                self.k.check("q4_attn_inject", unsafe {
+                    (self.q4k.mhc_post_inject)(
+                        self.r_buf.ptr,
+                        self.r_buf.ptr,
+                        self.block_out.ptr,
+                        self.hc_inject.ptr,
+                        m_i,
+                        h,
+                        hc,
+                        self.stream,
+                    )
+                })?;
+
+                // Fused MLP mHC pre-read.
+                self.hc_pre_read_fused(
+                    layer.mlp_hc.hc_norm.ptr,
+                    layer.mlp_hc.down_inject.ptr,
+                    c12l.mlp_hc_di.as_ref(),
+                    layer.mlp_hc.up.ptr,
+                    c12l.mlp_hc_up.as_ref(),
                     m_i,
-                    h,
-                    hc,
-                    self.stream,
                 )
             })?;
 
-            // Fused MLP mHC pre-read.
-            self.hc_pre_read_fused(
-                layer.mlp_hc.hc_norm.ptr,
-                layer.mlp_hc.down_inject.ptr,
-                layer.mlp_hc.up.ptr,
-                m_i,
-            )?;
-
-            // Fused Router + Shared Gate/Up/GateLogit GEMM + BF16->F32 router unpack!
+            // Fused Router + Shared Gate/Up/GateLogit GEMM + parallel warp top-8 & shared silu*up!
             let mw = &layer.moe;
-            self.k.check("q4_moe_in_all", unsafe {
-                (self.k.gemm_bf16_ws)(self.moe_in_fused.ptr, self.mixed.ptr, mw.in_proj_all.ptr, m_i, 1288, h, 0, ws, wsz, self.stream)
+            pspan(8, &mut || {
+                self.q4_linear("q4_moe_in_all", self.moe_in_fused.ptr, self.mixed.ptr, mw.in_proj_all.ptr, c12l.moe_in.as_ref(), m_i, 1288, h, false)?;
+                self.k.check("q4_moe_prep_fused", unsafe {
+                    (self.q4k.moe_prep_fused)(
+                        self.topk_ids.ptr,
+                        self.topk_w.ptr,
+                        self.sh_g.ptr,
+                        self.sh_gate_logit.ptr,
+                        self.moe_in_fused.ptr,
+                        m_i,
+                        n_exp,
+                        inter,
+                        topk,
+                        1288,
+                        self.stream,
+                    )
+                })
             })?;
-            self.k.check("q4_split_moe_in", unsafe {
-                (self.q4k.split_moe_in)(
-                    self.router_f32.ptr,
-                    self.sh_g.ptr,
-                    self.sh_u.ptr,
-                    self.sh_gate_logit.ptr,
-                    self.moe_in_fused.ptr,
-                    m_i,
-                    n_exp,
-                    inter,
-                    1288,
-                    self.stream,
-                )
+            pspan(9, &mut || {
+                if m_i >= self.moe_grouped_min_m {
+                    self.k.check("q4_nvfp4_moe_grouped", unsafe {
+                        (self.q4k.nvfp4_moe_grouped)(
+                            self.block_out.ptr,
+                            self.moe_inter.ptr,
+                            self.moe_down_sorted.ptr,
+                            self.moe_sort_meta.ptr,
+                            self.mixed.ptr,
+                            self.topk_ids.ptr,
+                            self.topk_w.ptr,
+                            mw.w_gate.ptr,
+                            mw.s_gate.ptr,
+                            mw.s2_gate.ptr,
+                            mw.w_up.ptr,
+                            mw.s_up.ptr,
+                            mw.s2_up.ptr,
+                            mw.w_down.ptr,
+                            mw.s_down.ptr,
+                            mw.s2_down.ptr,
+                            m_i,
+                            n_exp,
+                            topk,
+                            h,
+                            inter,
+                            self.stream,
+                        )
+                    })
+                } else {
+                    self.k.check("q4_nvfp4_moe", unsafe {
+                        (self.q4k.nvfp4_moe)(
+                            self.block_out.ptr,
+                            self.moe_inter.ptr,
+                            self.mixed.ptr,
+                            self.topk_ids.ptr,
+                            self.topk_w.ptr,
+                            mw.w_gate.ptr,
+                            mw.s_gate.ptr,
+                            mw.s2_gate.ptr,
+                            mw.w_up.ptr,
+                            mw.s_up.ptr,
+                            mw.s2_up.ptr,
+                            mw.w_down.ptr,
+                            mw.s_down.ptr,
+                            mw.s2_down.ptr,
+                            m_i,
+                            topk,
+                            h,
+                            inter,
+                            self.stream,
+                        )
+                    })
+                }
             })?;
-            self.k.check("q4_router_topk8", unsafe {
-                (self.q4k.router_topk8)(self.topk_ids.ptr, self.topk_w.ptr, self.router_f32.ptr, m_i, n_exp, topk, self.stream)
+            pspan(10, &mut || {
+                self.q4_linear("q4_sh_down", self.sh_o.ptr, self.sh_g.ptr, mw.shared_down.ptr, c12l.sh_down.as_ref(), m_i, h, inter, false)
             })?;
-            self.k.check("q4_nvfp4_moe", unsafe {
-                (self.q4k.nvfp4_moe)(
-                    self.block_out.ptr,
-                    self.moe_inter.ptr,
-                    self.mixed.ptr,
-                    self.topk_ids.ptr,
-                    self.topk_w.ptr,
-                    mw.w_gate.ptr,
-                    mw.s_gate.ptr,
-                    mw.s2_gate.ptr,
-                    mw.w_up.ptr,
-                    mw.s_up.ptr,
-                    mw.s2_up.ptr,
-                    mw.w_down.ptr,
-                    mw.s_down.ptr,
-                    mw.s2_down.ptr,
-                    m_i,
-                    topk,
-                    h,
-                    inter,
-                    self.stream,
-                )
-            })?;
-            self.k.check("q4_sh_silu_mul", unsafe {
-                (self.k.pixtral_silu_mul_bf16)(self.sh_g.ptr, self.sh_g.ptr, self.sh_u.ptr, (m_usize as i64) * (inter as i64), self.stream)
-            })?;
-            self.k.check("q4_sh_down", unsafe {
-                (self.k.gemm_bf16_ws)(self.sh_o.ptr, self.sh_g.ptr, mw.shared_down.ptr, m_i, h, inter, 0, ws, wsz, self.stream)
-            })?;
-            self.k.check("q4_add_shared", unsafe {
-                (self.q4k.add_gated_shared)(self.block_out.ptr, self.sh_o.ptr, self.sh_gate_logit.ptr, m_i, h, self.stream)
-            })?;
-            self.k.check("q4_mlp_inject", unsafe {
-                (self.q4k.mhc_post_inject)(
-                    self.r_buf.ptr,
-                    self.r_buf.ptr,
-                    self.block_out.ptr,
-                    self.hc_inject.ptr,
-                    m_i,
-                    h,
-                    hc,
-                    self.stream,
-                )
+            pspan(2, &mut || {
+                self.k.check("q4_add_shared_mhc_inject", unsafe {
+                    (self.q4k.add_shared_mhc_inject)(
+                        self.r_buf.ptr,
+                        self.r_buf.ptr,
+                        self.block_out.ptr,
+                        self.sh_o.ptr,
+                        self.sh_gate_logit.ptr,
+                        self.hc_inject.ptr,
+                        m_i,
+                        h,
+                        hc,
+                        self.stream,
+                    )
+                })
             })?;
         }
 
         // Final readout mixer (NO model.norm!).
-        self.hc_pre_read_final(m_i)?;
+        pspan(2, &mut || self.hc_pre_read_final(m_i))?;
 
         let vocab = tc.vocab_size as i32;
-        if lm_head_all_rows {
-            self.k.check("q4_lm_head_all", unsafe {
-                (self.k.gemm_bf16_ws)(self.logits_bf16.ptr, self.mixed.ptr, self.w.lm_head.ptr, m_i, vocab, h, 0, ws, wsz, self.stream)
-            })?;
-            self.k.check("q4_logits_f32_all", unsafe {
-                (self.k.bf16_to_f32)(self.logits_f32.ptr, self.logits_bf16.ptr, (m_usize as i64) * (vocab as i64), self.stream)
-            })?;
-        } else {
-            let last_h = self.mixed.ptr + ((m_usize - 1) as u64) * (h as u64) * 2;
-            self.k.check("q4_lm_head_last", unsafe {
-                (self.k.gemm_bf16_ws)(self.logits_bf16.ptr, last_h, self.w.lm_head.ptr, 1, vocab, h, 0, ws, wsz, self.stream)
-            })?;
-            self.k.check("q4_logits_f32_last", unsafe {
-                (self.k.bf16_to_f32)(self.logits_f32.ptr, self.logits_bf16.ptr, vocab as i64, self.stream)
-            })?;
-        }
+        pspan(11, &mut || {
+            if lm_head_all_rows {
+                self.q4_linear("q4_lm_head_all", self.logits_f32.ptr, self.mixed.ptr, self.w.lm_head.ptr, self.c12.lm_head.as_ref(), m_i, vocab, h, true)
+            } else {
+                let last_h = self.mixed.ptr + ((m_usize - 1) as u64) * (h as u64) * 2;
+                self.q4_linear("q4_lm_head_last", self.logits_f32.ptr, last_h, self.w.lm_head.ptr, self.c12.lm_head.as_ref(), 1, vocab, h, true)
+            }
+        })?;
         Ok(())
     }
 
@@ -1124,6 +1485,9 @@ impl Qwen4Model {
         }
 
         self.upload_ple_rows(tokens, prev_tokens)?;
+        if let Some(ref prof) = self.prof {
+            prof.reset();
+        }
         self.enqueue_body(
             1,
             m as i32,
@@ -1133,7 +1497,12 @@ impl Qwen4Model {
             capture_dflash_taps,
             use_sparse,
             None,
-        )
+        )?;
+        if let Some(ref prof) = self.prof {
+            let _ = self.drv.sync_stream(self.stream);
+            prof.flush(&self.drv, &format!("chunk(M={m},pos0={},sp={use_sparse})", positions[0]));
+        }
+        Ok(())
     }
 
     /// True batched CUDA-graphed decode for `B` active sequences (`T=1` per sequence)!
@@ -1241,6 +1610,9 @@ impl Qwen4Model {
                 eprintln!("[aiko-infer][Qwen4] Captured batch_decode CUDA graph (B_pad={b_pad}, sparse={use_sparse})");
             }
         } else {
+            if let Some(ref prof) = self.prof {
+                prof.reset();
+            }
             self.enqueue_body(b_pad as i32, 1, true, false, true, false, use_sparse, None)?;
         }
 
@@ -1273,6 +1645,9 @@ impl Qwen4Model {
         self.drv.dtoh(&mut self.pin_topk_ids.as_mut_slice()[..n_bytes], self.sample_topk_ids.ptr, self.stream)?;
         self.drv.dtoh(&mut self.pin_topk_vals.as_mut_slice()[..n_bytes], self.sample_topk_vals.ptr, self.stream)?;
         self.wait_stream()?;
+        if let Some(ref prof) = self.prof {
+            prof.flush(&self.drv, &format!("batch(B={b_cnt},pad={b_pad},maxp={max_pos},sp={use_sparse})"));
+        }
 
         out_tokens.clear();
         let all_ids: &[i32] = unsafe {
@@ -1603,6 +1978,7 @@ impl Qwen4Model {
                 &self.k,
                 self.w.embed_tokens.ptr,
                 self.w.lm_head.ptr,
+                self.c12.lm_head.as_ref().map(|b| b.ptr),
                 self.lt_ws.ptr,
                 self.lt_ws.bytes as u64,
                 target_pos,
@@ -1675,7 +2051,14 @@ impl Qwen4Model {
                 eprintln!("[aiko-infer][Qwen4-DFlash2] Captured verify CUDA graph (M={m}, sparse={use_sparse}, init={has_init})");
             }
         } else {
+            if let Some(ref prof) = self.prof {
+                prof.reset();
+            }
             self.enqueue_body(1, m as i32, has_init, true, true, true, use_sparse, None)?;
+            if let Some(ref prof) = self.prof {
+                let _ = self.drv.sync_stream(self.stream);
+                prof.flush(&self.drv, &format!("df2_ver(M={m},pos={target_pos},sp={use_sparse})"));
+            }
         }
 
         // 4. Exact lossless rejection sampling (temp + min_p + top_k + top_p).
@@ -1695,8 +2078,10 @@ impl Qwen4Model {
             out_emitted,
         )?;
 
-        // 5. Commit accepted+bonus taps `0..=n_acc` into DFlash-2 KV caches.
-        df_ref.ingest_context(
+        // 5. Commit accepted+bonus taps `0..=n_acc` into DFlash-2 KV caches (CUDA-graphed!).
+        let mut df_mut = self.dflash.take().unwrap();
+        let ing_res = df_mut.ingest_context_graphed(
+            &self.drv,
             &self.k,
             self.lt_ws.ptr,
             self.lt_ws.bytes as u64,
@@ -1704,7 +2089,9 @@ impl Qwen4Model {
             self.pos_dev.ptr,
             self.pos_dev.ptr,
             self.stream,
-        )?;
+        );
+        self.dflash = Some(df_mut);
+        ing_res?;
 
         // 6. Zero-sync GPU PLE history rollback (< 1 us on GPU!).
         let t_acc = n_acc + 1;
