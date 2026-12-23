@@ -33,6 +33,24 @@ pub fn hash_block(parent: u128, tokens: &[u32; KV_BLOCK_SIZE], mm_salt: u64) -> 
     ((hi as u128) << 64) | (lo as u128)
 }
 
+/// Precompute chained 128-bit block hashes for every full 64-token block in `tokens`
+/// so HTTP ingress threads can offload hashing from the GPU worker critical path.
+pub fn precompute_block_hashes(tokens: &[u32], mm_salt: u64) -> Vec<u128> {
+    let n_full = tokens.len() / KV_BLOCK_SIZE;
+    let mut out = Vec::with_capacity(n_full);
+    let mut parent = 0u128;
+    for b in 0..n_full {
+        let start = b * KV_BLOCK_SIZE;
+        let arr: &[u32; KV_BLOCK_SIZE] = tokens[start..start + KV_BLOCK_SIZE]
+            .try_into()
+            .expect("slice len == KV_BLOCK_SIZE");
+        let h = hash_block(parent, arr, mm_salt);
+        out.push(h);
+        parent = h;
+    }
+    out
+}
+
 /// Saved GDP + hidden snapshot captured at an exact `KV_BLOCK_SIZE` token boundary:
 /// `(boundary_tokens, conv_bytes, ssm_bytes, last_hidden_bf16)`.
 pub type PendingGdpSnap = (usize, Arc<Vec<u8>>, Arc<Vec<u8>>, Arc<Vec<u8>>);
@@ -160,6 +178,17 @@ impl PrefixCache {
     /// that ends at a block possessing a host-RAM GDP snapshot.
     /// Does NOT pin yet; call `pin_hashes` if you accept the match.
     pub fn match_prefix(&mut self, tokens: &[u32], mm_salt: u64) -> Option<PrefixMatch> {
+        self.match_prefix_hashed(tokens, mm_salt, &[])
+    }
+
+    /// Same as `match_prefix`, reusing HTTP-thread `pre_hashes` when provided (still verifying
+    /// exact token-by-token `[u32; 64]` equality + `mm_salt` on every hit).
+    pub fn match_prefix_hashed(
+        &mut self,
+        tokens: &[u32],
+        mm_salt: u64,
+        pre_hashes: &[u128],
+    ) -> Option<PrefixMatch> {
         if !self.is_enabled() || tokens.len() <= KV_BLOCK_SIZE || self.gdp_snaps.is_empty() {
             return None;
         }
@@ -177,7 +206,11 @@ impl PrefixCache {
             let arr: &[u32; KV_BLOCK_SIZE] = tokens[start..start + KV_BLOCK_SIZE]
                 .try_into()
                 .expect("slice len == KV_BLOCK_SIZE");
-            let h = hash_block(parent, arr, mm_salt);
+            let h = if b < pre_hashes.len() {
+                pre_hashes[b]
+            } else {
+                hash_block(parent, arr, mm_salt)
+            };
             let Some(entry) = self.blocks.get(&h) else {
                 break;
             };

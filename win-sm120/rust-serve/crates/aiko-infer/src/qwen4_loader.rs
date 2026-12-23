@@ -1,0 +1,519 @@
+//! Parallel pure-Rust safetensors loader for Qwen4-35B-A3B (`NVFP4 QAT`).
+//!
+//! Loads:
+//! - `nonexpert-00001..00002.safetensors` (BF16 trunk, mHC, GDN, QSA, PLE projections & metadata)
+//! - `experts-L00..L39.safetensors` (NVFP4 E2M1 packed U8 + FP8 E4M3 g16 scales + FP32 scale2)
+//! - `O:\ple_slabs\<model_name>\ple_slab.bin` via `ple::ensure_ple_slab` + `PleTable` (`optane`|`ram`|`auto`)
+//!
+//! Zero Python, zero LibTorch.
+
+use crate::kernels_ffi::{CudaDriver, GpuBuf};
+use crate::ple::{ensure_ple_slab, PleHashConsts, PleMode, PleTable, PLE_NGRAM_SIZE, PLE_N_HEADS};
+use crate::qwen4_config::Qwen4Config;
+use memmap2::Mmap;
+use rayon::prelude::*;
+use safetensors::SafeTensors;
+use std::collections::HashMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+pub struct Qwen4HcWeights {
+    pub hc_norm: GpuBuf,
+    pub down: GpuBuf,
+    pub up: GpuBuf,
+    pub inject: GpuBuf,
+}
+
+pub struct Qwen4GdnWeights {
+    pub in_proj_qkv: GpuBuf, // [8192, 2048]
+    pub in_proj_z: GpuBuf,   // [4096, 2048]
+    pub in_proj_a: GpuBuf,   // [32, 2048]
+    pub in_proj_b: GpuBuf,   // [32, 2048]
+    pub out_proj: GpuBuf,    // [2048, 4096]
+    pub conv1d: GpuBuf,      // [8192, 4] BF16
+    pub a_log: GpuBuf,       // [32] BF16
+    pub dt_bias: GpuBuf,     // [32] BF16
+    pub norm: GpuBuf,        // [128] BF16
+}
+
+pub struct Qwen4QsaWeights {
+    pub q_proj: GpuBuf,        // [8192, 2048] packed [Q, sigmoid_gate]
+    pub k_proj: GpuBuf,        // [512, 2048]
+    pub v_proj: GpuBuf,        // [512, 2048]
+    pub o_proj: GpuBuf,        // [2048, 4096]
+    pub q_norm: GpuBuf,        // [256]
+    pub k_norm: GpuBuf,        // [256]
+    pub idx_qk_proj: GpuBuf,   // [640, 2048]
+    pub idx_q_norm: GpuBuf,    // [128]
+    pub idx_k_norm: GpuBuf,    // [128]
+}
+
+pub struct Qwen4PleWeights {
+    pub key_proj: GpuBuf,    // [8192, 2048]
+    pub value_proj: GpuBuf,  // [2048, 2048]
+    pub norm_key: GpuBuf,    // [8192]
+    pub norm_query: GpuBuf,  // [8192]
+    pub norm_conv: GpuBuf,   // [8192]
+    pub conv1d: GpuBuf,      // [8192, 4]
+}
+
+pub struct Qwen4Nvfp4MoeWeights {
+    pub router_gate: GpuBuf,       // [256, 2048] BF16
+    pub shared_gate: GpuBuf,       // [512, 2048] BF16
+    pub shared_up: GpuBuf,         // [512, 2048] BF16
+    pub shared_down: GpuBuf,       // [2048, 512] BF16
+    pub shared_gate_logit: GpuBuf, // [1, 2048] BF16
+    pub w_gate: GpuBuf,            // [256, inter, H/2] U8
+    pub s_gate: GpuBuf,            // [256, inter, H/16] E4M3
+    pub s2_gate: GpuBuf,           // [256] F32
+    pub w_up: GpuBuf,              // [256, inter, H/2] U8
+    pub s_up: GpuBuf,              // [256, inter, H/16] E4M3
+    pub s2_up: GpuBuf,             // [256] F32
+    pub w_down: GpuBuf,            // [256, H, inter/2] U8
+    pub s_down: GpuBuf,            // [256, H, inter/16] E4M3
+    pub s2_down: GpuBuf,           // [256] F32
+}
+
+pub enum Qwen4MixerWeights {
+    Gdn(Qwen4GdnWeights),
+    Qsa(Qwen4QsaWeights),
+}
+
+pub struct Qwen4LayerWeights {
+    pub attn_hc: Qwen4HcWeights,
+    pub mlp_hc: Qwen4HcWeights,
+    pub ple: Option<Qwen4PleWeights>,
+    pub mixer: Qwen4MixerWeights,
+    pub moe: Qwen4Nvfp4MoeWeights,
+}
+
+pub struct Qwen4LoadedWeights {
+    pub cfg: Qwen4Config,
+    pub embed_tokens: GpuBuf, // [vocab, H] BF16
+    pub lm_head: GpuBuf,      // [vocab, H] BF16
+    pub final_hc_norm: GpuBuf,
+    pub final_hc_down: GpuBuf,
+    pub final_hc_up: GpuBuf,
+    pub layers: Vec<Qwen4LayerWeights>,
+    pub ple_table: Option<PleTable>,
+}
+
+struct MappedShard {
+    _file: File,
+    mmap: Mmap,
+}
+
+fn open_mmap(path: &Path) -> Result<MappedShard, String> {
+    let f = File::open(path).map_err(|e| format!("open {:?}: {e}", path))?;
+    let mmap = unsafe { Mmap::map(&f) }.map_err(|e| format!("mmap {:?}: {e}", path))?;
+    Ok(MappedShard { _file: f, mmap })
+}
+
+fn upload_bytes(drv: &CudaDriver, stream: u64, data: &[u8]) -> Result<GpuBuf, String> {
+    let buf = drv.alloc(data.len())?;
+    drv.htod(buf.ptr, data, stream)?;
+    Ok(buf)
+}
+
+fn get_tensor_bytes<'a>(
+    shards: &'a [SafeTensors<'a>],
+    loc: &HashMap<String, usize>,
+    name: &str,
+) -> Result<&'a [u8], String> {
+    let &si = loc
+        .get(name)
+        .ok_or_else(|| format!("Qwen4 missing tensor '{name}'"))?;
+    let view = shards[si]
+        .tensor(name)
+        .map_err(|e| format!("Qwen4 tensor '{name}' read error: {e}"))?;
+    Ok(view.data())
+}
+
+fn upload_named(
+    drv: &CudaDriver,
+    stream: u64,
+    shards: &[SafeTensors<'_>],
+    loc: &HashMap<String, usize>,
+    name: &str,
+) -> Result<GpuBuf, String> {
+    let b = get_tensor_bytes(shards, loc, name)?;
+    upload_bytes(drv, stream, b)
+}
+
+fn read_i64_vec(
+    shards: &[SafeTensors<'_>],
+    loc: &HashMap<String, usize>,
+    name: &str,
+) -> Result<Vec<i64>, String> {
+    let b = get_tensor_bytes(shards, loc, name)?;
+    if b.len() % 8 != 0 {
+        return Err(format!("Qwen4 tensor '{name}' byte len {} not multiple of 8", b.len()));
+    }
+    Ok(b.chunks_exact(8)
+        .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+        .collect())
+}
+
+#[allow(clippy::type_complexity)]
+fn pack_layer_experts_host(
+    path: &Path,
+    layer_idx: usize,
+    n_experts: usize,
+    h: usize,
+    inter: usize,
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), String>
+{
+    let m = open_mmap(path)?;
+    let st = SafeTensors::deserialize(&m.mmap)
+        .map_err(|e| format!("deserialize {:?}: {e}", path))?;
+    let gate_w_sz = inter * (h / 2);
+    let gate_s_sz = inter * (h / 16);
+    let down_w_sz = h * (inter / 2);
+    let down_s_sz = h * (inter / 16);
+
+    let mut w_gate = vec![0u8; n_experts * gate_w_sz];
+    let mut s_gate = vec![0u8; n_experts * gate_s_sz];
+    let mut s2_gate = vec![0u8; n_experts * 4];
+    let mut w_up = vec![0u8; n_experts * gate_w_sz];
+    let mut s_up = vec![0u8; n_experts * gate_s_sz];
+    let mut s2_up = vec![0u8; n_experts * 4];
+    let mut w_down = vec![0u8; n_experts * down_w_sz];
+    let mut s_down = vec![0u8; n_experts * down_s_sz];
+    let mut s2_down = vec![0u8; n_experts * 4];
+
+    for e in 0..n_experts {
+        let pfx = format!("model.language_model.layers.{layer_idx}.mlp.experts.{e}");
+        for (proj, wd, sd, s2d, wsz, ssz) in [
+            ("gate_proj", &mut w_gate, &mut s_gate, &mut s2_gate, gate_w_sz, gate_s_sz),
+            ("up_proj", &mut w_up, &mut s_up, &mut s2_up, gate_w_sz, gate_s_sz),
+            ("down_proj", &mut w_down, &mut s_down, &mut s2_down, down_w_sz, down_s_sz),
+        ] {
+            let w = st
+                .tensor(&format!("{pfx}.{proj}.weight"))
+                .map_err(|er| format!("missing {pfx}.{proj}.weight: {er}"))?
+                .data();
+            let s = st
+                .tensor(&format!("{pfx}.{proj}.weight_scale"))
+                .map_err(|er| format!("missing {pfx}.{proj}.weight_scale: {er}"))?
+                .data();
+            let s2 = st
+                .tensor(&format!("{pfx}.{proj}.weight_scale_2"))
+                .map_err(|er| format!("missing {pfx}.{proj}.weight_scale_2: {er}"))?
+                .data();
+            if w.len() != wsz || s.len() != ssz || s2.len() != 4 {
+                return Err(format!(
+                    "expert shape mismatch L{layer_idx} E{e} {proj}: w={} s={} s2={}",
+                    w.len(),
+                    s.len(),
+                    s2.len()
+                ));
+            }
+            wd[e * wsz..(e + 1) * wsz].copy_from_slice(w);
+            sd[e * ssz..(e + 1) * ssz].copy_from_slice(s);
+            s2d[e * 4..(e + 1) * 4].copy_from_slice(s2);
+        }
+    }
+    Ok((w_gate, s_gate, s2_gate, w_up, s_up, s2_up, w_down, s_down, s2_down))
+}
+
+pub fn default_ple_slab_dir(model_dir: &Path) -> PathBuf {
+    let name = model_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("qwen4");
+    PathBuf::from(r"O:\ple_slabs").join(name)
+}
+
+pub fn load_qwen4_weights(
+    model_dir: &Path,
+    drv: &CudaDriver,
+    stream: u64,
+    ple_mode: PleMode,
+    ple_slab_dir: Option<&Path>,
+    lora_dir: Option<&Path>,
+) -> Result<Qwen4LoadedWeights, String> {
+    let t0 = Instant::now();
+    if let Some(ld) = lora_dir {
+        if ld.exists() {
+            let adapter_cfg = ld.join("adapter_config.json");
+            let adapter_st = ld.join("adapter_model.safetensors");
+            if adapter_cfg.is_file() && adapter_st.is_file() {
+                eprintln!(
+                    "[aiko-infer][Qwen4] Note: --lora-dir {:?} detected (adapter folding pending exact target map; serving base checkpoint weights)",
+                    ld
+                );
+            } else {
+                return Err(format!(
+                    "--lora-dir {:?} missing adapter_config.json or adapter_model.safetensors",
+                    ld
+                ));
+            }
+        } else {
+            return Err(format!("--lora-dir {:?} does not exist", ld));
+        }
+    }
+    let cfg = Qwen4Config::from_dir(model_dir)?;
+    let tc = &cfg.text_config;
+    let h = tc.hidden_size;
+    let inter = tc.moe_intermediate_size;
+    let n_experts = tc.num_experts;
+    let n_layers = tc.num_hidden_layers;
+
+    // 1. Mmap nonexpert shards.
+    let mut nonexp_paths: Vec<PathBuf> = Vec::new();
+    for i in 1..=16 {
+        let p = model_dir.join(format!("nonexpert-{i:05}.safetensors"));
+        if p.is_file() {
+            nonexp_paths.push(p);
+        }
+    }
+    if nonexp_paths.is_empty() {
+        return Err(format!("no nonexpert-*.safetensors found in {:?}", model_dir));
+    }
+    let mapped_ne: Vec<MappedShard> = nonexp_paths
+        .iter()
+        .map(|p| open_mmap(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ne_sts: Vec<SafeTensors<'_>> = mapped_ne
+        .iter()
+        .map(|m| SafeTensors::deserialize(&m.mmap).map_err(|e| format!("deserialize nonexpert: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut loc: HashMap<String, usize> = HashMap::new();
+    for (si, st) in ne_sts.iter().enumerate() {
+        for k in st.names() {
+            loc.insert(k.to_string(), si);
+        }
+    }
+
+    // 2. Upload top-level weights.
+    let embed_tokens = upload_named(drv, stream, &ne_sts, &loc, "model.language_model.embed_tokens.weight")?;
+    let lm_head = upload_named(drv, stream, &ne_sts, &loc, "lm_head.weight")?;
+    let final_hc_norm = upload_named(
+        drv,
+        stream,
+        &ne_sts,
+        &loc,
+        "model.language_model.hyper_connection_mixer.hc_norm.weight",
+    )?;
+    let final_hc_down = upload_named(
+        drv,
+        stream,
+        &ne_sts,
+        &loc,
+        "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
+    )?;
+    let final_hc_up = upload_named(
+        drv,
+        stream,
+        &ne_sts,
+        &loc,
+        "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
+    )?;
+
+    // 3. Parallel host packing of NVFP4 experts across all 40 layers.
+    let t_exp = Instant::now();
+    let exp_paths: Vec<PathBuf> = (0..n_layers)
+        .map(|l| model_dir.join(format!("experts-L{l:02}.safetensors")))
+        .collect();
+    let packed_experts: Vec<_> = exp_paths
+        .par_iter()
+        .enumerate()
+        .map(|(l, p)| pack_layer_experts_host(p, l, n_experts, h, inter))
+        .collect::<Result<Vec<_>, _>>()?;
+    eprintln!(
+        "[aiko-infer][Qwen4] Packed {n_layers}×{n_experts} NVFP4 experts on CPU in {:.2}s",
+        t_exp.elapsed().as_secs_f64()
+    );
+
+    // 4. Upload per-layer non-expert + expert weights.
+    let mut layers = Vec::with_capacity(n_layers);
+    for (l, pe) in packed_experts.into_iter().enumerate() {
+        let lp = format!("model.language_model.layers.{l}");
+        let load_hc = |kind: &str| -> Result<Qwen4HcWeights, String> {
+            Ok(Qwen4HcWeights {
+                hc_norm: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.{kind}.hc_norm.weight"))?,
+                down: upload_named(
+                    drv,
+                    stream,
+                    &ne_sts,
+                    &loc,
+                    &format!("{lp}.{kind}.input_mix_weight_down.weight"),
+                )?,
+                up: upload_named(
+                    drv,
+                    stream,
+                    &ne_sts,
+                    &loc,
+                    &format!("{lp}.{kind}.input_mix_weight_up.weight"),
+                )?,
+                inject: upload_named(
+                    drv,
+                    stream,
+                    &ne_sts,
+                    &loc,
+                    &format!("{lp}.{kind}.block_inject_weight.weight"),
+                )?,
+            })
+        };
+        let attn_hc = load_hc("attn_hyper_connection")?;
+        let mlp_hc = load_hc("mlp_hyper_connection")?;
+        let ple = if tc.is_ple_layer(l) {
+            Some(Qwen4PleWeights {
+                key_proj: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.ple.key_proj.weight"))?,
+                value_proj: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.ple.value_proj.weight"))?,
+                norm_key: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.ple.norm_key.weight"))?,
+                norm_query: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.ple.norm_query.weight"))?,
+                norm_conv: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.ple.norm_conv.weight"))?,
+                conv1d: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.ple.conv1d.weight"))?,
+            })
+        } else {
+            None
+        };
+        let mixer = if tc.is_linear_attn(l) {
+            Qwen4MixerWeights::Gdn(Qwen4GdnWeights {
+                in_proj_qkv: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.in_proj_qkv.weight"))?,
+                in_proj_z: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.in_proj_z.weight"))?,
+                in_proj_a: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.in_proj_a.weight"))?,
+                in_proj_b: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.in_proj_b.weight"))?,
+                out_proj: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.out_proj.weight"))?,
+                conv1d: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.conv1d.weight"))?,
+                a_log: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.A_log"))?,
+                dt_bias: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.dt_bias"))?,
+                norm: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.norm.weight"))?,
+            })
+        } else {
+            Qwen4MixerWeights::Qsa(Qwen4QsaWeights {
+                q_proj: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.self_attn.q_proj.weight"))?,
+                k_proj: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.self_attn.k_proj.weight"))?,
+                v_proj: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.self_attn.v_proj.weight"))?,
+                o_proj: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.self_attn.o_proj.weight"))?,
+                q_norm: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.self_attn.q_norm.weight"))?,
+                k_norm: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.self_attn.k_norm.weight"))?,
+                idx_qk_proj: upload_named(
+                    drv,
+                    stream,
+                    &ne_sts,
+                    &loc,
+                    &format!("{lp}.self_attn.indexer.index_qk_proj.weight"),
+                )?,
+                idx_q_norm: upload_named(
+                    drv,
+                    stream,
+                    &ne_sts,
+                    &loc,
+                    &format!("{lp}.self_attn.indexer.q_layernorm.weight"),
+                )?,
+                idx_k_norm: upload_named(
+                    drv,
+                    stream,
+                    &ne_sts,
+                    &loc,
+                    &format!("{lp}.self_attn.indexer.k_layernorm.weight"),
+                )?,
+            })
+        };
+        let (wg, sg, s2g, wu, su, s2u, wd, sd, s2d) = pe;
+        let moe = Qwen4Nvfp4MoeWeights {
+            router_gate: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.mlp.gate.weight"))?,
+            shared_gate: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.mlp.shared_expert.gate_proj.weight"))?,
+            shared_up: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.mlp.shared_expert.up_proj.weight"))?,
+            shared_down: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.mlp.shared_expert.down_proj.weight"))?,
+            shared_gate_logit: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.mlp.shared_expert_gate.weight"))?,
+            w_gate: upload_bytes(drv, stream, &wg)?,
+            s_gate: upload_bytes(drv, stream, &sg)?,
+            s2_gate: upload_bytes(drv, stream, &s2g)?,
+            w_up: upload_bytes(drv, stream, &wu)?,
+            s_up: upload_bytes(drv, stream, &su)?,
+            s2_up: upload_bytes(drv, stream, &s2u)?,
+            w_down: upload_bytes(drv, stream, &wd)?,
+            s_down: upload_bytes(drv, stream, &sd)?,
+            s2_down: upload_bytes(drv, stream, &s2d)?,
+        };
+        layers.push(Qwen4LayerWeights {
+            attn_hc,
+            mlp_hc,
+            ple,
+            mixer,
+            moe,
+        });
+    }
+    drv.sync_stream(stream)?;
+
+    // 5. Load PLE hash constants & open Optane/RAM PLE table (40.96 GB slab).
+    let ple_table = if tc.ple_layer_ids.is_empty() {
+        None
+    } else {
+        let mult_v = read_i64_vec(
+            &ne_sts,
+            &loc,
+            "model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
+        )?;
+        let off_v = read_i64_vec(
+            &ne_sts,
+            &loc,
+            "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets",
+        )?;
+        let voc_v = read_i64_vec(
+            &ne_sts,
+            &loc,
+            "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+        )?;
+        if mult_v.len() != PLE_NGRAM_SIZE || off_v.len() != PLE_N_HEADS || voc_v.len() != PLE_N_HEADS {
+            return Err("unexpected PLE hash constant lengths".to_string());
+        }
+        let mut mult = [0u64; PLE_NGRAM_SIZE];
+        let mut offset = [0u64; PLE_N_HEADS];
+        let mut vocab = [0u64; PLE_N_HEADS];
+        for i in 0..PLE_NGRAM_SIZE {
+            mult[i] = mult_v[i] as u64;
+        }
+        for i in 0..PLE_N_HEADS {
+            offset[i] = off_v[i] as u64;
+            vocab[i] = voc_v[i] as u64;
+        }
+        let total_rows = offset[PLE_N_HEADS - 1] + vocab[PLE_N_HEADS - 1];
+        let eos_id = std::fs::read_to_string(model_dir.join("config.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                v.get("text_config")
+                    .and_then(|tc| tc.get("eos_token_id"))
+                    .and_then(|x| x.as_i64())
+            })
+            .unwrap_or(248_044);
+        let consts = PleHashConsts {
+            mult,
+            vocab,
+            offset,
+            eos_token_id: eos_id,
+            total_rows,
+        };
+        let slab_dir = ple_slab_dir
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_ple_slab_dir(model_dir));
+        let slab_path = ensure_ple_slab(model_dir, &slab_dir, total_rows)?;
+        let cache_mb: usize = std::env::var("AIKO_PLE_CACHE_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4096);
+        Some(PleTable::open(consts, &slab_path, ple_mode, cache_mb)?)
+    };
+
+    eprintln!(
+        "[aiko-infer][Qwen4] Loaded {:?} ({n_layers} layers, PLE={}) in {:.2}s",
+        model_dir,
+        ple_table.as_ref().map(|t| t.mode.as_str()).unwrap_or("none"),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(Qwen4LoadedWeights {
+        cfg,
+        embed_tokens,
+        lm_head,
+        final_hc_norm,
+        final_hc_down,
+        final_hc_up,
+        layers,
+        ple_table,
+    })
+}

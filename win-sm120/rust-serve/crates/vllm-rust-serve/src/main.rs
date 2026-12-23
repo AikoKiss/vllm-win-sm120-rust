@@ -9,8 +9,10 @@ mod telemetry;
 
 use aiko_engine_core::sampler::SamplingParams;
 use aiko_engine_core::tekken::{
-    ChatContentPart, ChatMessage, ChatToolCall, MistralOutputParser, MistralParsedEvent,
+    ChatContentPart, ChatMessage, ChatToolCall, MistralParsedEvent,
 };
+use aiko_infer::backend::{EngineLoadOpts, NativeOutputParser, NativeTokenizer};
+use aiko_infer::ple::PleMode;
 use aiko_infer::vision::PreprocessedImage;
 use aiko_infer::AikoNativeEngine;
 use base64::Engine as _;
@@ -418,7 +420,7 @@ fn validate_sampling_params(
 }
 
 fn format_prompt_logprobs_json(
-    tok: &aiko_engine_core::tekken::TekkenTokenizer,
+    tok: &NativeTokenizer,
     prompt_tokens: &[u32],
     rows: &[Option<aiko_infer::model::PromptLogprobRow>],
 ) -> serde_json::Value {
@@ -1243,9 +1245,6 @@ async fn handle_request_inner(
                     .or_else(|| body.get("gpu_memory_utilization"))
                     .and_then(|x| x.as_f64())
                     .unwrap_or(state.defaults.gpu_mem_util);
-                if let Some(dm) = body.get("disable_mtp").and_then(|x| x.as_bool()) {
-                    std::env::set_var("AIKO_DISABLE_MTP", if dm { "1" } else { "0" });
-                }
                 if let Some(env_obj) = body.get("env").and_then(|x| x.as_object()) {
                     for (k, v) in env_obj {
                         if let Some(s) = v.as_str() {
@@ -1261,6 +1260,57 @@ async fn handle_request_inner(
                         }
                     }
                 }
+                let disable_mtp = body
+                    .get("disable_mtp")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or_else(|| {
+                        std::env::var("AIKO_DISABLE_MTP")
+                            .ok()
+                            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    });
+                let dflash_dir = body
+                    .get("dflash_dir")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var("AIKO_DFLASH_DIR")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                    });
+                let ple_mode = body
+                    .get("ple_mode")
+                    .and_then(|x| x.as_str())
+                    .map(PleMode::parse)
+                    .unwrap_or_else(|| {
+                        std::env::var("AIKO_PLE_MODE")
+                            .ok()
+                            .map(|s| PleMode::parse(&s))
+                            .unwrap_or(PleMode::Auto)
+                    });
+                let ple_slab_dir = body
+                    .get("ple_slab_dir")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var("AIKO_PLE_SLAB_DIR")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                    });
+                let lora_dir = body
+                    .get("lora_dir")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var("AIKO_LORA_DIR")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                    });
                 if !model_dir.exists() {
                     return Ok(full_json(
                         StatusCode::BAD_REQUEST,
@@ -1276,7 +1326,7 @@ async fn handle_request_inner(
                     .then_some(wddm_pre.local_budget_bytes);
                 let t0 = Instant::now();
                 let load_res = tokio::task::spawn_blocking(move || {
-                    AikoNativeEngine::load(
+                    AikoNativeEngine::load_with_full_opts(
                         &model_dir,
                         &dll,
                         gpu_idx,
@@ -1284,6 +1334,13 @@ async fn handle_request_inner(
                         6144,
                         gpu_mem_util,
                         local_budget,
+                        EngineLoadOpts {
+                            disable_mtp,
+                            dflash_dir,
+                            ple_mode,
+                            ple_slab_dir,
+                            lora_dir,
+                        },
                     )
                 })
                 .await;
@@ -1843,7 +1900,7 @@ vllm:dynamic_mtp_k {}\n",
                     rid: String,
                     model_id: String,
                     is_chat: bool,
-                    parser: Option<Arc<std::sync::Mutex<MistralOutputParser>>>,
+                    parser: Option<Arc<std::sync::Mutex<NativeOutputParser>>>,
                     finished: AtomicBool,
                 }
                 impl NativeStreamGuard {
@@ -1938,7 +1995,7 @@ vllm:dynamic_mtp_k {}\n",
                 let rid_cb = rid_c.clone();
                 let dash_cb = Arc::clone(&dash_c);
                 let cb: aiko_infer::engine::StreamCallback = if is_chat {
-                    let parser = Arc::new(std::sync::Mutex::new(MistralOutputParser::new()));
+                    let parser = Arc::new(std::sync::Mutex::new(eng_c.tokenizer.new_output_parser()));
                     let guard = NativeStreamGuard {
                         tx: tx.clone(),
                         dash: Arc::clone(&dash_cb),
@@ -2176,7 +2233,7 @@ vllm:dynamic_mtp_k {}\n",
                 let rid_ns = rid.clone();
                 let pt_for_resp = prompt_tokens.clone();
                 let out = tokio::task::spawn_blocking(move || {
-                    let mut parser = MistralOutputParser::new();
+                    let mut parser = eng_c.tokenizer.new_output_parser();
                     let mut reasoning = String::new();
                     let mut content = String::new();
                     let mut tool_calls: Vec<ChatToolCall> = Vec::new();
@@ -2542,6 +2599,10 @@ struct CliConfig {
     docs_dir: Option<PathBuf>,
     ssd_report: Option<PathBuf>,
     model_dir: Option<PathBuf>,
+    dflash_dir: Option<PathBuf>,
+    ple_mode: Option<String>,
+    ple_slab_dir: Option<PathBuf>,
+    lora_dir: Option<PathBuf>,
     kernels_dll: Option<PathBuf>,
 }
 
@@ -2583,6 +2644,10 @@ fn parse_args() -> CliConfig {
         docs_dir: Some(PathBuf::from(".")),
         ssd_report: None,
         model_dir: None,
+        dflash_dir: None,
+        ple_mode: None,
+        ple_slab_dir: None,
+        lora_dir: None,
         kernels_dll: None,
     };
     let mut args = std::env::args().skip(1);
@@ -2662,6 +2727,18 @@ fn parse_args() -> CliConfig {
             "--model-dir" => {
                 cfg.model_dir = args.next().map(PathBuf::from);
             }
+            "--dflash-dir" => {
+                cfg.dflash_dir = args.next().map(PathBuf::from);
+            }
+            "--ple-mode" => {
+                cfg.ple_mode = args.next();
+            }
+            "--ple-slab-dir" => {
+                cfg.ple_slab_dir = args.next().map(PathBuf::from);
+            }
+            "--lora-dir" => {
+                cfg.lora_dir = args.next().map(PathBuf::from);
+            }
             "--kernels-dll" => {
                 cfg.kernels_dll = args.next().map(PathBuf::from);
             }
@@ -2699,11 +2776,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let wddm_pre = query_wddm_memory(cfg.gpu_index);
     let local_budget = (wddm_pre.status == 0 && wddm_pre.local_budget_bytes > 0)
         .then_some(wddm_pre.local_budget_bytes);
+    let dflash_dir = cfg.dflash_dir.clone().or_else(|| {
+        std::env::var("AIKO_DFLASH_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    });
+    let ple_mode = cfg
+        .ple_mode
+        .as_deref()
+        .map(PleMode::parse)
+        .unwrap_or_else(|| {
+            std::env::var("AIKO_PLE_MODE")
+                .ok()
+                .map(|s| PleMode::parse(&s))
+                .unwrap_or(PleMode::Auto)
+        });
+    let ple_slab_dir = cfg.ple_slab_dir.clone().or_else(|| {
+        std::env::var("AIKO_PLE_SLAB_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    });
+    let lora_dir = cfg.lora_dir.clone().or_else(|| {
+        std::env::var("AIKO_LORA_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    });
+    let disable_mtp = std::env::var("AIKO_DISABLE_MTP")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     eprintln!(
-        "[vllm-rust-serve] Loading ZERO-PYTHON native engine from {:?} using {:?} (max_seq_len={}, gpu_mem_util={:.2})",
-        model_dir, dll_path, native_max_seq_len, cfg.gpu_memory_utilization
+        "[vllm-rust-serve] Loading ZERO-PYTHON native engine from {:?} using {:?} (max_seq_len={}, gpu_mem_util={:.2}, dflash={:?}, ple={})",
+        model_dir, dll_path, native_max_seq_len, cfg.gpu_memory_utilization, dflash_dir, ple_mode.as_str()
     );
-    let native_engine = AikoNativeEngine::load(
+    let native_engine = AikoNativeEngine::load_with_full_opts(
         &model_dir,
         &dll_path,
         cfg.gpu_index,
@@ -2711,6 +2819,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         6144,
         cfg.gpu_memory_utilization,
         local_budget,
+        EngineLoadOpts {
+            disable_mtp,
+            dflash_dir,
+            ple_mode,
+            ple_slab_dir,
+            lora_dir,
+        },
     )?;
     let served_model_name = if cfg.model_name_explicit {
         cfg.model_name.clone()

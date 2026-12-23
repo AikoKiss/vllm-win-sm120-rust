@@ -115,6 +115,7 @@ pub struct CudaDriver {
     cu_memcpy_dtod_async: unsafe extern "C" fn(CuDevicePtr, CuDevicePtr, usize, CuStream) -> i32,
     cu_memset_d8_async: unsafe extern "C" fn(CuDevicePtr, u8, usize, CuStream) -> i32,
     cu_stream_create: unsafe extern "C" fn(*mut CuStream, u32) -> i32,
+    cu_stream_destroy: unsafe extern "C" fn(CuStream) -> i32,
     cu_stream_synchronize: unsafe extern "C" fn(CuStream) -> i32,
     cu_stream_query: unsafe extern "C" fn(CuStream) -> i32,
     cu_stream_write_value32: Option<unsafe extern "C" fn(CuStream, CuDevicePtr, u32, u32) -> i32>,
@@ -158,7 +159,9 @@ pub struct CudaDriver {
         ) -> i32,
     >,
     cu_device_primary_ctx_retain: unsafe extern "C" fn(*mut *mut c_void, i32) -> i32,
+    cu_device_primary_ctx_release: unsafe extern "C" fn(i32) -> i32,
     cu_ctx_set_current: unsafe extern "C" fn(*mut c_void) -> i32,
+    device_id: i32,
     ctx: *mut c_void,
     sm_arch: u32,
     supports_map_host_mem: bool,
@@ -226,6 +229,7 @@ impl CudaDriver {
                     .map_err(|e| e.to_string())?,
                 cu_memset_d8_async: *lib.get(b"cuMemsetD8Async\0").map_err(|e| e.to_string())?,
                 cu_stream_create: *lib.get(b"cuStreamCreate\0").map_err(|e| e.to_string())?,
+                cu_stream_destroy: *lib.get(b"cuStreamDestroy_v2\0").map_err(|e| e.to_string())?,
                 cu_stream_synchronize: *lib
                     .get(b"cuStreamSynchronize\0")
                     .map_err(|e| e.to_string())?,
@@ -267,7 +271,11 @@ impl CudaDriver {
                 cu_device_primary_ctx_retain: *lib
                     .get(b"cuDevicePrimaryCtxRetain\0")
                     .map_err(|e| e.to_string())?,
+                cu_device_primary_ctx_release: *lib
+                    .get(b"cuDevicePrimaryCtxRelease_v2\0")
+                    .map_err(|e| e.to_string())?,
                 cu_ctx_set_current: *lib.get(b"cuCtxSetCurrent\0").map_err(|e| e.to_string())?,
+                device_id,
                 ctx: std::ptr::null_mut(),
                 sm_arch: 0,
                 supports_map_host_mem: false,
@@ -307,6 +315,20 @@ impl CudaDriver {
             Ok(drv)
         }
     }
+}
+
+impl Drop for CudaDriver {
+    fn drop(&mut self) {
+        if !self.ctx.is_null() {
+            unsafe {
+                let _ = (self.cu_device_primary_ctx_release)(self.device_id);
+            }
+            self.ctx = std::ptr::null_mut();
+        }
+    }
+}
+
+impl CudaDriver {
 
     /// Bind this device's retained primary CUDA context to the calling OS thread.
     pub fn ensure_current(&self) -> Result<(), String> {
@@ -348,6 +370,14 @@ impl CudaDriver {
             return Err(format!("cuStreamCreate failed: {rc}"));
         }
         Ok(st)
+    }
+
+    pub fn destroy_stream(&self, stream: CuStream) {
+        if stream != 0 {
+            unsafe {
+                let _ = (self.cu_stream_destroy)(stream);
+            }
+        }
     }
 
     #[inline]
@@ -1421,6 +1451,248 @@ pub struct AikoKernels {
     pub pixtral_gelu_tanh_bf16: unsafe extern "C" fn(u64, u64, i64, u64) -> i32,
     pub scatter_mm_embeds_bf16: unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32,
     pub kvbm_transfer_blocks: unsafe extern "C" fn(u64, u64, u64, i32, i64, i32, u64) -> i32,
+    // Optional DFlash-2 + batched Top-K kernels (`dflash2_kernels.cu`)
+    pub dflash2_grouped_conv_bf16: Option<
+        unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, i32, i32, i32, u64) -> i32,
+    >,
+    pub dflash2_conv_residual_norm_bf16: Option<
+        unsafe extern "C" fn(
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            f32,
+            u64,
+        ) -> i32,
+    >,
+    pub dflash2_store_kv_bf16: Option<
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, f32, i32, f32, u64)
+            -> i32,
+    >,
+    pub dflash2_gqa_attn_bf16: Option<
+        unsafe extern "C" fn(
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            f32,
+            i32,
+            f32,
+            f32,
+            u64,
+        ) -> i32,
+    >,
+    pub dflash2_score_edges_f32: Option<
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, u64) -> i32,
+    >,
+    pub dflash2_selector_walk: Option<
+        unsafe extern "C" fn(
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            u64,
+        ) -> i32,
+    >,
+    pub topk_f32_batched:
+        Option<unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32>,
+    pub topk_f32_batched_ws:
+        Option<unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, u64) -> i32>,
+    pub dflash2_verify_sample_f32: Option<
+        unsafe extern "C" fn(
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            i32,
+            i32,
+            i32,
+            f32,
+            f32,
+            u64,
+            i64,
+            u64,
+        ) -> i32,
+    >,
+    pub dflash2_verify_sample_f32_ws: Option<
+        unsafe extern "C" fn(
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            i32,
+            i32,
+            i32,
+            f32,
+            f32,
+            u64,
+            i64,
+            u64,
+        ) -> i32,
+    >,
+    pub dflash2_verify_topk_sample_f32: Option<
+        unsafe extern "C" fn(
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            i32,
+            i32,
+            i32,
+            f32,
+            f32,
+            f32,
+            u64,
+            i64,
+            u64,
+        ) -> i32,
+    >,
+    pub dflash2_scatter_tap_bf16:
+        Option<unsafe extern "C" fn(u64, u64, i32, i32, i32, i32, u64) -> i32>,
+    // Optional Qwen4-35B-A3B NVFP4 QAT kernels (`qwen4_kernels.cu`)
+    pub q4_broadcast_embed_bf16:
+        Option<unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32>,
+    pub q4_mhc_rms_norm_bf16:
+        Option<unsafe extern "C" fn(u64, u64, u64, i32, i32, f32, u64) -> i32>,
+    pub q4_mhc_down_silu_bf16: Option<unsafe extern "C" fn(u64, i64, i32, u64) -> i32>,
+    pub q4_mhc_pre_gated_bf16:
+        Option<unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32>,
+    pub q4_mhc_post_inject_bf16:
+        Option<unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, u64) -> i32>,
+    pub q4_ple_postops_bf16: Option<
+        unsafe extern "C" fn(
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            i32,
+            i32,
+            i32,
+            f32,
+            u64,
+        ) -> i32,
+    >,
+    pub q4_router_topk8: Option<unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32>,
+    pub q4_nvfp4_moe_bf16: Option<
+        unsafe extern "C" fn(
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            i32,
+            i32,
+            i32,
+            i32,
+            u64,
+        ) -> i32,
+    >,
+    pub q4_add_gated_shared_bf16:
+        Option<unsafe extern "C" fn(u64, u64, u64, i32, i32, u64) -> i32>,
+    pub q4_qsa_split_q_gate_norm_rope: Option<
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, i32, f32, f32, u64) -> i32,
+    >,
+    pub q4_qsa_store_kv_bf16: Option<
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, f32, f32, u64)
+            -> i32,
+    >,
+    pub q4_qsa_attn_bf16: Option<
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, f32, u64)
+            -> i32,
+    >,
+    pub q4_sigmoid_mul_bf16: Option<unsafe extern "C" fn(u64, u64, u64, i64, u64) -> i32>,
+    pub q4_gdn_forward_seq: Option<
+        unsafe extern "C" fn(
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            i32,
+            u64,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            f32,
+            u64,
+        ) -> i32,
+    >,
 }
 
 unsafe impl Send for AikoKernels {}
@@ -1667,6 +1939,98 @@ impl AikoKernels {
                 kvbm_transfer_blocks: *lib
                     .get(b"aiko_kvbm_transfer_blocks\0")
                     .map_err(|e| e.to_string())?,
+                dflash2_grouped_conv_bf16: lib
+                    .get(b"aiko_dflash2_grouped_conv_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                dflash2_conv_residual_norm_bf16: lib
+                    .get(b"aiko_dflash2_conv_residual_norm_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                dflash2_store_kv_bf16: lib
+                    .get(b"aiko_dflash2_store_kv_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                dflash2_gqa_attn_bf16: lib
+                    .get(b"aiko_dflash2_gqa_attn_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                dflash2_score_edges_f32: lib
+                    .get(b"aiko_dflash2_score_edges_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                dflash2_selector_walk: lib
+                    .get(b"aiko_dflash2_selector_walk\0")
+                    .ok()
+                    .map(|s| *s),
+                topk_f32_batched: lib
+                    .get(b"aiko_topk_f32_batched\0")
+                    .ok()
+                    .map(|s| *s),
+                topk_f32_batched_ws: lib
+                    .get(b"aiko_topk_f32_batched_ws\0")
+                    .ok()
+                    .map(|s| *s),
+                dflash2_verify_sample_f32: lib
+                    .get(b"aiko_dflash2_verify_sample_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                dflash2_verify_sample_f32_ws: lib
+                    .get(b"aiko_dflash2_verify_sample_f32_ws\0")
+                    .ok()
+                    .map(|s| *s),
+                dflash2_verify_topk_sample_f32: lib
+                    .get(b"aiko_dflash2_verify_topk_sample_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                dflash2_scatter_tap_bf16: lib
+                    .get(b"aiko_dflash2_scatter_tap_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_broadcast_embed_bf16: lib
+                    .get(b"aiko_q4_broadcast_embed_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_mhc_rms_norm_bf16: lib
+                    .get(b"aiko_q4_mhc_rms_norm_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_mhc_down_silu_bf16: lib
+                    .get(b"aiko_q4_mhc_down_silu_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_mhc_pre_gated_bf16: lib
+                    .get(b"aiko_q4_mhc_pre_gated_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_mhc_post_inject_bf16: lib
+                    .get(b"aiko_q4_mhc_post_inject_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_ple_postops_bf16: lib
+                    .get(b"aiko_q4_ple_postops_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_router_topk8: lib.get(b"aiko_q4_router_topk8\0").ok().map(|s| *s),
+                q4_nvfp4_moe_bf16: lib.get(b"aiko_q4_nvfp4_moe_bf16\0").ok().map(|s| *s),
+                q4_add_gated_shared_bf16: lib
+                    .get(b"aiko_q4_add_gated_shared_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_qsa_split_q_gate_norm_rope: lib
+                    .get(b"aiko_q4_qsa_split_q_gate_norm_rope\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_qsa_store_kv_bf16: lib
+                    .get(b"aiko_q4_qsa_store_kv_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_qsa_attn_bf16: lib.get(b"aiko_q4_qsa_attn_bf16\0").ok().map(|s| *s),
+                q4_sigmoid_mul_bf16: lib
+                    .get(b"aiko_q4_sigmoid_mul_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_gdn_forward_seq: lib.get(b"aiko_q4_gdn_forward_seq\0").ok().map(|s| *s),
                 _lib: lib,
             };
             let rc = (k.init)(device_id);

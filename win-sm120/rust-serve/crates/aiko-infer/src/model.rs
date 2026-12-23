@@ -246,6 +246,13 @@ pub struct NemoChonkModel {
     pub side_stream: CuStream,
     pub moe_fork_ev: CuEvent,
     pub moe_join_ev: CuEvent,
+    pub gdp_dma_ev: CuEvent,
+    pub gdp_dma_pending: bool,
+    pub pf_meta_ev: CuEvent,
+    pub pf_meta_pending: bool,
+    pub aux_copy_stream: CuStream,
+    pub aux_copy_ev: CuEvent,
+    pub aux_copy_pending: bool,
     pub moe_overlap_enabled: bool,
     pub moe_t1_max_m: usize,
     pub moe_decode_t1_max_m: usize,
@@ -259,6 +266,7 @@ pub struct NemoChonkModel {
     pub pin_out: PinnedBuf,    // up to 8 KiB staged D2H screened outputs
     pub pin_filter: PinnedBuf, // MAX_BATCH_M * AikoSampleFilterOut
     pub pin_gdp: PinnedBuf,    // reusable host pinned GDP snapshot DMA buffer (0 B GPU VRAM!)
+    pub pin_pf_meta: PinnedBuf, // pinned staging buffer for prefill metadata (eliminates WDDM bounce stalls)
     pub pf_ids: Vec<i32>,
     pub pf_pos: Vec<i32>,
     pub pf_slots: Vec<i32>,
@@ -269,19 +277,66 @@ pub struct NemoChonkModel {
     pub mtp_graphs: [Option<DecodeGraphCache>; MAX_VERIFY_M],
     pub mtp_update_graphs: HashMap<(usize, bool, u8), CudaGraphExec>,
     pub mtp_draft_verify_graphs: HashMap<(usize, bool, bool, u8), CudaGraphExec>,
-    pub batch_decode_graphs: HashMap<(usize, usize, bool, bool, bool), CudaGraphExec>,
+    pub batch_decode_graphs: HashMap<(usize, usize, bool, bool, bool, u8), CudaGraphExec>,
     pub batch_mtp_update_graphs: HashMap<(usize, usize, usize), CudaGraphExec>,
     pub graph_disabled: bool,
     pub cap_active: std::sync::atomic::AtomicBool,
     pub cap_state: std::sync::Mutex<CaptureState>,
     pub cap_step_cfg: std::sync::Mutex<Option<StepCaptureCfg>>,
     pub active_mm: Option<(GpuBuf, Vec<usize>)>,
+    pub dflash: Option<crate::dflash2::DFlash2State>,
+    pub dflash_verify_graphs: HashMap<u8, CudaGraphExec>,
 }
 
 pub struct PromptLogprobRow {
     pub target_logprob: f32,
     pub target_rank: usize,
     pub top_k: Vec<(u32, f32)>,
+}
+
+impl Drop for NemoChonkModel {
+    fn drop(&mut self) {
+        let _ = self.drv.ensure_current();
+        if self.stream != 0 {
+            let _ = self.drv.sync_stream(self.stream);
+        }
+        if self.side_stream != 0 {
+            let _ = self.drv.sync_stream(self.side_stream);
+        }
+        if self.aux_copy_stream != 0 {
+            let _ = self.drv.sync_stream(self.aux_copy_stream);
+        }
+        // Destroy all captured CUDA graphs before freeing streams and buffers.
+        self.decode_graph = None;
+        for g in &mut self.verify_graphs {
+            *g = None;
+        }
+        for g in &mut self.mtp_graphs {
+            *g = None;
+        }
+        self.mtp_update_graphs.clear();
+        self.mtp_draft_verify_graphs.clear();
+        self.batch_decode_graphs.clear();
+        self.batch_mtp_update_graphs.clear();
+        self.dflash_verify_graphs.clear();
+        if let Some(ref mut df) = self.dflash {
+            df.clear_graphs();
+        }
+        self.dflash = None;
+        self.active_mm = None;
+        if self.aux_copy_stream != 0 {
+            self.drv.destroy_stream(self.aux_copy_stream);
+            self.aux_copy_stream = 0;
+        }
+        if self.side_stream != 0 {
+            self.drv.destroy_stream(self.side_stream);
+            self.side_stream = 0;
+        }
+        if self.stream != 0 {
+            self.drv.destroy_stream(self.stream);
+            self.stream = 0;
+        }
+    }
 }
 
 impl NemoChonkModel {
@@ -295,6 +350,31 @@ impl NemoChonkModel {
         max_t: usize,
         gpu_mem_util: f64,
         local_budget_bytes: Option<u64>,
+    ) -> Result<Self, String> {
+        Self::new_with_dflash(
+            drv,
+            k,
+            stream,
+            w,
+            max_seq_len,
+            max_t,
+            gpu_mem_util,
+            local_budget_bytes,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_dflash(
+        drv: Arc<CudaDriver>,
+        k: Arc<AikoKernels>,
+        stream: CuStream,
+        w: LoadedWeights,
+        max_seq_len: usize,
+        max_t: usize,
+        gpu_mem_util: f64,
+        local_budget_bytes: Option<u64>,
+        dflash_dir: Option<&std::path::Path>,
     ) -> Result<Self, String> {
         let h = w.cfg.dim;
         let ns = w.cfg.residual.wide_residual.num_residuals;
@@ -326,6 +406,10 @@ impl NemoChonkModel {
         let side_stream = drv.create_stream()?;
         let moe_fork_ev = drv.create_event()?;
         let moe_join_ev = drv.create_event()?;
+        let gdp_dma_ev = drv.create_event()?;
+        let pf_meta_ev = drv.create_event()?;
+        let aux_copy_stream = drv.create_stream()?;
+        let aux_copy_ev = drv.create_event()?;
         let moe_overlap_enabled = std::env::var("AIKO_MOE_OVERLAP")
             .ok()
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
@@ -528,9 +612,26 @@ impl NemoChonkModel {
         let n_gdp = w.blocks.iter().filter(|b| b.gdp.is_some()).count();
         let pin_gdp_bytes = (n_gdp * (conv_stride + ssm_stride)).max(4096);
         let pin_gdp = drv.alloc_pinned(pin_gdp_bytes)?;
+        let pin_pf_meta_bytes = (max_t.max(64) * 5 * 4 + 1024).max(4096);
+        let pin_pf_meta = drv.alloc_pinned(pin_pf_meta_bytes)?;
         pin_in.as_mut_slice().fill(0);
         pin_bt.as_mut_slice().fill(0);
         drv.sync_stream(stream)?;
+
+        // Load optional DFlash-2 drafter BEFORE auto-sizing target KV pool so VRAM stays bounded.
+        let dflash = if let Some(df_dir) = dflash_dir {
+            let df_w = crate::dflash2::DFlash2Weights::load(df_dir, &drv, stream)?;
+            let df_max_ctx: usize = std::env::var("AIKO_DFLASH2_MAX_CTX")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(32_768)
+                .clamp(2048, 262_144);
+            let df_state =
+                crate::dflash2::DFlash2State::new(df_w, &drv, &k, df_max_ctx, 1, max_t.max(2048))?;
+            Some(df_state)
+        } else {
+            None
+        };
 
         // Auto-size GPU KV pool from actual free VRAM / MCDM local budget after weights + scratch.
         let (cu_free, cu_total) = drv.mem_get_info()?;
@@ -597,6 +698,13 @@ impl NemoChonkModel {
             side_stream,
             moe_fork_ev,
             moe_join_ev,
+            gdp_dma_ev,
+            gdp_dma_pending: false,
+            pf_meta_ev,
+            pf_meta_pending: false,
+            aux_copy_stream,
+            aux_copy_ev,
+            aux_copy_pending: false,
             moe_overlap_enabled,
             moe_t1_max_m,
             moe_decode_t1_max_m,
@@ -621,6 +729,7 @@ impl NemoChonkModel {
             pin_out,
             pin_filter,
             pin_gdp,
+            pin_pf_meta,
             pf_ids: Vec::with_capacity(max_t),
             pf_pos: Vec::with_capacity(max_t),
             pf_slots: Vec::with_capacity(max_t),
@@ -638,6 +747,8 @@ impl NemoChonkModel {
             cap_state: std::sync::Mutex::new(CaptureState::default()),
             cap_step_cfg: std::sync::Mutex::new(None),
             active_mm: None,
+            dflash,
+            dflash_verify_graphs: HashMap::new(),
         })
     }
 
@@ -667,9 +778,14 @@ impl NemoChonkModel {
         Ok(())
     }
 
-    /// Pure GPU-to-GPU copy of all GDP layers' conv + SSM state from `src_slot` -> `dst_slot`.
-    /// Zero host sync — used on the TTFT critical path before token 0 is emitted!
-    pub fn copy_gdp_slot_dtod(&self, src_slot: i32, dst_slot: i32) -> Result<(), String> {
+    /// Pure GPU-to-GPU copy of all GDP layers' conv + SSM state from `src_slot` -> `dst_slot`
+    /// on an explicit CUDA stream. Zero host sync!
+    pub fn copy_gdp_slot_dtod_on_stream(
+        &self,
+        src_slot: i32,
+        dst_slot: i32,
+        stream: CuStream,
+    ) -> Result<(), String> {
         let ss = src_slot as usize;
         let ds = dst_slot as usize;
         let conv_stride = self.w.cfg.gdp_qkv_dim() * 3 * 2;
@@ -679,7 +795,7 @@ impl NemoChonkModel {
                 c.ptr + (ds * conv_stride) as u64,
                 c.ptr + (ss * conv_stride) as u64,
                 conv_stride,
-                self.stream,
+                stream,
             )?;
         }
         for st in &self.kv.gdp_ssm {
@@ -687,14 +803,31 @@ impl NemoChonkModel {
                 st.ptr + (ds * ssm_stride) as u64,
                 st.ptr + (ss * ssm_stride) as u64,
                 ssm_stride,
-                self.stream,
+                stream,
             )?;
         }
         Ok(())
     }
 
+    /// Pure GPU-to-GPU copy of all GDP layers' conv + SSM state from `src_slot` -> `dst_slot`.
+    /// Zero host sync — used on the TTFT critical path before token 0 is emitted!
+    pub fn copy_gdp_slot_dtod(&self, src_slot: i32, dst_slot: i32) -> Result<(), String> {
+        self.copy_gdp_slot_dtod_on_stream(src_slot, dst_slot, self.stream)
+    }
+
+    /// Ensure any overlapped `aux_copy_stream` work (`target_hidden_save` / staged GDP snapshot)
+    /// has finished before reading staged outputs or starting MTP prefill.
+    pub fn wait_aux_copy(&mut self) -> Result<(), String> {
+        if self.aux_copy_pending {
+            self.drv.sync_stream(self.aux_copy_stream)?;
+            self.aux_copy_pending = false;
+        }
+        Ok(())
+    }
+
     /// Read staged `last_h_stage` BF16 row (`dim * 2` B) into an `Arc<Vec<u8>>` after token 0.
-    pub fn read_staged_last_h(&self) -> Result<Arc<Vec<u8>>, String> {
+    pub fn read_staged_last_h(&mut self) -> Result<Arc<Vec<u8>>, String> {
+        self.wait_aux_copy()?;
         let bytes = self.w.cfg.dim * 2;
         let mut out = vec![0u8; bytes];
         self.drv
@@ -710,6 +843,11 @@ impl NemoChonkModel {
         &mut self,
         slot: i32,
     ) -> Result<(Arc<Vec<u8>>, Arc<Vec<u8>>), String> {
+        self.wait_aux_copy()?;
+        if self.gdp_dma_pending {
+            self.gdp_dma_ev.spin_wait(SPIN_LIMIT_US)?;
+            self.gdp_dma_pending = false;
+        }
         let s = slot as usize;
         let conv_stride = self.w.cfg.gdp_qkv_dim() * 3 * 2;
         let ssm_stride = self.w.cfg.gdp.n_v_heads * self.w.cfg.gdp.v_head_dim * 128 * 4;
@@ -750,12 +888,18 @@ impl NemoChonkModel {
     }
 
     /// Restore a previously saved host-RAM GDP snapshot into GPU `slot` via pinned H2D DMA.
+    /// Zero hard `sync_stream`: prefill launches immediately in stream order after the H2D DMA,
+    /// and `gdp_dma_ev` protects `pin_gdp` before any subsequent host mutation of the staging buffer.
     pub fn restore_gdp_snapshot(
         &mut self,
         slot: i32,
         conv_bytes: &[u8],
         ssm_bytes: &[u8],
     ) -> Result<(), String> {
+        if self.gdp_dma_pending {
+            self.gdp_dma_ev.spin_wait(SPIN_LIMIT_US)?;
+            self.gdp_dma_pending = false;
+        }
         let s = slot as usize;
         let conv_stride = self.w.cfg.gdp_qkv_dim() * 3 * 2;
         let ssm_stride = self.w.cfg.gdp.n_v_heads * self.w.cfg.gdp.v_head_dim * 128 * 4;
@@ -791,8 +935,8 @@ impl NemoChonkModel {
                 self.stream,
             )?;
         }
-        // Ensure pinned H2D DMAs finish before `pin_gdp` can be reused.
-        self.drv.sync_stream(self.stream)?;
+        self.gdp_dma_ev.record(self.stream)?;
+        self.gdp_dma_pending = true;
         Ok(())
     }
 
@@ -2656,6 +2800,20 @@ impl NemoChonkModel {
                         })?;
                         std::mem::swap(&mut cur_streams, &mut alt_streams);
                         have_primed_read = true;
+                        if let Some(ref df) = self.dflash {
+                            if df.tap_active {
+                                if let Some(tap_idx) = df.should_tap_layer(lidx) {
+                                    df.capture_tap_row(
+                                        &self.k,
+                                        self.sc.norm_x.ptr,
+                                        m_i,
+                                        h,
+                                        tap_idx as i32,
+                                        self.stream,
+                                    )?;
+                                }
+                            }
+                        }
                         if do_cap && is_blk_end {
                             if let Ok(cfg_g) = self.cap_step_cfg.lock() {
                                 if let Some(ref ccfg) = *cfg_g {
@@ -2708,6 +2866,20 @@ impl NemoChonkModel {
                     })?;
                     std::mem::swap(&mut cur_streams, &mut alt_streams);
                     have_primed_read = true;
+                    if let Some(ref df) = self.dflash {
+                        if df.tap_active {
+                            if let Some(tap_idx) = df.should_tap_layer(lidx) {
+                                df.capture_tap_row(
+                                    &self.k,
+                                    self.sc.norm_x.ptr,
+                                    m_i,
+                                    h,
+                                    tap_idx as i32,
+                                    self.stream,
+                                )?;
+                            }
+                        }
+                    }
                     if do_cap && is_blk_end {
                         if let Ok(cfg_g) = self.cap_step_cfg.lock() {
                             if let Some(ref ccfg) = *cfg_g {
@@ -3206,6 +3378,7 @@ impl NemoChonkModel {
         min_p: f32,
         seed: i64,
     ) -> Result<(), String> {
+        self.wait_aux_copy()?;
         let Some(ref mtp_ref) = self.w.mtp else {
             return Ok(());
         };
@@ -3354,6 +3527,7 @@ impl NemoChonkModel {
         start_pos: usize,
         greedy: bool,
     ) -> Result<(), String> {
+        self.wait_aux_copy()?;
         let Some(ref mtp_ref) = self.w.mtp else {
             return Ok(());
         };
@@ -3592,6 +3766,7 @@ impl NemoChonkModel {
         use_block_verif: bool,
         out_emitted: &mut Vec<u32>,
     ) -> Result<usize, String> {
+        self.wait_aux_copy()?;
         let Some(ref mtp_ref) = self.w.mtp else {
             return Err("MTP not loaded".to_string());
         };
@@ -4004,42 +4179,72 @@ impl NemoChonkModel {
             }
             let qsl_bytes: [u8; 8] = unsafe { std::mem::transmute([0i32, c_len as i32]) };
             let has_init: [u8; 1] = [u8::from(offset > start_pos || has_init_first)];
-            self.upload_i32_slice(self.sc.ids_i32.ptr, &self.pf_ids)?;
-            self.upload_i32_slice(self.sc.pos_i32.ptr, &self.pf_pos)?;
-            self.upload_i32_slice(self.sc.idx_row_ends.ptr, &self.pf_row_ends)?;
-            self.drv
-                .htod(self.sc.qsl_i32.ptr, &qsl_bytes, self.stream)?;
-            self.drv
-                .htod(self.sc.state_idx_i32.ptr, &sidx_bytes, self.stream)?;
-            self.drv
-                .htod(self.sc.has_init_u8.ptr, &has_init, self.stream)?;
+            self.upload_pf_solo_meta_pinned(&qsl_bytes, &sidx_bytes, &has_init)?;
             self.begin_capture_step(chunk_toks);
             let res = self.enqueue_forward_body(c_len, offset, 0, is_last, false);
             self.end_capture_step();
             res?;
-            if save_with_cached_h {
-                self.drv.dtod(
-                    self.sc.target_hidden_save.ptr + (hidden_cursor * h * 2) as u64,
-                    self.sc.norm_x.ptr,
-                    c_len * h * 2,
-                    self.stream,
-                )?;
-                hidden_cursor += c_len;
-            } else if is_last {
-                self.drv.dtod(
-                    self.sc.target_hidden_save.ptr,
-                    self.sc.norm_x.ptr,
-                    c_len * h * 2,
-                    self.stream,
-                )?;
-            }
-            if do_save {
-                if let Some(st_slot) = stage_gdp_slot {
-                    let last_row_ptr = self.sc.norm_x.ptr + ((c_len - 1) as u64) * (h as u64) * 2;
-                    self.drv
-                        .dtod(self.sc.last_h_stage.ptr, last_row_ptr, h * 2, self.stream)?;
-                    self.copy_gdp_slot_dtod(0, st_slot)?;
-                    staged_save_tokens = Some(offset + c_len);
+            if is_last && (save_with_cached_h || do_save) {
+                // Fork `target_hidden_save` + staged GDP snapshot onto `aux_copy_stream`
+                // so they overlap 100% with `sample_filter_f32` + token-0 readback!
+                self.aux_copy_ev.record(self.stream)?;
+                self.drv
+                    .stream_wait_event(self.aux_copy_stream, &self.aux_copy_ev)?;
+                if save_with_cached_h {
+                    self.drv.dtod(
+                        self.sc.target_hidden_save.ptr + (hidden_cursor * h * 2) as u64,
+                        self.sc.norm_x.ptr,
+                        c_len * h * 2,
+                        self.aux_copy_stream,
+                    )?;
+                    hidden_cursor += c_len;
+                } else {
+                    self.drv.dtod(
+                        self.sc.target_hidden_save.ptr,
+                        self.sc.norm_x.ptr,
+                        c_len * h * 2,
+                        self.aux_copy_stream,
+                    )?;
+                }
+                if do_save {
+                    if let Some(st_slot) = stage_gdp_slot {
+                        let last_row_ptr = self.sc.norm_x.ptr + ((c_len - 1) as u64) * (h as u64) * 2;
+                        self.drv.dtod(
+                            self.sc.last_h_stage.ptr,
+                            last_row_ptr,
+                            h * 2,
+                            self.aux_copy_stream,
+                        )?;
+                        self.copy_gdp_slot_dtod_on_stream(0, st_slot, self.aux_copy_stream)?;
+                        staged_save_tokens = Some(offset + c_len);
+                    }
+                }
+                self.aux_copy_pending = true;
+            } else {
+                if save_with_cached_h {
+                    self.drv.dtod(
+                        self.sc.target_hidden_save.ptr + (hidden_cursor * h * 2) as u64,
+                        self.sc.norm_x.ptr,
+                        c_len * h * 2,
+                        self.stream,
+                    )?;
+                    hidden_cursor += c_len;
+                } else if is_last {
+                    self.drv.dtod(
+                        self.sc.target_hidden_save.ptr,
+                        self.sc.norm_x.ptr,
+                        c_len * h * 2,
+                        self.stream,
+                    )?;
+                }
+                if do_save {
+                    if let Some(st_slot) = stage_gdp_slot {
+                        let last_row_ptr = self.sc.norm_x.ptr + ((c_len - 1) as u64) * (h as u64) * 2;
+                        self.drv
+                            .dtod(self.sc.last_h_stage.ptr, last_row_ptr, h * 2, self.stream)?;
+                        self.copy_gdp_slot_dtod(0, st_slot)?;
+                        staged_save_tokens = Some(offset + c_len);
+                    }
                 }
             }
             offset += c_len;
@@ -4233,6 +4438,7 @@ impl NemoChonkModel {
         inv_temp: f32,
         min_p_logit_cutoff: f32,
     ) -> Result<Option<AikoSampleFilterOut>, String> {
+        self.wait_aux_copy()?;
         let Some(ref mtp_ref) = self.w.mtp else {
             return Ok(None);
         };
@@ -4426,6 +4632,7 @@ impl NemoChonkModel {
         inv_temp: f32,
         min_p_logit_cutoff: f32,
     ) -> Result<Option<AikoSampleFilterOut>, String> {
+        self.wait_aux_copy()?;
         let Some(ref mtp_ref) = self.w.mtp else {
             return Ok(None);
         };
@@ -5522,6 +5729,20 @@ impl NemoChonkModel {
                         })?;
                         std::mem::swap(&mut cur_streams, &mut alt_streams);
                         have_primed_read = true;
+                        if let Some(ref df) = self.dflash {
+                            if df.tap_active {
+                                if let Some(tap_idx) = df.should_tap_layer(blk.spec.logical_block_idx) {
+                                    df.capture_tap_row(
+                                        &self.k,
+                                        self.sc.norm_x.ptr,
+                                        m_i,
+                                        h,
+                                        tap_idx as i32,
+                                        self.stream,
+                                    )?;
+                                }
+                            }
+                        }
                         continue;
                     }
                 } else {
@@ -5549,6 +5770,20 @@ impl NemoChonkModel {
                     })?;
                     std::mem::swap(&mut cur_streams, &mut alt_streams);
                     have_primed_read = true;
+                    if let Some(ref df) = self.dflash {
+                        if df.tap_active {
+                            if let Some(tap_idx) = df.should_tap_layer(blk.spec.logical_block_idx) {
+                                df.capture_tap_row(
+                                    &self.k,
+                                    self.sc.norm_x.ptr,
+                                    m_i,
+                                    h,
+                                    tap_idx as i32,
+                                    self.stream,
+                                )?;
+                            }
+                        }
+                    }
                     continue;
                 }
             }
@@ -5923,6 +6158,198 @@ impl NemoChonkModel {
         self.drv.htod(dst, bytes, self.stream)
     }
 
+    /// Stage `pf_ids`, `pf_pos`, `pf_row_ends`, `qsl`, `state_idx`, and `has_init` into disjoint
+    /// pinned host memory (`pin_pf_meta`) so Windows WDDM executes async pinned DMAs with zero
+    /// pageable bounce-buffer stalls and zero heap allocations.
+    fn upload_pf_solo_meta_pinned(
+        &mut self,
+        qsl_bytes: &[u8; 8],
+        sidx_bytes: &[u8; 4],
+        has_init: &[u8; 1],
+    ) -> Result<(), String> {
+        let stride_bytes = self.sc.max_t * 4;
+        let off_ids = 0usize;
+        let off_pos = stride_bytes;
+        let off_re = stride_bytes * 2;
+        let off_qsl = stride_bytes * 5;
+        let off_sidx = off_qsl + 16;
+        let off_hi = off_sidx + 16;
+        let n_ids = self.pf_ids.len() * 4;
+        let n_pos = self.pf_pos.len() * 4;
+        let n_re = self.pf_row_ends.len() * 4;
+        if off_hi + 16 <= self.pin_pf_meta.bytes
+            && n_ids <= stride_bytes
+            && n_pos <= stride_bytes
+            && n_re <= stride_bytes
+        {
+            if self.pf_meta_pending {
+                self.pf_meta_ev.spin_wait(SPIN_LIMIT_US)?;
+                self.pf_meta_pending = false;
+            }
+            {
+                let pin = self.pin_pf_meta.as_mut_slice();
+                let ids_b = unsafe {
+                    std::slice::from_raw_parts(self.pf_ids.as_ptr().cast::<u8>(), n_ids)
+                };
+                let pos_b = unsafe {
+                    std::slice::from_raw_parts(self.pf_pos.as_ptr().cast::<u8>(), n_pos)
+                };
+                let re_b = unsafe {
+                    std::slice::from_raw_parts(self.pf_row_ends.as_ptr().cast::<u8>(), n_re)
+                };
+                pin[off_ids..off_ids + n_ids].copy_from_slice(ids_b);
+                pin[off_pos..off_pos + n_pos].copy_from_slice(pos_b);
+                pin[off_re..off_re + n_re].copy_from_slice(re_b);
+                pin[off_qsl..off_qsl + 8].copy_from_slice(qsl_bytes);
+                pin[off_sidx..off_sidx + 4].copy_from_slice(sidx_bytes);
+                pin[off_hi] = has_init[0];
+            }
+            let pin = self.pin_pf_meta.as_slice();
+            self.drv
+                .htod(self.sc.ids_i32.ptr, &pin[off_ids..off_ids + n_ids], self.stream)?;
+            self.drv
+                .htod(self.sc.pos_i32.ptr, &pin[off_pos..off_pos + n_pos], self.stream)?;
+            self.drv.htod(
+                self.sc.idx_row_ends.ptr,
+                &pin[off_re..off_re + n_re],
+                self.stream,
+            )?;
+            self.drv
+                .htod(self.sc.qsl_i32.ptr, &pin[off_qsl..off_qsl + 8], self.stream)?;
+            self.drv.htod(
+                self.sc.state_idx_i32.ptr,
+                &pin[off_sidx..off_sidx + 4],
+                self.stream,
+            )?;
+            self.drv
+                .htod(self.sc.has_init_u8.ptr, &pin[off_hi..off_hi + 1], self.stream)?;
+            self.pf_meta_ev.record(self.stream)?;
+            self.pf_meta_pending = true;
+            return Ok(());
+        }
+        self.upload_i32_slice(self.sc.ids_i32.ptr, &self.pf_ids)?;
+        self.upload_i32_slice(self.sc.pos_i32.ptr, &self.pf_pos)?;
+        self.upload_i32_slice(self.sc.idx_row_ends.ptr, &self.pf_row_ends)?;
+        self.drv.htod(self.sc.qsl_i32.ptr, qsl_bytes, self.stream)?;
+        self.drv
+            .htod(self.sc.state_idx_i32.ptr, sidx_bytes, self.stream)?;
+        self.drv
+            .htod(self.sc.has_init_u8.ptr, has_init, self.stream)
+    }
+
+    /// Stage all 5 paged prefill token arrays + scalar descriptors into disjoint pinned host memory
+    /// so every prefill chunk submits async pinned DMAs with zero WDDM bounce-buffer stalls.
+    fn upload_pf_paged_meta_pinned(
+        &mut self,
+        qsl: &[i32],
+        prev_slots: &[i32],
+        has_init: &[u8],
+        last_idx: Option<&[i32]>,
+    ) -> Result<(), String> {
+        let stride_bytes = self.sc.max_t * 4;
+        let off_ids = 0usize;
+        let off_pos = stride_bytes;
+        let off_slots = stride_bytes * 2;
+        let off_tseq = stride_bytes * 3;
+        let off_re = stride_bytes * 4;
+        let off_qsl = stride_bytes * 5;
+        let off_prev = off_qsl + (MAX_BATCH_SEQS + 1) * 4;
+        let off_hi = off_prev + MAX_BATCH_SEQS * 4;
+        let off_last = (off_hi + MAX_BATCH_SEQS + 15) & !15;
+        let n_ids = self.pf_ids.len() * 4;
+        let n_qsl = qsl.len() * 4;
+        let n_prev = prev_slots.len() * 4;
+        let n_hi = has_init.len();
+        let n_last = last_idx.map(|s| s.len() * 4).unwrap_or(0);
+        if n_ids <= stride_bytes && off_last + n_last <= self.pin_pf_meta.bytes {
+            if self.pf_meta_pending {
+                self.pf_meta_ev.spin_wait(SPIN_LIMIT_US)?;
+                self.pf_meta_pending = false;
+            }
+            {
+                let pin = self.pin_pf_meta.as_mut_slice();
+                let copy_i32 = |pin: &mut [u8], off: usize, src: &[i32]| {
+                    let nb = src.len() * 4;
+                    if nb > 0 {
+                        let b = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), nb) };
+                        pin[off..off + nb].copy_from_slice(b);
+                    }
+                };
+                copy_i32(pin, off_ids, &self.pf_ids);
+                copy_i32(pin, off_pos, &self.pf_pos);
+                copy_i32(pin, off_slots, &self.pf_slots);
+                copy_i32(pin, off_tseq, &self.pf_tok_seq);
+                copy_i32(pin, off_re, &self.pf_row_ends);
+                copy_i32(pin, off_qsl, qsl);
+                copy_i32(pin, off_prev, prev_slots);
+                if n_hi > 0 {
+                    pin[off_hi..off_hi + n_hi].copy_from_slice(has_init);
+                }
+                if let Some(li) = last_idx {
+                    copy_i32(pin, off_last, li);
+                }
+            }
+            let pin = self.pin_pf_meta.as_slice();
+            self.drv
+                .htod(self.sc.ids_i32.ptr, &pin[off_ids..off_ids + n_ids], self.stream)?;
+            self.drv
+                .htod(self.sc.pos_i32.ptr, &pin[off_pos..off_pos + n_ids], self.stream)?;
+            self.drv.htod(
+                self.sc.batch_slots_i32.ptr,
+                &pin[off_slots..off_slots + n_ids],
+                self.stream,
+            )?;
+            self.drv.htod(
+                self.sc.batch_tok_seq_i32.ptr,
+                &pin[off_tseq..off_tseq + n_ids],
+                self.stream,
+            )?;
+            self.drv.htod(
+                self.sc.idx_row_ends.ptr,
+                &pin[off_re..off_re + n_ids],
+                self.stream,
+            )?;
+            self.drv.htod(
+                self.sc.batch_qsl_i32.ptr,
+                &pin[off_qsl..off_qsl + n_qsl],
+                self.stream,
+            )?;
+            self.drv.htod(
+                self.sc.batch_prev_slot_i32.ptr,
+                &pin[off_prev..off_prev + n_prev],
+                self.stream,
+            )?;
+            self.drv.htod(
+                self.sc.batch_has_init_u8.ptr,
+                &pin[off_hi..off_hi + n_hi],
+                self.stream,
+            )?;
+            if n_last > 0 {
+                self.drv.htod(
+                    self.sc.batch_gather_idx_i32.ptr,
+                    &pin[off_last..off_last + n_last],
+                    self.stream,
+                )?;
+            }
+            self.pf_meta_ev.record(self.stream)?;
+            self.pf_meta_pending = true;
+            return Ok(());
+        }
+        self.upload_i32_slice(self.sc.ids_i32.ptr, &self.pf_ids)?;
+        self.upload_i32_slice(self.sc.pos_i32.ptr, &self.pf_pos)?;
+        self.upload_i32_slice(self.sc.batch_slots_i32.ptr, &self.pf_slots)?;
+        self.upload_i32_slice(self.sc.batch_tok_seq_i32.ptr, &self.pf_tok_seq)?;
+        self.upload_i32_slice(self.sc.idx_row_ends.ptr, &self.pf_row_ends)?;
+        self.upload_i32_slice(self.sc.batch_qsl_i32.ptr, qsl)?;
+        self.upload_i32_slice(self.sc.batch_prev_slot_i32.ptr, prev_slots)?;
+        self.drv
+            .htod(self.sc.batch_has_init_u8.ptr, has_init, self.stream)?;
+        if let Some(li) = last_idx {
+            self.upload_i32_slice(self.sc.batch_gather_idx_i32.ptr, li)?;
+        }
+        Ok(())
+    }
+
     /// Prefill one or more prompts into paged KV/indexer blocks + GDP slots, returning
     /// each prompt's compact filtered logits (for exact host sampling), its hidden offset inside
     /// `target_hidden_save`, and optional staged GPU GDP snapshot token boundary when `run_mtp` is true.
@@ -5987,17 +6414,11 @@ impl NemoChonkModel {
                     self.pf_tok_seq.push(0i32);
                     self.pf_row_ends.push((p + 1) as i32);
                 }
-                self.upload_i32_slice(self.sc.ids_i32.ptr, &self.pf_ids)?;
-                self.upload_i32_slice(self.sc.pos_i32.ptr, &self.pf_pos)?;
-                self.upload_i32_slice(self.sc.batch_slots_i32.ptr, &self.pf_slots)?;
-                self.upload_i32_slice(self.sc.batch_tok_seq_i32.ptr, &self.pf_tok_seq)?;
-                self.upload_i32_slice(self.sc.idx_row_ends.ptr, &self.pf_row_ends)?;
-                self.upload_i32_slice(self.sc.batch_qsl_i32.ptr, &[0i32, c_len as i32])?;
-                self.upload_i32_slice(self.sc.batch_prev_slot_i32.ptr, &[r.gdp_slot])?;
-                self.drv.htod(
-                    self.sc.batch_has_init_u8.ptr,
+                self.upload_pf_paged_meta_pinned(
+                    &[0i32, c_len as i32],
+                    &[r.gdp_slot],
                     &[u8::from(offset > r.start_pos || r.has_init_first)],
-                    self.stream,
+                    None,
                 )?;
                 self.enqueue_forward_body_paged(
                     c_len,
@@ -6098,16 +6519,7 @@ impl NemoChonkModel {
                 prev_slots.push(r.gdp_slot);
                 has_init.push(u8::from(r.has_init_first));
             }
-            self.upload_i32_slice(self.sc.ids_i32.ptr, &self.pf_ids)?;
-            self.upload_i32_slice(self.sc.pos_i32.ptr, &self.pf_pos)?;
-            self.upload_i32_slice(self.sc.batch_slots_i32.ptr, &self.pf_slots)?;
-            self.upload_i32_slice(self.sc.batch_tok_seq_i32.ptr, &self.pf_tok_seq)?;
-            self.upload_i32_slice(self.sc.idx_row_ends.ptr, &self.pf_row_ends)?;
-            self.upload_i32_slice(self.sc.batch_qsl_i32.ptr, &qsl)?;
-            self.upload_i32_slice(self.sc.batch_prev_slot_i32.ptr, &prev_slots)?;
-            self.drv
-                .htod(self.sc.batch_has_init_u8.ptr, &has_init, self.stream)?;
-            self.upload_i32_slice(self.sc.batch_gather_idx_i32.ptr, &last_idx)?;
+            self.upload_pf_paged_meta_pinned(&qsl, &prev_slots, &has_init, Some(&last_idx))?;
 
             self.enqueue_forward_body_paged(
                 total_toks,
@@ -6224,6 +6636,7 @@ impl NemoChonkModel {
         reqs: &[PagedMtpPrefillReq<'_>],
         base_req_state: usize,
     ) -> Result<Vec<u32>, String> {
+        self.wait_aux_copy()?;
         let Some(ref mtp_ref) = self.w.mtp else {
             return Err("MTP not loaded".to_string());
         };
@@ -6505,7 +6918,26 @@ impl NemoChonkModel {
         for s in batch.seqs {
             max_seq_kv = max_seq_kv.max(s.target_pos + stride);
         }
-        let can_graph = use_screened && max_seq_kv <= self.w.cfg.dsa.topk && !self.graph_disabled;
+        let idx_topk = self.w.cfg.dsa.topk;
+        let ctx_bucket: u8 = if max_seq_kv <= idx_topk {
+            0
+        } else if max_seq_kv <= 8192 {
+            1
+        } else if max_seq_kv <= 32768 {
+            2
+        } else if max_seq_kv <= 131072 {
+            3
+        } else {
+            4
+        };
+        let graph_seq_kv = match ctx_bucket {
+            0 => max_seq_kv,
+            1 => 8192,
+            2 => 32768,
+            3 => 131072,
+            _ => self.kv.max_seq_len.max(max_seq_kv),
+        };
+        let can_graph = use_screened && !self.graph_disabled && ctx_bucket <= 3;
         let b_pad = if can_graph {
             batch_bucket(b_cnt, stride)
         } else {
@@ -6718,7 +7150,14 @@ impl NemoChonkModel {
                 }
             }
             this.enqueue_forward_body_paged(
-                m_pad, b_pad, stride, false, max_seq_kv, 0, bm_ptrs, None,
+                m_pad,
+                b_pad,
+                stride,
+                false,
+                if can_graph { graph_seq_kv } else { max_seq_kv },
+                0,
+                bm_ptrs,
+                None,
             )?;
             if k >= 1 {
                 this.drv.dtod(
@@ -6860,9 +7299,9 @@ impl NemoChonkModel {
         };
         let mut launched_graph = false;
         if can_graph {
-            let key = (b_pad, k, all_greedy, use_block_verif, long_ctx);
+            let key = (b_pad, k, all_greedy, use_block_verif, long_ctx, ctx_bucket);
             if !self.batch_decode_graphs.contains_key(&key)
-                && self.batch_decode_graphs.len() < 128
+                && self.batch_decode_graphs.len() < 192
                 && self.drv.begin_capture(self.stream).is_ok()
             {
                 unsafe {
@@ -6875,7 +7314,7 @@ impl NemoChonkModel {
                 let end_res = self.drv.end_capture_instantiate(self.stream);
                 match (body_res, end_res) {
                     (Ok(()), Ok(exec)) => {
-                        eprintln!("[aiko-infer] Captured BATCHED CUDA graph (B_pad={b_pad}, k={k}, M={m_pad}, greedy={all_greedy}, long_ctx={long_ctx})");
+                        eprintln!("[aiko-infer] Captured BATCHED CUDA graph (B_pad={b_pad}, k={k}, M={m_pad}, greedy={all_greedy}, long_ctx={long_ctx}, ctx_b={ctx_bucket})");
                         self.batch_decode_graphs.insert(key, exec);
                     }
                     (e1, e2) => {
@@ -7017,6 +7456,7 @@ impl NemoChonkModel {
         const OFF_LAST_IDX: usize = PIN_OFF + BM_OFF_LAST_IDX as usize;
         const META_DMA_BYTES: usize = BM_OFF_LAST_IDX as usize + 256; // 3,664 B
 
+        self.wait_aux_copy()?;
         let Some(ref mtp_ref) = self.w.mtp else {
             return Err("MTP not loaded".to_string());
         };
@@ -7242,6 +7682,363 @@ impl NemoChonkModel {
             enqueue_upd(self)?;
         }
         Ok(())
+    }
+
+    /// Linear BS=1 prefill capturing exact 5-layer `block_readout` taps per chunk and
+    /// immediately ingesting them into DFlash-2 context KV caches (`slot == pos`).
+    pub fn forward_prefill_for_dflash2(
+        &mut self,
+        tokens: &[u32],
+        inv_temp: f32,
+        min_p_logit_cutoff: f32,
+    ) -> Result<Option<AikoSampleFilterOut>, String> {
+        let m = tokens.len();
+        if m == 0 || m > self.kv.max_seq_len {
+            return Err(format!(
+                "invalid DFlash-2 prefill length {m} (max_seq_len={})",
+                self.kv.max_seq_len
+            ));
+        }
+        let df_max = self
+            .dflash
+            .as_ref()
+            .ok_or_else(|| "DFlash-2 drafter is not loaded".to_string())?
+            .total_kv_slots;
+        if m > df_max {
+            return Err(format!(
+                "DFlash-2 prefill {m} exceeds df_max_ctx={df_max}"
+            ));
+        }
+        let vocab = self.w.cfg.vocab_size as i32;
+        let chunk_cap = self.sc.max_t;
+        let mut offset = 0usize;
+        let sidx_bytes: [u8; 4] = 0i32.to_le_bytes();
+
+        while offset < m {
+            let c_len = (m - offset).min(chunk_cap);
+            let is_last = offset + c_len == m;
+            let chunk_toks = &tokens[offset..offset + c_len];
+            self.pf_ids.clear();
+            self.pf_pos.clear();
+            self.pf_row_ends.clear();
+            for (i, &t) in chunk_toks.iter().enumerate() {
+                self.pf_ids.push(t as i32);
+                self.pf_pos.push((offset + i) as i32);
+                self.pf_row_ends.push((offset + i + 1) as i32);
+            }
+            let qsl_bytes: [u8; 8] = unsafe { std::mem::transmute([0i32, c_len as i32]) };
+            let has_init: [u8; 1] = [u8::from(offset > 0)];
+            self.upload_pf_solo_meta_pinned(&qsl_bytes, &sidx_bytes, &has_init)?;
+            if let Some(ref mut df) = self.dflash {
+                df.tap_active = true;
+                df.tap_row_offset = 0;
+            }
+            let res = self.enqueue_forward_body(c_len, offset, 0, is_last, false);
+            if let Some(ref mut df) = self.dflash {
+                df.tap_active = false;
+            }
+            res?;
+            if let Some(ref df) = self.dflash {
+                df.ingest_context(
+                    &self.k,
+                    self.sc.lt_ws.ptr,
+                    self.sc.lt_ws.bytes as u64,
+                    c_len,
+                    self.sc.pos_i32.ptr,
+                    self.sc.pos_i32.ptr,
+                    self.stream,
+                )?;
+            }
+            offset += c_len;
+        }
+        self.k.check("df2_pf_sample_filter_f32", unsafe {
+            (self.k.sample_filter_f32)(
+                self.sc.filter_out_dev.ptr,
+                self.sc.filter_ws_max.ptr,
+                self.sc.filter_ws_idx.ptr,
+                self.sc.lm_logits_f32.ptr,
+                vocab,
+                inv_temp,
+                min_p_logit_cutoff,
+                self.stream,
+            )
+        })?;
+        self.read_filtered_batch(1)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "missing filtered output after DFlash-2 prefill".to_string())
+    }
+
+    /// Run one BS=1 DFlash-2 parallel block draft + exact target verify step (`M = 1 + K`).
+    /// Returns `num_accepted` (`0..=K`) and populates `out_emitted` (`num_accepted + 1` tokens).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_dflash2_draft_and_verify_bs1(
+        &mut self,
+        anchor_tok: u32,
+        target_pos: usize,
+        prev_commit_slot: i32,
+        dst_slots: &[i32],
+        block_table: &[i32],
+        temp: f32,
+        min_p: f32,
+        seed: u64,
+        out_emitted: &mut Vec<u32>,
+    ) -> Result<usize, String> {
+        let out_w_ptr = self
+            .w
+            .output_weight
+            .as_ref()
+            .ok_or_else(|| "DFlash-2 requires raw BF16 output_weight".to_string())?
+            .ptr;
+        let mut df = self
+            .dflash
+            .take()
+            .ok_or_else(|| "DFlash-2 drafter is not loaded".to_string())?;
+        let blk = df.block_size();
+        let k_steps = df.num_spec_tokens();
+        let m = blk; // 1 + K
+        let df_total = df.total_kv_slots;
+        if target_pos + m > df_total || target_pos + m > self.kv.max_seq_len {
+            self.dflash = Some(df);
+            return Err(format!(
+                "DFlash-2 context overflow: pos={target_pos} + m={m} > df={df_total}"
+            ));
+        }
+        if dst_slots.len() < m {
+            self.dflash = Some(df);
+            return Err(format!(
+                "DFlash-2 need {m} GDP slots, got {}",
+                dst_slots.len()
+            ));
+        }
+
+        // 1. Upload linear/paged block table & DFlash-2 query metadata.
+        let bt_refs: [&[i32]; 1] = [block_table];
+        self.upload_block_tables(&bt_refs)?;
+        let mask_id = df.mask_token_id() as i32;
+        let mut q_ids = Vec::with_capacity(blk);
+        let mut q_pos = Vec::with_capacity(blk);
+        let mut q_slots = Vec::with_capacity(blk);
+        let mut q_tok_seq = Vec::with_capacity(blk);
+        let mut sample_pos = Vec::with_capacity(k_steps);
+        for i in 0..blk {
+            let p = (target_pos + i) as i32;
+            q_ids.push(if i == 0 { anchor_tok as i32 } else { mask_id });
+            q_pos.push(p);
+            q_slots.push(p); // linear BS=1: slot == pos inside DFlash-2 KV cache
+            q_tok_seq.push(0i32);
+            if i >= 1 {
+                sample_pos.push(p);
+            }
+        }
+        let ctx_lens = [target_pos as i32];
+        let anchors = [anchor_tok as i32];
+        let temps = [if temp <= 0.0 { 0.0_f32 } else { temp }];
+        let seeds = [seed];
+        let draft_res = (|| -> Result<(), String> {
+            self.drv.htod(df.q_ids_dev.ptr, as_bytes(&q_ids), self.stream)?;
+            self.drv.htod(df.q_pos_dev.ptr, as_bytes(&q_pos), self.stream)?;
+            self.drv.htod(df.q_slots_dev.ptr, as_bytes(&q_slots), self.stream)?;
+            self.drv.htod(df.q_tok_seq_dev.ptr, as_bytes(&q_tok_seq), self.stream)?;
+            self.drv.htod(df.ctx_lens_dev.ptr, as_bytes(&ctx_lens), self.stream)?;
+            self.drv.htod(df.anchors_dev.ptr, as_bytes(&anchors), self.stream)?;
+            self.drv.htod(df.sample_pos_dev.ptr, as_bytes(&sample_pos), self.stream)?;
+            self.drv.htod(df.temps_dev.ptr, as_bytes(&temps), self.stream)?;
+            self.drv.htod(df.seeds_dev.ptr, as_bytes(&seeds), self.stream)?;
+            df.draft_block_bs1_graphed(
+                &self.drv,
+                &self.k,
+                self.w.tok_embeddings.ptr,
+                out_w_ptr,
+                self.sc.lt_ws.ptr,
+                self.sc.lt_ws.bytes as u64,
+                self.sc.batch_block_tables_i32.ptr,
+                MAX_BLOCKS_PER_SEQ as i32,
+                target_pos,
+                self.stream,
+            )
+        })();
+        if let Err(e) = draft_res {
+            self.dflash = Some(df);
+            return Err(e);
+        }
+
+        // 2. Stage target verify batch_meta_dev (M = 1 + K) directly on GPU with ZERO host sync!
+        let bmeta = self.sc.batch_meta_dev.ptr;
+        let anchor_b = (anchor_tok as i32).to_le_bytes();
+        let mut t_slots = Vec::with_capacity(m);
+        let mut row_ends = Vec::with_capacity(m);
+        for i in 0..m {
+            let p = target_pos + i;
+            t_slots.push((block_table[p >> 6] << 6) | ((p & 63) as i32));
+            row_ends.push((p + 1) as i32);
+        }
+        let qsl = [0i32, m as i32];
+        let prev_sl = [prev_commit_slot];
+        let has_init = [u8::from(target_pos > 0)];
+        self.drv.htod(bmeta + BM_OFF_IDS, &anchor_b, self.stream)?;
+        self.drv.dtod(
+            bmeta + BM_OFF_IDS + 4,
+            df.draft_tokens_dev.ptr,
+            k_steps * 4,
+            self.stream,
+        )?;
+        self.drv.htod(bmeta + BM_OFF_POS, as_bytes(&q_pos), self.stream)?;
+        self.drv.htod(bmeta + BM_OFF_SLOTS, as_bytes(&t_slots), self.stream)?;
+        self.drv.htod(bmeta + BM_OFF_TOK_SEQ, as_bytes(&q_tok_seq), self.stream)?;
+        self.drv.htod(bmeta + BM_OFF_ROW_ENDS, as_bytes(&row_ends), self.stream)?;
+        self.drv.htod(bmeta + BM_OFF_QSL, as_bytes(&qsl), self.stream)?;
+        self.drv.htod(bmeta + BM_OFF_PREV_SLOTS, as_bytes(&prev_sl), self.stream)?;
+        self.drv.htod(bmeta + BM_OFF_DST_SLOTS, as_bytes(&dst_slots[..m]), self.stream)?;
+        self.drv.htod(bmeta + BM_OFF_HAS_INIT, &has_init, self.stream)?;
+
+        // 3. Target verify forward + LM head (CUDA-graph-cached per ctx_bucket!).
+        let h = self.w.cfg.dim as i32;
+        let vocab = self.w.cfg.vocab_size as i32;
+        let use_ver_graph = !self.graph_disabled
+            && std::env::var("AIKO_DFLASH2_GRAPH")
+                .ok()
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+        let max_seq_kv = target_pos + m;
+        let idx_topk = self.w.cfg.dsa.topk;
+        let ctx_bucket: u8 = if max_seq_kv <= idx_topk {
+            0
+        } else if max_seq_kv <= 8192 {
+            1
+        } else if max_seq_kv <= 32768 {
+            2
+        } else if max_seq_kv <= 131072 {
+            3
+        } else {
+            4
+        };
+        let graph_seq_kv = match ctx_bucket {
+            0 => max_seq_kv,
+            1 => 8192,
+            2 => 32768,
+            3 => 131072,
+            _ => max_seq_kv,
+        };
+        let meta_ptrs = BatchMetaPtrs {
+            ids: bmeta + BM_OFF_IDS,
+            pos: bmeta + BM_OFF_POS,
+            slots: bmeta + BM_OFF_SLOTS,
+            tok_seq: bmeta + BM_OFF_TOK_SEQ,
+            row_ends: bmeta + BM_OFF_ROW_ENDS,
+            qsl: bmeta + BM_OFF_QSL,
+            prev_slot: bmeta + BM_OFF_PREV_SLOTS,
+            dst_slots: bmeta + BM_OFF_DST_SLOTS,
+            has_init: bmeta + BM_OFF_HAS_INIT,
+        };
+        self.dflash = Some(df);
+        if use_ver_graph && ctx_bucket <= 3 {
+            if let Some(g) = self.dflash_verify_graphs.get(&ctx_bucket) {
+                g.launch(self.stream)?;
+            } else {
+                // Warmup once eagerly so cuBLASLt heuristics are cached before capture.
+                if let Some(ref mut d) = self.dflash {
+                    d.tap_active = true;
+                    d.tap_row_offset = 0;
+                }
+                let warm_res = self.enqueue_forward_body_paged(
+                    m,
+                    1,
+                    m,
+                    false,
+                    graph_seq_kv,
+                    self.sc.batch_block_tables_i32.ptr,
+                    meta_ptrs,
+                    None,
+                );
+                if let Some(ref mut d) = self.dflash {
+                    d.tap_active = false;
+                }
+                warm_res?;
+                self.lm_head_batched(self.sc.norm_x.ptr, m as i32, vocab, h)?;
+                self.drv.sync_stream(self.stream)?;
+
+                if let Some(ref mut d) = self.dflash {
+                    d.tap_active = true;
+                    d.tap_row_offset = 0;
+                }
+                self.drv.begin_capture(self.stream)?;
+                let cap_body = self.enqueue_forward_body_paged(
+                    m,
+                    1,
+                    m,
+                    false,
+                    graph_seq_kv,
+                    self.sc.batch_block_tables_i32.ptr,
+                    meta_ptrs,
+                    None,
+                );
+                let cap_lm = if cap_body.is_ok() {
+                    self.lm_head_batched(self.sc.norm_x.ptr, m as i32, vocab, h)
+                } else {
+                    Ok(())
+                };
+                if let Some(ref mut d) = self.dflash {
+                    d.tap_active = false;
+                }
+                let g = self.drv.end_capture_instantiate(self.stream)?;
+                cap_body?;
+                cap_lm?;
+                g.launch(self.stream)?;
+                self.dflash_verify_graphs.insert(ctx_bucket, g);
+                eprintln!(
+                    "[aiko-infer][DFlash-2] Captured target verify CUDA graph (M={m}, ctx_bucket={ctx_bucket}, graph_seq_kv={graph_seq_kv})"
+                );
+            }
+        } else {
+            if let Some(ref mut d) = self.dflash {
+                d.tap_active = true;
+                d.tap_row_offset = 0;
+            }
+            let ver_res = self.enqueue_forward_body_paged(
+                m,
+                1,
+                m,
+                false,
+                max_seq_kv,
+                self.sc.batch_block_tables_i32.ptr,
+                meta_ptrs,
+                None,
+            );
+            if let Some(ref mut d) = self.dflash {
+                d.tap_active = false;
+            }
+            ver_res?;
+            self.lm_head_batched(self.sc.norm_x.ptr, m as i32, vocab, h)?;
+        }
+
+        // 4. Exact lossless DFlash-2 block rejection sampling over target logits [M, V].
+        let df_ref = self.dflash.as_ref().unwrap();
+        let n_acc = df_ref.verify_block_sample_f32_sync(
+            &self.drv,
+            &self.k,
+            self.sc.lm_logits_f32.ptr,
+            k_steps,
+            if temp <= 0.0 { 0.0 } else { temp },
+            if temp <= 0.0 { 0.0 } else { min_p },
+            seed,
+            target_pos as i64,
+            self.stream,
+            out_emitted,
+        )?;
+
+        // 5. Commit valid accepted+bonus context taps `0..=n_acc` into DFlash-2 KV caches
+        //    (overwriting the draft mask K/V slots at positions `target_pos..=target_pos+n_acc`).
+        df_ref.ingest_context(
+            &self.k,
+            self.sc.lt_ws.ptr,
+            self.sc.lt_ws.bytes as u64,
+            n_acc + 1,
+            bmeta + BM_OFF_POS,
+            bmeta + BM_OFF_POS,
+            self.stream,
+        )?;
+        Ok(n_acc)
     }
 }
 

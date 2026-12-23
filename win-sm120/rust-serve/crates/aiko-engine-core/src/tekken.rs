@@ -9,7 +9,58 @@ use serde::Deserialize;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use xxhash_rust::xxh3::xxh3_128;
+
+const SEG_CACHE_MAX_ENTRIES: usize = 512;
+const SEG_CACHE_MAX_TEXT_BYTES: usize = 131_072;
+
+struct SegCacheEntry {
+    text: String,
+    tokens: Arc<Vec<u32>>,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct SegmentLruCache {
+    clock: u64,
+    entries: FxHashMap<u128, SegCacheEntry>,
+}
+
+impl SegmentLruCache {
+    fn get(&mut self, hash: u128, text: &str) -> Option<Arc<Vec<u32>>> {
+        let e = self.entries.get_mut(&hash)?;
+        if e.text != text {
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        e.tick = self.clock;
+        Some(Arc::clone(&e.tokens))
+    }
+
+    fn insert(&mut self, hash: u128, text: &str, tokens: Arc<Vec<u32>>) {
+        if self.entries.len() >= SEG_CACHE_MAX_ENTRIES && !self.entries.contains_key(&hash) {
+            if let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.tick)
+                .map(|(&k, _)| k)
+            {
+                self.entries.remove(&victim);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(
+            hash,
+            SegCacheEntry {
+                text: text.to_owned(),
+                tokens,
+                tick: self.clock,
+            },
+        );
+    }
+}
 
 static CALL_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -108,6 +159,7 @@ pub struct TekkenTokenizer {
     pub vocab_size: usize,
     pub bos_id: u32,
     pub eos_id: u32,
+    seg_cache: RwLock<SegmentLruCache>,
 }
 
 impl TekkenTokenizer {
@@ -172,6 +224,7 @@ impl TekkenTokenizer {
             vocab_size,
             bos_id,
             eos_id,
+            seg_cache: RwLock::new(SegmentLruCache::default()),
         })
     }
 
@@ -203,6 +256,32 @@ impl TekkenTokenizer {
             out.push(self.eos_id);
         }
         out
+    }
+
+    /// Bit-exact LRU-cached encoding for reusable chat message / tool-schema segments.
+    /// Guarantees exact string equality on cache hit (zero collision risk).
+    pub fn encode_cached(&self, text: &str) -> Arc<Vec<u32>> {
+        if text.is_empty() {
+            return Arc::new(Vec::new());
+        }
+        if text.len() > SEG_CACHE_MAX_TEXT_BYTES {
+            return Arc::new(self.encode(text, false, false));
+        }
+        let h = xxh3_128(text.as_bytes());
+        if let Ok(g) = self.seg_cache.read() {
+            if let Some(e) = g.entries.get(&h) {
+                if e.text == text {
+                    return Arc::clone(&e.tokens);
+                }
+            }
+        }
+        let toks = Arc::new(self.encode(text, false, false));
+        if let Ok(mut g) = self.seg_cache.write() {
+            if g.get(h, text).is_none() {
+                g.insert(h, text, Arc::clone(&toks));
+            }
+        }
+        toks
     }
 
     /// Exact tiktoken-style byte-pair merge loop (minimum rank pair merged first),
@@ -329,7 +408,7 @@ impl TekkenTokenizer {
         if !sys_parts.is_empty() {
             tokens.push(SYSTEM_PROMPT_START_ID);
             let merged = sys_parts.join("\n\n");
-            tokens.extend(self.encode(&merged, false, false));
+            tokens.extend_from_slice(&self.encode_cached(&merged));
             tokens.push(SYSTEM_PROMPT_END_ID);
         }
 
@@ -337,7 +416,7 @@ impl TekkenTokenizer {
             let trimmed = tj.trim();
             if !trimmed.is_empty() && trimmed != "[]" {
                 tokens.push(AVAILABLE_TOOLS_START_ID);
-                tokens.extend(self.encode(trimmed, false, false));
+                tokens.extend_from_slice(&self.encode_cached(trimmed));
                 tokens.push(AVAILABLE_TOOLS_END_ID);
             }
         }
@@ -346,7 +425,7 @@ impl TekkenTokenizer {
             let effort = reasoning_effort.unwrap_or("high");
             let settings_json = format!(r#"{{"reasoning_effort": "{effort}"}}"#);
             tokens.push(MODEL_SETTINGS_START_ID);
-            tokens.extend(self.encode(&settings_json, false, false));
+            tokens.extend_from_slice(&self.encode_cached(&settings_json));
             tokens.push(MODEL_SETTINGS_END_ID);
         }
 
@@ -358,7 +437,7 @@ impl TekkenTokenizer {
                         for p in &m.content_parts {
                             match p {
                                 ChatContentPart::Text(t) if !t.is_empty() => {
-                                    tokens.extend(self.encode(t, false, false));
+                                    tokens.extend_from_slice(&self.encode_cached(t));
                                 }
                                 ChatContentPart::ImageTokens(ids) => {
                                     tokens.extend_from_slice(ids);
@@ -367,7 +446,7 @@ impl TekkenTokenizer {
                             }
                         }
                     } else {
-                        tokens.extend(self.encode(&m.content, false, false));
+                        tokens.extend_from_slice(&self.encode_cached(&m.content));
                     }
                     tokens.push(INST_END_ID);
                 }
@@ -375,24 +454,24 @@ impl TekkenTokenizer {
                     if let Some(ref r) = m.reasoning_content {
                         if !r.is_empty() {
                             tokens.push(THINK_START_ID);
-                            tokens.extend(self.encode(r, false, false));
+                            tokens.extend_from_slice(&self.encode_cached(r));
                             tokens.push(THINK_END_ID);
                         }
                     }
                     if !m.content.is_empty() {
-                        tokens.extend(self.encode(&m.content, false, false));
+                        tokens.extend_from_slice(&self.encode_cached(&m.content));
                     }
                     for tc in &m.tool_calls {
                         tokens.push(TOOL_CALLS_ID);
-                        tokens.extend(self.encode(&tc.name, false, false));
+                        tokens.extend_from_slice(&self.encode_cached(&tc.name));
                         tokens.push(ARGS_ID);
-                        tokens.extend(self.encode(&tc.arguments, false, false));
+                        tokens.extend_from_slice(&self.encode_cached(&tc.arguments));
                     }
                     tokens.push(self.eos_id);
                 }
                 "tool" => {
                     tokens.push(TOOL_RESULTS_START_ID);
-                    tokens.extend(self.encode(&m.content, false, false));
+                    tokens.extend_from_slice(&self.encode_cached(&m.content));
                     tokens.push(TOOL_RESULTS_END_ID);
                 }
                 _ => {
@@ -401,7 +480,7 @@ impl TekkenTokenizer {
                         for p in &m.content_parts {
                             match p {
                                 ChatContentPart::Text(t) if !t.is_empty() => {
-                                    tokens.extend(self.encode(t, false, false));
+                                    tokens.extend_from_slice(&self.encode_cached(t));
                                 }
                                 ChatContentPart::ImageTokens(ids) => {
                                     tokens.extend_from_slice(ids);
@@ -410,7 +489,7 @@ impl TekkenTokenizer {
                             }
                         }
                     } else {
-                        tokens.extend(self.encode(&m.content, false, false));
+                        tokens.extend_from_slice(&self.encode_cached(&m.content));
                     }
                     tokens.push(INST_END_ID);
                 }

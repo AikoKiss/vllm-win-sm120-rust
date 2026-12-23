@@ -2392,6 +2392,9 @@ AIKO_API int32_t aiko_init(int32_t device_id) {
   return set_err(0, "ok");
 }
 
+static cublasLtMatmulDesc_t g_mxfp8_ops[32] = {};
+static int g_mxfp8_ops_count = 0;
+
 AIKO_API void aiko_destroy(void) {
   {
     std::lock_guard<std::mutex> lk(g_lt_cache_mu);
@@ -2406,6 +2409,13 @@ AIKO_API void aiko_destroy(void) {
       }
     }
     g_lt_cache_count = 0;
+    for (int i = 0; i < g_mxfp8_ops_count; ++i) {
+      if (g_mxfp8_ops[i] != nullptr) {
+        cublasLtMatmulDescDestroy(g_mxfp8_ops[i]);
+        g_mxfp8_ops[i] = nullptr;
+      }
+    }
+    g_mxfp8_ops_count = 0;
     ++g_lt_cache_gen;
     for (int i = 0; i < 4; ++i) {
       if (g_lt_pool[i].h != nullptr) {
@@ -2540,9 +2550,6 @@ AIKO_API int32_t aiko_gemm_mxfp8(
   static thread_local uint32_t tl_op_gen = 0;
   static thread_local cublasLtMatmulDesc_t tl_mxfp8_op = nullptr;
   if (tl_op_gen != g_lt_cache_gen || tl_mxfp8_op == nullptr) {
-    if (tl_mxfp8_op != nullptr && tl_op_gen == g_lt_cache_gen) {
-      cublasLtMatmulDescDestroy(tl_mxfp8_op);
-    }
     tl_mxfp8_op = nullptr;
     int32_t rc = check_lt(cublasLtMatmulDescCreate(&tl_mxfp8_op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "mxfp8 desc");
     if (rc) return rc;
@@ -2552,6 +2559,12 @@ AIKO_API int32_t aiko_gemm_mxfp8(
     int32_t scale_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
     cublasLtMatmulDescSetAttribute(tl_mxfp8_op, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scale_mode, sizeof(scale_mode));
     cublasLtMatmulDescSetAttribute(tl_mxfp8_op, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scale_mode, sizeof(scale_mode));
+    {
+      std::lock_guard<std::mutex> lk(g_lt_cache_mu);
+      if (g_mxfp8_ops_count < 32) {
+        g_mxfp8_ops[g_mxfp8_ops_count++] = tl_mxfp8_op;
+      }
+    }
     tl_op_gen = g_lt_cache_gen;
   }
   cublasLtMatmulDescSetAttribute(tl_mxfp8_op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &b_sf_swizzled, sizeof(b_sf_swizzled));

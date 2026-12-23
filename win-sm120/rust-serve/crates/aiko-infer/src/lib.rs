@@ -4,13 +4,20 @@
 //! `cublasLt64_13.dll`) and `nvcuda.dll` directly from Rust.
 
 pub mod abliteration;
+pub mod backend;
 pub mod capture;
 pub mod config;
+pub mod dflash2;
 pub mod engine;
 pub mod kernels_ffi;
 pub mod loader;
 pub mod model;
+pub mod ple;
 pub mod prefix_cache;
+pub mod qwen4_config;
+pub mod qwen4_loader;
+pub mod qwen4_model;
+pub mod qwen4_vision;
 pub mod vision;
 
 pub use config::ModelConfig;

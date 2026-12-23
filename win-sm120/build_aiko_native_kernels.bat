@@ -49,7 +49,35 @@ if "%REBUILD_CUTLASS%"=="1" (
     echo === Reusing up-to-date %CUTLASS_OBJ% ===
 )
 
-echo === Compiling aiko_kernels.obj (SM120a/SM89/SM86 pure C-ABI kernels, ZERO LibTorch) ===
+set "AIKO_SRC_CU=%REPO_ROOT%\csrc\aiko_native\aiko_kernels.cu"
+set "AIKO_OBJ=%OBJ_DIR%\aiko_kernels.obj"
+set "REBUILD_AIKO=1"
+if exist "%AIKO_OBJ%" (
+    for /f %%I in ('powershell -NoProfile -Command "if ((Get-Item '%AIKO_OBJ%').LastWriteTimeUtc -ge (Get-Item '%AIKO_SRC_CU%').LastWriteTimeUtc) { 0 } else { 1 }"') do set "REBUILD_AIKO=%%I"
+)
+
+if "%REBUILD_AIKO%"=="1" (
+    echo === Compiling aiko_kernels.obj (SM120a/SM89/SM86 pure C-ABI kernels, ZERO LibTorch^) ===
+    "%CUDA_PATH%\bin\nvcc.exe" -O3 -std=c++20 -c --use_fast_math ^
+        -DAIKO_NO_TORCH -DAIKO_KERNELS_EXPORTS -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH ^
+        -Xcompiler "/MD /O2 /EHsc /Zc:preprocessor /Zc:__cplusplus" ^
+        -gencode arch=compute_120a,code=sm_120a ^
+        -gencode arch=compute_89,code=sm_89 ^
+        -gencode arch=compute_86,code=sm_86 ^
+        -I"%CUDA_SHIM%" ^
+        -I"%REPO_ROOT%\csrc" ^
+        -I"%CUDA_PATH%\include" ^
+        "%AIKO_SRC_CU%" ^
+        -o "%AIKO_OBJ%"
+    if errorlevel 1 (
+        echo [ERROR] aiko_kernels.obj compile FAILED!
+        exit /b 1
+    )
+) else (
+    echo === Reusing up-to-date %AIKO_OBJ% ===
+)
+
+echo === Compiling dflash2_kernels.obj (DFlash-2 SM120a/SM89/SM86 pure C-ABI kernels) ===
 "%CUDA_PATH%\bin\nvcc.exe" -O3 -std=c++20 -c --use_fast_math ^
     -DAIKO_NO_TORCH -DAIKO_KERNELS_EXPORTS -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH ^
     -Xcompiler "/MD /O2 /EHsc /Zc:preprocessor /Zc:__cplusplus" ^
@@ -59,16 +87,35 @@ echo === Compiling aiko_kernels.obj (SM120a/SM89/SM86 pure C-ABI kernels, ZERO L
     -I"%CUDA_SHIM%" ^
     -I"%REPO_ROOT%\csrc" ^
     -I"%CUDA_PATH%\include" ^
-    "%REPO_ROOT%\csrc\aiko_native\aiko_kernels.cu" ^
-    -o "%OBJ_DIR%\aiko_kernels.obj"
+    "%REPO_ROOT%\csrc\aiko_native\dflash2_kernels.cu" ^
+    -o "%OBJ_DIR%\dflash2_kernels.obj"
 if errorlevel 1 (
-    echo [ERROR] aiko_kernels.obj compile FAILED!
+    echo [ERROR] dflash2_kernels.obj compile FAILED!
+    exit /b 1
+)
+
+echo === Compiling qwen4_kernels.obj (Qwen4-35B-A3B SM120 NVFP4 MoE, mHC, PLE, QSA) ===
+"%CUDA_PATH%\bin\nvcc.exe" -O3 -std=c++20 -c --use_fast_math ^
+    -DAIKO_NO_TORCH -DAIKO_KERNELS_EXPORTS -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH ^
+    -Xcompiler "/MD /O2 /EHsc /Zc:preprocessor /Zc:__cplusplus" ^
+    -gencode arch=compute_120a,code=sm_120a ^
+    -gencode arch=compute_89,code=sm_89 ^
+    -gencode arch=compute_86,code=sm_86 ^
+    -I"%CUDA_SHIM%" ^
+    -I"%REPO_ROOT%\csrc" ^
+    -I"%CUDA_PATH%\include" ^
+    "%REPO_ROOT%\csrc\aiko_native\qwen4_kernels.cu" ^
+    -o "%OBJ_DIR%\qwen4_kernels.obj"
+if errorlevel 1 (
+    echo [ERROR] qwen4_kernels.obj compile FAILED!
     exit /b 1
 )
 
 echo === Linking standalone pure C-ABI aiko_kernels.dll ===
 link.exe /nologo /DLL /OUT:"%OUT_DIR%\aiko_kernels.dll" ^
     "%OBJ_DIR%\aiko_kernels.obj" ^
+    "%OBJ_DIR%\dflash2_kernels.obj" ^
+    "%OBJ_DIR%\qwen4_kernels.obj" ^
     "%CUTLASS_OBJ%" ^
     /LIBPATH:"%CUDA_PATH%\lib\x64" cudart.lib cublasLt.lib
 if errorlevel 1 (

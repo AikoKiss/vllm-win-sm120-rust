@@ -10,6 +10,7 @@ pub mod expert_cache;
 pub mod heterogeneous_pp;
 pub mod kv_block_pool;
 pub mod kv_sensitivity;
+pub mod qwen4_tokenizer;
 pub mod sampler;
 pub mod sched_fast;
 pub mod scheduler;
