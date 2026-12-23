@@ -827,7 +827,85 @@ fn query_param(uri: &Uri, key: &str) -> Option<String> {
     None
 }
 
+fn apply_cors_headers(
+    resp: &mut Response<RespBody>,
+    origin: Option<&str>,
+    req_headers: Option<&str>,
+) {
+    let h = resp.headers_mut();
+    let allow_origin = origin
+        .filter(|o| !o.is_empty())
+        .and_then(|o| hyper::header::HeaderValue::from_str(o).ok());
+    if let Some(ov) = allow_origin {
+        h.insert(hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN, ov);
+        h.insert(
+            hyper::header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            hyper::header::HeaderValue::from_static("true"),
+        );
+        h.insert(
+            hyper::header::VARY,
+            hyper::header::HeaderValue::from_static(
+                "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+            ),
+        );
+    } else {
+        h.insert(
+            hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            hyper::header::HeaderValue::from_static("*"),
+        );
+    }
+    h.insert(
+        hyper::header::ACCESS_CONTROL_ALLOW_METHODS,
+        hyper::header::HeaderValue::from_static("GET, POST, PUT, DELETE, PATCH, OPTIONS"),
+    );
+    let allow_headers = req_headers
+        .filter(|s| !s.is_empty())
+        .and_then(|s| hyper::header::HeaderValue::from_str(s).ok())
+        .unwrap_or_else(|| {
+            hyper::header::HeaderValue::from_static(
+                "Authorization, Content-Type, X-Requested-With, Accept, Cache-Control, x-api-key, anthropic-version",
+            )
+        });
+    h.insert(hyper::header::ACCESS_CONTROL_ALLOW_HEADERS, allow_headers);
+    h.insert(
+        hyper::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        hyper::header::HeaderValue::from_static("*"),
+    );
+    h.insert(
+        "access-control-allow-private-network",
+        hyper::header::HeaderValue::from_static("true"),
+    );
+    h.insert(
+        hyper::header::ACCESS_CONTROL_MAX_AGE,
+        hyper::header::HeaderValue::from_static("86400"),
+    );
+}
+
 async fn handle_request(
+    req: Request<Incoming>,
+    state: Arc<AppState>,
+) -> Result<Response<RespBody>, hyper::Error> {
+    let origin = req
+        .headers()
+        .get(hyper::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let req_headers = req
+        .headers()
+        .get(hyper::header::ACCESS_CONTROL_REQUEST_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    if req.method() == Method::OPTIONS {
+        let mut resp = empty_resp(StatusCode::NO_CONTENT);
+        apply_cors_headers(&mut resp, origin.as_deref(), req_headers.as_deref());
+        return Ok(resp);
+    }
+    let mut resp = handle_request_inner(req, state).await?;
+    apply_cors_headers(&mut resp, origin.as_deref(), req_headers.as_deref());
+    Ok(resp)
+}
+
+async fn handle_request_inner(
     req: Request<Incoming>,
     state: Arc<AppState>,
 ) -> Result<Response<RespBody>, hyper::Error> {
@@ -2793,5 +2871,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cors_and_pna_headers_echo_origin_and_request_headers() {
+        let mut resp = empty_resp(StatusCode::NO_CONTENT);
+        apply_cors_headers(
+            &mut resp,
+            Some("https://thelogygames.com"),
+            Some("authorization, content-type"),
+        );
+        let h = resp.headers();
+        assert_eq!(
+            h.get(hyper::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://thelogygames.com")
+        );
+        assert_eq!(
+            h.get(hyper::header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert_eq!(
+            h.get("access-control-allow-private-network")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        assert_eq!(
+            h.get(hyper::header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .and_then(|v| v.to_str().ok()),
+            Some("authorization, content-type")
+        );
+        assert!(h
+            .get(hyper::header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|m| m.contains("POST") && m.contains("OPTIONS")));
     }
 }
