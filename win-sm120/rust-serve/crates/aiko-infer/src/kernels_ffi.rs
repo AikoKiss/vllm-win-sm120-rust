@@ -1693,6 +1693,42 @@ pub struct AikoKernels {
             u64,
         ) -> i32,
     >,
+    pub q4_gdn_forward_devslot: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            u64, u64, i32, i32, i32, i32, i32, i32, i32, f32, u64,
+        ) -> i32,
+    >,
+    pub q4_ple_postops_devslot: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, f32, u64,
+        ) -> i32,
+    >,
+    pub q4_ple_history_rollback:
+        Option<unsafe extern "C" fn(u64, u64, u64, i32, i32, u64) -> i32>,
+    pub q4_split_hc_down_inject_bf16:
+        Option<unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32>,
+    pub q4_split_gdn_in_bf16:
+        Option<unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32>,
+    pub q4_split_qsa_qkv_bf16:
+        Option<unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, u64) -> i32>,
+    pub q4_split_moe_in_bf16:
+        Option<unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32>,
+    pub q4_qsa_idx_store_k_bf16: Option<
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, f32, f32, u64)
+            -> i32,
+    >,
+    pub q4_qsa_idx_select_topk: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32, i32, f32, f32, u64,
+        ) -> i32,
+    >,
+    pub q4_qsa_attn_sparse_bf16: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, f32, u64,
+        ) -> i32,
+    >,
 }
 
 unsafe impl Send for AikoKernels {}
@@ -2031,6 +2067,46 @@ impl AikoKernels {
                     .ok()
                     .map(|s| *s),
                 q4_gdn_forward_seq: lib.get(b"aiko_q4_gdn_forward_seq\0").ok().map(|s| *s),
+                q4_gdn_forward_devslot: lib
+                    .get(b"aiko_q4_gdn_forward_devslot\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_ple_postops_devslot: lib
+                    .get(b"aiko_q4_ple_postops_devslot\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_ple_history_rollback: lib
+                    .get(b"aiko_q4_ple_history_rollback\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_split_hc_down_inject_bf16: lib
+                    .get(b"aiko_q4_split_hc_down_inject_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_split_gdn_in_bf16: lib
+                    .get(b"aiko_q4_split_gdn_in_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_split_qsa_qkv_bf16: lib
+                    .get(b"aiko_q4_split_qsa_qkv_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_split_moe_in_bf16: lib
+                    .get(b"aiko_q4_split_moe_in_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_qsa_idx_store_k_bf16: lib
+                    .get(b"aiko_q4_qsa_idx_store_k_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_qsa_idx_select_topk: lib
+                    .get(b"aiko_q4_qsa_idx_select_topk\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_qsa_attn_sparse_bf16: lib
+                    .get(b"aiko_q4_qsa_attn_sparse_bf16\0")
+                    .ok()
+                    .map(|s| *s),
                 _lib: lib,
             };
             let rc = (k.init)(device_id);

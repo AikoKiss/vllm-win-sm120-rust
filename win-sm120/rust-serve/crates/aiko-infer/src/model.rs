@@ -7852,8 +7852,6 @@ impl NemoChonkModel {
                 out_w_ptr,
                 self.sc.lt_ws.ptr,
                 self.sc.lt_ws.bytes as u64,
-                self.sc.batch_block_tables_i32.ptr,
-                MAX_BLOCKS_PER_SEQ as i32,
                 target_pos,
                 self.stream,
             )

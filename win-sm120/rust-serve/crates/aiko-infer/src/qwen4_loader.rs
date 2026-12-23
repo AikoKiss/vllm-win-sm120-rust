@@ -20,16 +20,12 @@ use std::time::Instant;
 
 pub struct Qwen4HcWeights {
     pub hc_norm: GpuBuf,
-    pub down: GpuBuf,
+    pub down_inject: GpuBuf, // [260, 8192] = [down(256); inject(4)] BF16
     pub up: GpuBuf,
-    pub inject: GpuBuf,
 }
 
 pub struct Qwen4GdnWeights {
-    pub in_proj_qkv: GpuBuf, // [8192, 2048]
-    pub in_proj_z: GpuBuf,   // [4096, 2048]
-    pub in_proj_a: GpuBuf,   // [32, 2048]
-    pub in_proj_b: GpuBuf,   // [32, 2048]
+    pub in_proj_all: GpuBuf, // [12352, 2048] = [qkv(8192); z(4096); a(32); b(32)] BF16
     pub out_proj: GpuBuf,    // [2048, 4096]
     pub conv1d: GpuBuf,      // [8192, 4] BF16
     pub a_log: GpuBuf,       // [32] BF16
@@ -38,9 +34,7 @@ pub struct Qwen4GdnWeights {
 }
 
 pub struct Qwen4QsaWeights {
-    pub q_proj: GpuBuf,        // [8192, 2048] packed [Q, sigmoid_gate]
-    pub k_proj: GpuBuf,        // [512, 2048]
-    pub v_proj: GpuBuf,        // [512, 2048]
+    pub qkv_proj: GpuBuf,      // [9216, 2048] = [q_proj(8192); k_proj(512); v_proj(512)] BF16
     pub o_proj: GpuBuf,        // [2048, 4096]
     pub q_norm: GpuBuf,        // [256]
     pub k_norm: GpuBuf,        // [256]
@@ -59,11 +53,8 @@ pub struct Qwen4PleWeights {
 }
 
 pub struct Qwen4Nvfp4MoeWeights {
-    pub router_gate: GpuBuf,       // [256, 2048] BF16
-    pub shared_gate: GpuBuf,       // [512, 2048] BF16
-    pub shared_up: GpuBuf,         // [512, 2048] BF16
+    pub in_proj_all: GpuBuf,       // [1288, 2048] = [router(256); sh_g(512); sh_u(512); sh_gate(1); pad(7)] BF16
     pub shared_down: GpuBuf,       // [2048, 512] BF16
-    pub shared_gate_logit: GpuBuf, // [1, 2048] BF16
     pub w_gate: GpuBuf,            // [256, inter, H/2] U8
     pub s_gate: GpuBuf,            // [256, inter, H/16] E4M3
     pub s2_gate: GpuBuf,           // [256] F32
@@ -128,6 +119,23 @@ fn get_tensor_bytes<'a>(
         .tensor(name)
         .map_err(|e| format!("Qwen4 tensor '{name}' read error: {e}"))?;
     Ok(view.data())
+}
+
+fn upload_concat_padded(
+    drv: &CudaDriver,
+    stream: u64,
+    slices: &[&[u8]],
+    pad_bytes: usize,
+) -> Result<GpuBuf, String> {
+    let total: usize = slices.iter().map(|s| s.len()).sum::<usize>() + pad_bytes;
+    let mut host = Vec::with_capacity(total);
+    for s in slices {
+        host.extend_from_slice(s);
+    }
+    if pad_bytes > 0 {
+        host.resize(total, 0u8);
+    }
+    upload_bytes(drv, stream, &host)
 }
 
 fn upload_named(
@@ -331,28 +339,17 @@ pub fn load_qwen4_weights(
     for (l, pe) in packed_experts.into_iter().enumerate() {
         let lp = format!("model.language_model.layers.{l}");
         let load_hc = |kind: &str| -> Result<Qwen4HcWeights, String> {
+            let down_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.{kind}.input_mix_weight_down.weight"))?;
+            let inject_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.{kind}.block_inject_weight.weight"))?;
             Ok(Qwen4HcWeights {
                 hc_norm: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.{kind}.hc_norm.weight"))?,
-                down: upload_named(
-                    drv,
-                    stream,
-                    &ne_sts,
-                    &loc,
-                    &format!("{lp}.{kind}.input_mix_weight_down.weight"),
-                )?,
+                down_inject: upload_concat_padded(drv, stream, &[down_b, inject_b], 0)?,
                 up: upload_named(
                     drv,
                     stream,
                     &ne_sts,
                     &loc,
                     &format!("{lp}.{kind}.input_mix_weight_up.weight"),
-                )?,
-                inject: upload_named(
-                    drv,
-                    stream,
-                    &ne_sts,
-                    &loc,
-                    &format!("{lp}.{kind}.block_inject_weight.weight"),
                 )?,
             })
         };
@@ -371,11 +368,12 @@ pub fn load_qwen4_weights(
             None
         };
         let mixer = if tc.is_linear_attn(l) {
+            let qkv_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.linear_attn.in_proj_qkv.weight"))?;
+            let z_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.linear_attn.in_proj_z.weight"))?;
+            let a_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.linear_attn.in_proj_a.weight"))?;
+            let b_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.linear_attn.in_proj_b.weight"))?;
             Qwen4MixerWeights::Gdn(Qwen4GdnWeights {
-                in_proj_qkv: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.in_proj_qkv.weight"))?,
-                in_proj_z: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.in_proj_z.weight"))?,
-                in_proj_a: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.in_proj_a.weight"))?,
-                in_proj_b: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.in_proj_b.weight"))?,
+                in_proj_all: upload_concat_padded(drv, stream, &[qkv_b, z_b, a_b, b_b], 0)?,
                 out_proj: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.out_proj.weight"))?,
                 conv1d: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.conv1d.weight"))?,
                 a_log: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.A_log"))?,
@@ -383,10 +381,11 @@ pub fn load_qwen4_weights(
                 norm: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.linear_attn.norm.weight"))?,
             })
         } else {
+            let q_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.self_attn.q_proj.weight"))?;
+            let k_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.self_attn.k_proj.weight"))?;
+            let v_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.self_attn.v_proj.weight"))?;
             Qwen4MixerWeights::Qsa(Qwen4QsaWeights {
-                q_proj: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.self_attn.q_proj.weight"))?,
-                k_proj: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.self_attn.k_proj.weight"))?,
-                v_proj: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.self_attn.v_proj.weight"))?,
+                qkv_proj: upload_concat_padded(drv, stream, &[q_b, k_b, v_b], 0)?,
                 o_proj: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.self_attn.o_proj.weight"))?,
                 q_norm: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.self_attn.q_norm.weight"))?,
                 k_norm: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.self_attn.k_norm.weight"))?,
@@ -414,12 +413,14 @@ pub fn load_qwen4_weights(
             })
         };
         let (wg, sg, s2g, wu, su, s2u, wd, sd, s2d) = pe;
+        let r_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.mlp.gate.weight"))?;
+        let sg_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.mlp.shared_expert.gate_proj.weight"))?;
+        let su_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.mlp.shared_expert.up_proj.weight"))?;
+        let sgl_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.mlp.shared_expert_gate.weight"))?;
         let moe = Qwen4Nvfp4MoeWeights {
-            router_gate: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.mlp.gate.weight"))?,
-            shared_gate: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.mlp.shared_expert.gate_proj.weight"))?,
-            shared_up: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.mlp.shared_expert.up_proj.weight"))?,
+            // Pad 7 rows so output stride (256 + 512 + 512 + 1 + 7 = 1288) is 8-row Tensor-Core aligned!
+            in_proj_all: upload_concat_padded(drv, stream, &[r_b, sg_b, su_b, sgl_b], 7 * h * 2)?,
             shared_down: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.mlp.shared_expert.down_proj.weight"))?,
-            shared_gate_logit: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.mlp.shared_expert_gate.weight"))?,
             w_gate: upload_bytes(drv, stream, &wg)?,
             s_gate: upload_bytes(drv, stream, &sg)?,
             s2_gate: upload_bytes(drv, stream, &s2g)?,

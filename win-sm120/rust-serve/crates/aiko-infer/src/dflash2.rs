@@ -343,6 +343,8 @@ pub struct DFlash2State {
     pub ver_topk_ids_dev: GpuBuf,     // [max_q * 32] i32
     pub ver_topk_vals_dev: GpuBuf,    // [max_q * 32] f32
     pub total_kv_slots: usize,
+    pub linear_bt_dev: GpuBuf,
+    pub linear_bt_len: i32,
     pub max_b: usize,
     pub max_t: usize,
     pub tap_active: bool,
@@ -396,6 +398,14 @@ impl DFlash2State {
             k_caches.push(drv.alloc(kv_bytes_per_layer)?);
             v_caches.push(drv.alloc(kv_bytes_per_layer)?);
         }
+        let linear_bt_len = total_kv_slots.div_ceil(64).max(1);
+        let linear_bt_host: Vec<i32> = (0..linear_bt_len as i32).collect();
+        let linear_bt_dev = drv.alloc(linear_bt_len * 4)?;
+        let linear_bt_bytes = unsafe {
+            std::slice::from_raw_parts(linear_bt_host.as_ptr().cast::<u8>(), linear_bt_len * 4)
+        };
+        drv.htod(linear_bt_dev.ptr, linear_bt_bytes, 0)?;
+        drv.sync_stream(0)?;
 
         Ok(Self {
             w,
@@ -448,6 +458,8 @@ impl DFlash2State {
             ver_topk_ids_dev: drv.alloc(max_q * 32 * 4)?,
             ver_topk_vals_dev: drv.alloc(max_q * 32 * 4)?,
             total_kv_slots,
+            linear_bt_dev,
+            linear_bt_len: linear_bt_len as i32,
             max_b,
             max_t: max_tok,
             tap_active: false,
@@ -1310,8 +1322,6 @@ impl DFlash2State {
         target_lm_head_ptr: u64,
         ws_ptr: u64,
         ws_bytes: u64,
-        block_tables_dev: u64,
-        max_blocks_per_seq: i32,
         ctx_len: usize,
         stream: u64,
     ) -> Result<(), String> {
@@ -1327,8 +1337,8 @@ impl DFlash2State {
                 target_lm_head_ptr,
                 ws_ptr,
                 ws_bytes,
-                block_tables_dev,
-                max_blocks_per_seq,
+                self.linear_bt_dev.ptr,
+                self.linear_bt_len,
                 1,
                 stream,
             );
@@ -1353,8 +1363,8 @@ impl DFlash2State {
             target_lm_head_ptr,
             ws_ptr,
             ws_bytes,
-            block_tables_dev,
-            max_blocks_per_seq,
+            self.linear_bt_dev.ptr,
+            self.linear_bt_len,
             1,
             stream,
         )?;
@@ -1367,8 +1377,8 @@ impl DFlash2State {
             target_lm_head_ptr,
             ws_ptr,
             ws_bytes,
-            block_tables_dev,
-            max_blocks_per_seq,
+            self.linear_bt_dev.ptr,
+            self.linear_bt_len,
             1,
             stream,
         );
