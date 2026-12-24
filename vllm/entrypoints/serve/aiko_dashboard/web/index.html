@@ -8,8 +8,8 @@
 <link rel="icon" href="web/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="web/app.css">
-<script src="web/i18n-en.js"></script>
+<link rel="stylesheet" href="web/app.css?v=3">
+<script src="web/i18n-en.js?v=3"></script>
 <script src="web/i18n-ar.js"></script>
 <script src="web/i18n-es.js"></script>
 <script src="web/i18n-fr.js"></script>
@@ -18,7 +18,7 @@
 <script src="web/i18n-ru.js"></script>
 <script src="web/i18n-tr.js"></script>
 <script src="web/i18n-zh.js"></script>
-<script src="web/i18n.js"></script>
+<script src="web/i18n.js?v=3"></script>
 <script defer src="web/logs.js"></script>
 <script defer src="web/topbar.js"></script>
 <script defer src="web/share.js"></script>
@@ -28,7 +28,7 @@
 <script defer src="web/chat.js?v=2"></script>
 <script defer src="web/console-kit.js"></script>
 <script defer src="web/console-panes.js"></script>
-<script defer src="web/app.js"></script>
+<script defer src="web/app.js?v=3"></script>
 <script defer src="web/monitor.js"></script>
 <script defer src="web/shell.js"></script>
 </head>
@@ -39,6 +39,8 @@
 <div class="lock" id="lock" hidden></div>
 
 <main id="view-console" tabindex="-1" aria-label="Console" data-i18n-aria-label="topbar.console">
+  <!-- left-gutter vertical context pool gauge: live active + parked prefix-cache tokens across the hosted KV pool -->
+  <aside class="ctx-rail" id="ctx-rail" aria-label="Context pool" data-i18n-aria-label="ctxPool.ariaLabel"></aside>
   <!-- decode, prefill and where the experts are; with no model, the screen saver -->
   <section class="hero" aria-label="Speed and where the experts live" data-i18n-aria-label="static.main.heroAriaLabel">
     <div class="col dec">

@@ -611,6 +611,161 @@ function saver(on) {
 }
 new ResizeObserver(() => { if (SS.on) { saverLayout(); saverFrame(true); } }).observe($(".hero"));
 
+/* ---- Left-gutter Vertical Context Pool Indicator ---- */
+let ctxRailScaleKey = "", lastIdleParkedTok = 0;
+function fmtPoolTok(n, exactBin = false) {
+  if (!num(n) || n <= 0) return "0";
+  if (exactBin && n >= 1024 && n < 1048576 && n % 1024 === 0) return `${Math.round(n / 1024)}k`;
+  if (exactBin && n >= 1048576 && n % 1048576 === 0) return `${Math.round(n / 1048576)}M`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 1 : 2).replace(/\.?0+$/, "")}M`;
+  if (n >= 1e5) return `${Math.round(n / 1e3)}k`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(Math.round(n));
+}
+function fmtPoolBytes(b) {
+  if (!num(b) || b <= 0) return "0";
+  const g = b / 1024 ** 3;
+  if (g >= 0.1) return `${g.toFixed(g >= 10 ? 1 : 2)}G`;
+  return `${Math.max(1, Math.round(b / 1024 ** 2))}M`;
+}
+function ctxLogPos(tok, cap) {
+  if (!num(tok) || !num(cap) || tok <= 0 || cap <= 0) return 0;
+  const knee = clamp(cap / 1024, 128, 1024);
+  return clamp(Math.log1p(Math.min(tok, cap) / knee) / Math.log1p(cap / knee) * 100, 0, 100);
+}
+function buildCtxTicks(cap, maxCtx) {
+  if (cap <= 0) return [];
+  const list = [{ tok: 0, p: 0, ctx: false }, { tok: cap, p: 100, ctx: false }];
+  if (maxCtx > 0 && maxCtx < cap * 0.92) {
+    const p = ctxLogPos(maxCtx, cap);
+    if (p >= 10 && p <= 90) list.push({ tok: maxCtx, p, ctx: true });
+  }
+  const cands = [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576];
+  for (const c of cands) {
+    if (c >= cap * 0.93) continue;
+    const p = ctxLogPos(c, cap);
+    if (p < 8.5 || p > 91.5) continue;
+    if (list.every(x => Math.abs(x.p - p) >= (x.tok === 0 ? 8.5 : 14))) {
+      list.push({ tok: c, p, ctx: false });
+    }
+  }
+  return list.sort((a, b) => a.p - b.p);
+}
+function ensureCtxRail(el, cap, maxCtx) {
+  const key = `${BTI18N.lang}|${cap}|${maxCtx}`;
+  if (ctxRailScaleKey === key && el.querySelector(".cxr-track")) return;
+  ctxRailScaleKey = key;
+  const ticks = buildCtxTicks(cap, maxCtx);
+  const ctxPct = maxCtx > 0 && maxCtx < cap ? ctxLogPos(maxCtx, cap) : -1;
+  el.innerHTML =
+    `<div class="cxr-hd"><span class="cxr-dot"></span><span class="cxr-k">${esc(BTI18N.t('ctxPool.title'))}</span></div>`
+    + `<div class="cxr-val">0</div>`
+    + `<div class="cxr-sub"><span id="cxr-cap">/ -</span><b id="cxr-pct">0%</b></div>`
+    + `<div class="cxr-body">`
+    +   `<div class="cxr-well"><div class="cxr-track">`
+    +     `<i class="cxr-fill cache" id="cxr-f-cache"></i>`
+    +     `<i class="cxr-fill live" id="cxr-f-live"></i>`
+    +     `<i class="cxr-fill res" id="cxr-f-res"></i>`
+    +     `<i class="cxr-meniscus" id="cxr-men"></i>`
+    +     (ctxPct > 0 && ctxPct < 99 ? `<i class="cxr-ctxline" style="bottom:${ctxPct.toFixed(2)}%"></i>` : "")
+    +   `</div></div>`
+    +   `<div class="cxr-ticks">${ticks.map(t => `<span class="cxr-tk${t.ctx ? " ctx" : ""}" data-tok="${t.tok}" style="bottom:${t.p.toFixed(2)}%">${esc(fmtPoolTok(t.tok, true))}</span>`).join("")}</div>`
+    + `</div>`
+    + `<div class="cxr-ft">`
+    +   `<div class="cxr-row"><span>${esc(BTI18N.t('ctxPool.vram'))}</span><b id="cxr-vram">-</b></div>`
+    +   `<div class="cxr-row"><span class="cxr-tag"><i style="background:var(--ember)"></i>${esc(BTI18N.t('ctxPool.live'))}</span><b id="cxr-live">0</b></div>`
+    +   `<div class="cxr-row"><span class="cxr-tag"><i style="background:var(--glass)"></i>${esc(BTI18N.t('ctxPool.cache'))}</span><b id="cxr-cache">0</b></div>`
+    + `</div>`;
+}
+function drawCtxPool(live, eng, slots, conv, none) {
+  const el = $("#ctx-rail");
+  if (!el) return;
+  const kvObj = live.kv || {};
+  const maxCtx = num(eng.max_context) && eng.max_context > 0 ? eng.max_context : 0;
+  const cap = !none && num(kvObj.capacity_tokens) && kvObj.capacity_tokens > 0 ? kvObj.capacity_tokens : maxCtx;
+  ensureCtxRail(el, cap, maxCtx);
+  if (none || cap <= 0) {
+    el.dataset.s = "off";
+    lastIdleParkedTok = 0;
+    text(el.querySelector(".cxr-val"), "-");
+    text($("#cxr-cap"), "/ -");
+    text($("#cxr-pct"), "0%");
+    text($("#cxr-vram"), "-");
+    text($("#cxr-live"), "-");
+    text($("#cxr-cache"), "-");
+    $("#cxr-f-cache").style.height = "0%";
+    $("#cxr-f-live").style.height = "0%";
+    $("#cxr-f-res").style.height = "0%";
+    $("#cxr-men").style.opacity = "0";
+    return;
+  }
+
+  const poolBlockTok = num(kvObj.used_tokens) && kvObj.used_tokens > 0 ? kvObj.used_tokens : 0;
+  const busySlots = (slots || []).filter(s => s.is_processing);
+  const busy = busySlots.length > 0 || live.state === "reading" || live.state === "generating";
+  const activeTotal = busySlots.reduce((t, s) => t + (num(s.ctx_used) ? s.ctx_used : (s.prompt_tokens || 0) + (s.generated || 0)), 0);
+  const activeReused = busySlots.reduce((t, s) => t + clamp(s.reused || 0, 0, s.prompt_tokens || 0), 0);
+  const activeFresh = Math.max(0, activeTotal - activeReused);
+  const parkedCnt = conv && num(conv.parked) && conv.parked > 0 ? conv.parked : 0;
+
+  if (!busy) lastIdleParkedTok = poolBlockTok;
+  const cachedTok = !busy ? poolBlockTok : Math.min(Math.max(poolBlockTok, activeTotal), Math.max(activeReused, parkedCnt > 0 ? lastIdleParkedTok : 0));
+  const liveTok = busy ? activeFresh : 0;
+  const populatedTok = Math.min(cap, cachedTok + liveTok);
+  const reservedTok = busy && poolBlockTok > populatedTok ? Math.min(cap - populatedTok, poolBlockTok - populatedTok) : 0;
+
+  const hCache = ctxLogPos(cachedTok, cap);
+  const hUsed = ctxLogPos(populatedTok, cap);
+  const hLive = Math.max(0, hUsed - hCache);
+  const hTotal = ctxLogPos(populatedTok + reservedTok, cap);
+  const hRes = Math.max(0, hTotal - hUsed);
+
+  const rawPct = populatedTok / cap * 100;
+  const pctStr = populatedTok <= 0 ? "0%" : rawPct < 0.1 ? `${rawPct.toFixed(2)}%` : rawPct < 10 ? `${rawPct.toFixed(1)}%` : `${Math.round(rawPct)}%`;
+
+  el.dataset.s = busy ? "live" : cachedTok > 0 ? "cached" : "idle";
+  text(el.querySelector(".cxr-val"), fmtPoolTok(populatedTok));
+  text($("#cxr-cap"), `/ ${fmtPoolTok(cap)}`);
+  text($("#cxr-pct"), pctStr);
+
+  const fc = $("#cxr-f-cache"), fl = $("#cxr-f-live"), fr = $("#cxr-f-res"), men = $("#cxr-men");
+  fc.style.height = `${hCache.toFixed(2)}%`;
+  fc.style.setProperty("--w", `${(cachedTok / cap * 100).toFixed(2)}%`);
+  fl.style.bottom = `${hCache.toFixed(2)}%`;
+  fl.style.height = `${hLive.toFixed(2)}%`;
+  fl.style.setProperty("--l", `${(cachedTok / cap * 100).toFixed(2)}%`);
+  fl.style.setProperty("--w", `${(liveTok / cap * 100).toFixed(2)}%`);
+  fr.style.bottom = `${hUsed.toFixed(2)}%`;
+  fr.style.height = `${hRes.toFixed(2)}%`;
+  men.style.bottom = `${hUsed.toFixed(2)}%`;
+  men.style.opacity = populatedTok > 0 ? "1" : "0";
+
+  el.querySelectorAll(".cxr-tk").forEach(tk => {
+    const tVal = +tk.dataset.tok;
+    tk.classList.toggle("lit", populatedTok > 0 && populatedTok >= tVal);
+  });
+
+  const totKvBytes = num(eng.kv_cache_bytes) && eng.kv_cache_bytes > 0 ? eng.kv_cache_bytes : 0;
+  const convBytes = conv && num(conv.bytes) && conv.bytes > 0 ? conv.bytes : 0;
+  const usedKvBytes = totKvBytes > 0 ? Math.min(totKvBytes, Math.max((populatedTok / cap) * totKvBytes, convBytes + (liveTok / cap) * totKvBytes)) : 0;
+  text($("#cxr-vram"), totKvBytes > 0 ? `${fmtPoolBytes(usedKvBytes)}/${(totKvBytes / 1024 ** 3).toFixed(0)}G` : "-");
+  text($("#cxr-live"), busy ? fmtPoolTok(activeTotal) : "0");
+  text($("#cxr-cache"), parkedCnt > 0 ? `${fmtPoolTok(cachedTok)}·${parkedCnt}p` : fmtPoolTok(cachedTok));
+
+  el.title = BTI18N.t('ctxPool.tooltip', {
+    used: fmt(populatedTok),
+    cap: fmt(cap),
+    pct: rawPct < 0.1 && populatedTok > 0 ? rawPct.toFixed(2) : rawPct.toFixed(1),
+    active: fmt(activeTotal),
+    slots: busySlots.length,
+    cached: fmt(cachedTok),
+    parked: parkedCnt,
+    usedGib: (usedKvBytes / 1024 ** 3).toFixed(2),
+    totGib: (totKvBytes / 1024 ** 3).toFixed(1),
+    maxCtx: fmt(maxCtx || cap),
+  });
+}
+
 /* ---- the whole page ---- */
 function draw() {
   if (!M || !active || document.hidden) return;
@@ -620,6 +775,7 @@ function draw() {
   const listed = live.models ? M.loaded_requests : reqs;     // the Requests tab: with several models loaded, all of theirs
   const none = models.length > 0 && !models.some(m => (m.status.value === "loaded" && m.parked_mib == null) || m.status.value === "loading");
   drawTotals(M.totals);
+  drawCtxPool(live, eng, slots, M.conversation, none);
   // no model: the screen saver takes the hero, with one line on how to load one
   $(".hero").classList.toggle("empty", none);
   $("#none").hidden = !none;

@@ -478,7 +478,14 @@ window.BASALT_LOCALES.en = {
   "ui.minutes": "{n} min",
   "ui.rateAgo": "{rate} tok/s · {ago} s ago",
   "ui.rateNow": "{rate} tok/s · now",
-  "ui.seconds": "{n} s"
+  "ui.seconds": "{n} s",
+  "ctxPool.ariaLabel": "Hosted model context pool",
+  "ctxPool.title": "CTX POOL",
+  "ctxPool.vram": "KV",
+  "ctxPool.live": "LIVE",
+  "ctxPool.cache": "CACHE",
+  "ctxPool.maxCtxBadge": "1× ctx",
+  "ctxPool.tooltip": "Context Pool: {used} / {cap} tokens ({pct}%)\nActive in-flight: {active} tok ({slots} busy)\nCached prefixes: {cached} tok ({parked} parked)\nKV VRAM occupied: {usedGib} / {totGib} GiB\nPer-sequence max context: {maxCtx} tok (log-scaled ruler)"
 },
   states: {
   "idle": "Idle",

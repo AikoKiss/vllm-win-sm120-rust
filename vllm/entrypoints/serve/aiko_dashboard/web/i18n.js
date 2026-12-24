@@ -40,7 +40,7 @@
     lang: lang,
     tag: tags[lang],
     t: function (key, params) {
-      var s = (dict.strings && dict.strings[key]) || key;
+      var s = (dict.strings && dict.strings[key]) || (locales.en && locales.en.strings && locales.en.strings[key]) || key;
       if (params) s = s.replace(/\{(\w+)\}/g, function (m, k) { return params[k] != null ? params[k] : m; });
       return s;
     },
