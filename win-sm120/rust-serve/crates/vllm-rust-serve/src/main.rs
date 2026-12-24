@@ -2666,6 +2666,8 @@ fn parse_args() -> CliConfig {
         lora_dir: None,
         kernels_dll: None,
     };
+    let mut web_dir_explicit = false;
+    let mut docs_dir_explicit = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -2732,10 +2734,12 @@ fn parse_args() -> CliConfig {
             "--web-dir" => {
                 if let Some(v) = args.next() {
                     cfg.web_dir = PathBuf::from(v);
+                    web_dir_explicit = true;
                 }
             }
             "--docs-dir" => {
                 cfg.docs_dir = args.next().map(PathBuf::from);
+                docs_dir_explicit = true;
             }
             "--ssd-report" => {
                 cfg.ssd_report = args.next().map(PathBuf::from);
@@ -2760,6 +2764,34 @@ fn parse_args() -> CliConfig {
             }
             other => {
                 eprintln!("Unknown arg ignored: {other}");
+            }
+        }
+    }
+    if !web_dir_explicit && !cfg.web_dir.join("index.html").is_file() {
+        let mut seeds = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            seeds.push(cwd);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(p) = exe.parent() {
+                seeds.push(p.to_path_buf());
+            }
+        }
+        'probe: for seed in &seeds {
+            let mut cur: Option<&std::path::Path> = Some(seed.as_path());
+            for _ in 0..7 {
+                let Some(anc) = cur else { break };
+                for rel in ["vllm/entrypoints/serve/aiko_dashboard/web", "web"] {
+                    let cand = anc.join(rel);
+                    if cand.join("index.html").is_file() {
+                        cfg.web_dir = cand;
+                        if !docs_dir_explicit {
+                            cfg.docs_dir = Some(anc.to_path_buf());
+                        }
+                        break 'probe;
+                    }
+                }
+                cur = anc.parent();
             }
         }
     }
