@@ -139,8 +139,13 @@ const BTDev = (typeof document === "undefined") ? null : (function () {
           return `<tr><td>${esc(r.req_id)}</td><td class="r">${esc(ptc)}</td><td class="r">${ptok}</td><td class="r">${r.queue_wait_ms.toFixed(2)}</td><td class="r">${r.gpu_prefill_ms.toFixed(2)}</td><td class="r">${r.ttfm_ms != null ? r.ttfm_ms.toFixed(2) : "-"}</td><td class="r">${itl}</td><td class="r">${dec}</td><td>${badge}</td></tr>`;
         }).join("") + `</tbody></table></div>`;
 
+    const jpath = snap && snap.jsonl_path ? String(snap.jsonl_path) : "";
+    const jline = jpath
+      ? `<p class="dv-sub">Flight recorder (JSONL): <code>${esc(jpath)}</code></p>`
+      : "";
+
     return `<div class="bnp dvp" role="dialog" aria-modal="true" aria-label="Developer Telemetry" tabindex="-1">`
-      + `<div class="bh"><div><h2>Developer Telemetry &amp; Diagnostics</h2><p class="dv-sub">${en ? "ACTIVE · capturing microsecond stage waterfalls, ITL jitter &amp; 11 bug checks" : "OFF · 0 ns lock-free atomic bypass on /v1 hot path"}</p></div>`
+      + `<div class="bh"><div><h2>Developer Telemetry &amp; Diagnostics</h2><p class="dv-sub">${en ? "ACTIVE · capturing microsecond stage waterfalls, ITL jitter &amp; 11 bug checks" : "OFF · 0 ns lock-free atomic bypass on /v1 hot path"}</p>${jline}</div>`
       + `<div class="dv-hact"><button type="button" class="btn sm ${en ? "dv-on" : ""}" id="dv-toggle">${en ? "Telemetry: ON" : "Enable Telemetry"}</button><button type="button" class="xb" id="dv-close" aria-label="Close">${ICON_CLOSE}</button></div></div>`
       + anomBlock
       + (sRows ? `<div class="dv-sec"><h3>Stage Waterfall Percentiles (${total} traces)</h3><table class="dv-tbl"><thead><tr><th>Stage / Metric</th><th class="r">p50</th><th class="r">p95</th><th class="r">Max</th></tr></thead><tbody>${sRows}</tbody></table></div>` : "")

@@ -266,3 +266,4 @@ csrc/cpu/cpu_attn_dispatch_generated.h
 *.pdb
 *.obj
 win-sm120/truenas-kv-server/target/
+win-sm120/rust-serve/logs/
