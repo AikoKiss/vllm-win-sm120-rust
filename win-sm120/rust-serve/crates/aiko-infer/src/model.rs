@@ -234,6 +234,128 @@ pub struct ModelScratch {
     pub max_t: usize,
 }
 
+impl KvStatePool {
+    pub fn total_vram_bytes(&self) -> (u64, u64) {
+        let kv_only: u64 = self
+            .dsa_kv
+            .iter()
+            .chain(self.dsa_idx_k.iter())
+            .map(|b| b.bytes as u64)
+            .sum::<u64>()
+            + self.mtp_kv_bf16.as_ref().map_or(0, |b| b.bytes as u64)
+            + self.mtp_idx_k.as_ref().map_or(0, |b| b.bytes as u64);
+        let gdp_only: u64 = self
+            .gdp_conv
+            .iter()
+            .chain(self.gdp_ssm.iter())
+            .map(|b| b.bytes as u64)
+            .sum();
+        (kv_only + gdp_only, kv_only)
+    }
+}
+
+impl ModelScratch {
+    pub fn total_vram_bytes(&self) -> u64 {
+        (self.ids_i32.bytes
+            + self.pos_i32.bytes
+            + self.qsl_i32.bytes
+            + self.state_idx_i32.bytes
+            + self.has_init_u8.bytes
+            + self.decode_meta_dev.bytes
+            + self.verify_meta_dev.bytes
+            + self.mtp_meta_dev.bytes
+            + self.streams.bytes
+            + self.new_streams.bytes
+            + self.norm_x.bytes
+            + self.sc_x.bytes
+            + self.target_hidden_save.bytes
+            + self.mtp_emb.bytes
+            + self.mtp_cat.bytes
+            + self.mtp_res0.bytes
+            + self.mtp_res1.bytes
+            + self.mtp_h_out.bytes
+            + self.mtp_step_h_in.bytes
+            + self.qkv.bytes
+            + self.gate_buf.bytes
+            + self.decay_beta_buf.bytes
+            + self.q_norm.bytes
+            + self.k_exp.bytes
+            + self.v_exp.bytes
+            + self.g_exp.bytes
+            + self.beta_exp.bytes
+            + self.gdp_rec.bytes
+            + self.attn_out.bytes
+            + self.attn_norm_out.bytes
+            + self.proj_out.bytes
+            + self.ffn_h.bytes
+            + self.router_logits.bytes
+            + self.topk_w.bytes
+            + self.topk_ids.bytes
+            + self.latent_in.bytes
+            + self.moe_inter.bytes
+            + self.latent_out.bytes
+            + self.routed_out.bytes
+            + self.shared_out.bytes
+            + self.mqa_qkv.bytes
+            + self.mqa_q.bytes
+            + self.kv_bf16_ws.bytes
+            + self.idx_q_in.bytes
+            + self.idx_q.bytes
+            + self.idx_q_fp8.bytes
+            + self.idx_kw.bytes
+            + self.idx_w_f32.bytes
+            + self.idx_scores.bytes
+            + self.idx_topk_ids.bytes
+            + self.idx_row_ends.bytes
+            + self.moe_grouped_meta.bytes
+            + self.moe_cutlass_meta.bytes
+            + self.moe_a_fp8.bytes
+            + self.moe_a_sf.bytes
+            + self.moe_h_bf16.bytes
+            + self.moe_h_fp8.bytes
+            + self.moe_h_sf.bytes
+            + self.moe_cutlass_ws.bytes
+            + self.act_fp8.bytes
+            + self.act_sf.bytes
+            + self.lt_ws.bytes
+            + self.side_lt_ws.bytes
+            + self.lm_logits_f32.bytes
+            + self.filter_out_dev.bytes
+            + self.filter_ws_max.bytes
+            + self.filter_ws_idx.bytes
+            + self.scr_ub.bytes
+            + self.scr_meta.bytes
+            + self.scr_cand_ids.bytes
+            + self.scr_cand_logits.bytes
+            + self.scr_q_dense.bytes
+            + self.scr_xq8.bytes
+            + self.scr_xs.bytes
+            + self.scr_xrn.bytes
+            + self.draft_cand_cnt.bytes
+            + self.draft_cand_ids.bytes
+            + self.draft_cand_probs.bytes
+            + self.scr_params_dev.bytes
+            + self.batch_slots_i32.bytes
+            + self.batch_tok_seq_i32.bytes
+            + self.batch_block_tables_i32.bytes
+            + self.batch_qsl_i32.bytes
+            + self.batch_prev_slot_i32.bytes
+            + self.batch_dst_slots_i32.bytes
+            + self.batch_has_init_u8.bytes
+            + self.batch_gather_idx_i32.bytes
+            + self.batch_last_idx_i32.bytes
+            + self.batch_mtp_ids_i32.bytes
+            + self.batch_mtp_pos_i32.bytes
+            + self.batch_mtp_slots_i32.bytes
+            + self.batch_mtp_tok_seq_i32.bytes
+            + self.batch_mtp_h_in.bytes
+            + self.batch_verify_ids_i32.bytes
+            + self.batch_scr_params.bytes
+            + self.batch_meta_dev.bytes
+            + self.last_h_stage.bytes) as u64
+    }
+}
+
 pub struct DecodeGraphCache {
     pub exec: CudaGraphExec,
     pub inv_temp_bits: u32,
@@ -433,6 +555,66 @@ impl Drop for NemoChonkModel {
 }
 
 impl NemoChonkModel {
+    pub fn memory_breakdown(
+        &self,
+        gpu_index: u32,
+        host_vision_bytes: u64,
+        disable_mtp: bool,
+    ) -> crate::engine::EngineMemoryBreakdown {
+        let (df_w, df_kv, df_sc) = self
+            .dflash
+            .as_ref()
+            .map_or((0u64, 0u64, 0u64), |d| d.memory_breakdown());
+        let gpu_weight_bytes = self.w.total_vram_bytes + df_w;
+        let aux_fast = self.w.fast_path_aux_vram_bytes();
+        let gpu_base_weight_bytes = gpu_weight_bytes.saturating_sub(aux_fast);
+        let gpu_routed_moe_bytes = self.w.routed_moe_vram_bytes();
+        let gpu_trunk_and_drafter_bytes = gpu_weight_bytes.saturating_sub(gpu_routed_moe_bytes);
+        let (kv_total, kv_only) = self.kv.total_vram_bytes();
+        let kv_cache_bytes = kv_total + df_kv;
+        let gpu_scratch_bytes = self.sc.total_vram_bytes() + df_sc;
+        let bytes_per_kv_block = if self.kv.num_kv_blocks > 0 {
+            kv_only / (self.kv.num_kv_blocks as u64)
+        } else {
+            0
+        };
+        let num_layers = self.w.blocks.len();
+        let num_moe_layers = self.w.blocks.iter().filter(|b| b.moe.is_some()).count();
+        let num_experts = self.w.cfg.moe.num_experts;
+        let top_k_experts = self.w.cfg.moe.num_experts_per_tok;
+        let (spec_method, spec_k) = if let Some(ref df) = self.dflash {
+            ("DFlash-2", df.w.cfg.num_spec_tokens())
+        } else if !disable_mtp && self.w.mtp.is_some() {
+            ("MTP", MAX_SPEC_K)
+        } else {
+            ("none", 0)
+        };
+        crate::engine::EngineMemoryBreakdown {
+            gpu_index,
+            gpu_weight_bytes,
+            gpu_base_weight_bytes,
+            gpu_routed_moe_bytes,
+            gpu_trunk_and_drafter_bytes,
+            kv_cache_bytes,
+            gpu_scratch_bytes,
+            host_embedding_bytes: 0,
+            host_vision_bytes,
+            host_weight_bytes: 0,
+            ssd_spill_bytes: 0,
+            ssd_spill_items: 0,
+            bytes_per_kv_block,
+            bytes_per_state_slot: 0,
+            num_layers,
+            num_moe_layers,
+            num_experts,
+            top_k_experts,
+            total_routed_experts: num_moe_layers * num_experts,
+            max_concurrent_slots: MAX_BATCH_SEQS,
+            spec_method,
+            spec_k,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         drv: Arc<CudaDriver>,

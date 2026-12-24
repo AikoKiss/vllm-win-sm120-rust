@@ -153,6 +153,54 @@ pub struct LoadedWeights {
     pub total_vram_bytes: u64,
 }
 
+impl LoadedWeights {
+    pub fn routed_moe_vram_bytes(&self) -> u64 {
+        let mut s = 0u64;
+        for b in &self.blocks {
+            if let Some(ref m) = b.moe {
+                s += (m.experts_w1_fp4.bytes
+                    + m.experts_w1_sf.bytes
+                    + m.experts_w2_fp4.bytes
+                    + m.experts_w2_sf.bytes) as u64;
+            }
+        }
+        if let Some(ref mtp) = self.mtp {
+            s += (mtp.experts_w1_fp4.bytes
+                + mtp.experts_w1_sf.bytes
+                + mtp.experts_w2_fp4.bytes
+                + mtp.experts_w2_sf.bytes) as u64;
+        }
+        s
+    }
+
+    pub fn fast_path_aux_vram_bytes(&self) -> u64 {
+        let mut s = self.output_c12.as_ref().map_or(0u64, |b| b.bytes as u64);
+        if let Some(ref scr) = self.screened_lm_head {
+            s += (scr.w_q8.bytes
+                + scr.w_scale_g32.bytes
+                + scr.w_res_norm_g32.bytes
+                + scr.w_q8_norm_g32.bytes
+                + scr.w_q6_lo.bytes
+                + scr.w_q6_hi.bytes
+                + scr.w_scale_g64.bytes
+                + scr.w_res_norm_int6.bytes
+                + scr.w_had1bit.bytes
+                + scr.w_had1bit_alpha.bytes) as u64;
+        }
+        for b in &self.blocks {
+            if let Some(ref m) = b.moe {
+                s += m.up_proj_c12.as_ref().map_or(0u64, |x| x.bytes as u64);
+            }
+        }
+        if let Some(ref mtp) = self.mtp {
+            s += mtp.gate_c12.as_ref().map_or(0u64, |x| x.bytes as u64)
+                + mtp.down_proj_c12.as_ref().map_or(0u64, |x| x.bytes as u64)
+                + mtp.up_proj_c12.as_ref().map_or(0u64, |x| x.bytes as u64);
+        }
+        s
+    }
+}
+
 struct TensorLoc {
     shard: String,
     start: usize,

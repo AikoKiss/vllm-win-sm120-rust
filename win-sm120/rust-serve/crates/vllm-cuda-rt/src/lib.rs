@@ -59,6 +59,9 @@ pub struct NvmlClockStatus {
 pub struct NvmlFullTelemetry {
     pub index: u32,
     pub name: String,
+    pub bus_id: String,
+    pub driver_version: String,
+    pub cuda_version: String,
     pub util_gpu: Option<u32>,
     pub mem_used: Option<u64>,
     pub mem_total: Option<u64>,
@@ -155,6 +158,17 @@ struct NvmlClockOffsetV1 {
     max_clock_offset_mhz: i32,
 }
 
+#[repr(C)]
+struct NvmlPciInfoV3 {
+    bus_id_legacy: [u8; 16],
+    domain: u32,
+    bus: u32,
+    device: u32,
+    pci_device_id: u32,
+    pci_subsystem_id: u32,
+    bus_id: [u8; 32],
+}
+
 struct CudaApi {
     _lib: Library,
     cu_ctx_set_limit: unsafe extern "C" fn(u32, usize) -> i32,
@@ -193,6 +207,9 @@ struct NvmlApi {
     get_pcie_throughput: Option<unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32>,
     get_throttle: Option<unsafe extern "C" fn(*mut c_void, *mut u64) -> i32>,
     get_clock_offsets: Option<unsafe extern "C" fn(*mut c_void, *mut NvmlClockOffsetV1) -> i32>,
+    get_driver_ver: Option<unsafe extern "C" fn(*mut u8, u32) -> i32>,
+    get_cuda_ver: Option<unsafe extern "C" fn(*mut i32) -> i32>,
+    get_pci_info: Option<unsafe extern "C" fn(*mut c_void, *mut NvmlPciInfoV3) -> i32>,
 }
 
 static CUDA_API: OnceLock<Option<CudaApi>> = OnceLock::new();
@@ -281,10 +298,22 @@ fn nvml() -> Option<&'static NvmlApi> {
                 .map(|s| *s);
             let get_pcie_throughput = lib.get(b"nvmlDeviceGetPcieThroughput\0").ok().map(|s| *s);
             let get_throttle = lib
-                .get(b"nvmlDeviceGetCurrentClocksThrottleReasons\0")
+                .get(b"nvmlDeviceGetCurrentClocksEventReasons\0")
+                .or_else(|_| lib.get(b"nvmlDeviceGetCurrentClocksThrottleReasons\0"))
                 .ok()
                 .map(|s| *s);
             let get_clock_offsets = lib.get(b"nvmlDeviceGetClockOffsets\0").ok().map(|s| *s);
+            let get_driver_ver = lib.get(b"nvmlSystemGetDriverVersion\0").ok().map(|s| *s);
+            let get_cuda_ver = lib
+                .get(b"nvmlSystemGetCudaDriverVersion_v2\0")
+                .or_else(|_| lib.get(b"nvmlSystemGetCudaDriverVersion\0"))
+                .ok()
+                .map(|s| *s);
+            let get_pci_info = lib
+                .get(b"nvmlDeviceGetPciInfo_v3\0")
+                .or_else(|_| lib.get(b"nvmlDeviceGetPciInfo\0"))
+                .ok()
+                .map(|s| *s);
             Some(NvmlApi {
                 _lib: lib,
                 get_count,
@@ -305,6 +334,9 @@ fn nvml() -> Option<&'static NvmlApi> {
                 get_pcie_throughput,
                 get_throttle,
                 get_clock_offsets,
+                get_driver_ver,
+                get_cuda_ver,
+                get_pci_info,
             })
         })
         .as_ref()
@@ -549,6 +581,33 @@ pub fn query_nvml_full_telemetry(device_index: u32) -> NvmlFullTelemetry {
             if f(h, buf.as_mut_ptr(), buf.len() as u32) == 0 {
                 let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
                 out.name = String::from_utf8_lossy(&buf[..end]).into_owned();
+            }
+        }
+        if let Some(f) = n.get_pci_info {
+            let mut pci = NvmlPciInfoV3 {
+                bus_id_legacy: [0; 16],
+                domain: 0,
+                bus: 0,
+                device: 0,
+                pci_device_id: 0,
+                pci_subsystem_id: 0,
+                bus_id: [0; 32],
+            };
+            if f(h, &mut pci) == 0 {
+                out.bus_id = format!("{:04x}:{:02x}:{:02x}.0", pci.domain, pci.bus, pci.device);
+            }
+        }
+        if let Some(f) = n.get_driver_ver {
+            let mut buf = [0u8; 80];
+            if f(buf.as_mut_ptr(), buf.len() as u32) == 0 {
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                out.driver_version = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+            }
+        }
+        if let Some(f) = n.get_cuda_ver {
+            let mut ver = 0i32;
+            if f(&mut ver) == 0 && ver > 0 {
+                out.cuda_version = format!("{}.{}", ver / 1000, (ver % 1000) / 10);
             }
         }
         if let Some(f) = n.get_util {

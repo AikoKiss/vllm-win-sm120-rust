@@ -261,6 +261,37 @@ struct Q4C12Weights {
     layers: Vec<Q4C12Layer>,
 }
 
+impl Q4C12Weights {
+    fn total_bytes(&self) -> u64 {
+        let mut s = self.lm_head.as_ref().map_or(0u64, |b| b.bytes as u64)
+            + self.final_hc_down.as_ref().map_or(0u64, |b| b.bytes as u64)
+            + self.final_hc_up.as_ref().map_or(0u64, |b| b.bytes as u64);
+        for l in &self.layers {
+            for b in [
+                &l.attn_hc_di,
+                &l.attn_hc_up,
+                &l.mlp_hc_di,
+                &l.mlp_hc_up,
+                &l.ple_key,
+                &l.ple_val,
+                &l.gdn_in,
+                &l.gdn_out,
+                &l.qsa_qkv,
+                &l.qsa_o,
+                &l.qsa_idx_qk,
+                &l.moe_in,
+                &l.sh_down,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                s += b.bytes as u64;
+            }
+        }
+        s
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_encode_c12(
     drv: &CudaDriver,
@@ -672,6 +703,175 @@ impl Drop for Qwen4Model {
 }
 
 impl Qwen4Model {
+    pub fn memory_breakdown(&self, gpu_index: u32) -> crate::engine::EngineMemoryBreakdown {
+        let (w_tot, w_base, routed_moe) = self.w.gpu_weight_breakdown();
+        let c12_bytes = self.c12.total_bytes();
+        let (scr_w_bytes, scr_ws_bytes) = self.screened_lm.as_ref().map_or((0u64, 0u64), |s| {
+            let wb = (s.w_q6_lo.bytes
+                + s.w_q6_hi.bytes
+                + s.w_scale_g64.bytes
+                + s.w_res_norm_int6.bytes) as u64;
+            let wsb = (s.ws_ub.bytes
+                + s.ws_lb.bytes
+                + s.ws_meta.bytes
+                + s.ws_cand_ids.bytes
+                + s.ws_cand_vals.bytes) as u64;
+            (wb, wsb)
+        });
+        let (df_w, df_kv, df_sc) = self
+            .dflash
+            .as_ref()
+            .map_or((0u64, 0u64, 0u64), |d| d.memory_breakdown());
+
+        let gpu_weight_bytes = w_tot + c12_bytes + scr_w_bytes + df_w;
+        let gpu_base_weight_bytes = w_base + df_w;
+        let gpu_routed_moe_bytes = routed_moe;
+        let gpu_trunk_and_drafter_bytes = gpu_weight_bytes.saturating_sub(gpu_routed_moe_bytes);
+
+        let qsa_kv_bytes: u64 = self
+            .qsa_k_cache
+            .iter()
+            .chain(self.qsa_v_cache.iter())
+            .chain(self.qsa_idx_raw_k.iter())
+            .chain(self.qsa_idx_comp_k.iter())
+            .map(|b| b.bytes as u64)
+            .sum();
+        let gdn_state_bytes: u64 = self
+            .gdn_conv
+            .iter()
+            .chain(self.gdn_ssm.iter())
+            .map(|b| b.bytes as u64)
+            .sum();
+        let ple_state_bytes = (self.ple_history.bytes + self.ple_hist_bak.bytes) as u64;
+        let kv_cache_bytes = qsa_kv_bytes + gdn_state_bytes + ple_state_bytes + df_kv;
+
+        let wy_bytes = self.gdn_wy_w.as_ref().map_or(0, |b| b.bytes)
+            + self.gdn_wy_u.as_ref().map_or(0, |b| b.bytes)
+            + self.gdn_wy_l.as_ref().map_or(0, |b| b.bytes);
+        let model_sc = (self.lt_ws.bytes
+            + self.r_buf.bytes
+            + self.r_norm.bytes
+            + self.hc_fused.bytes
+            + self.hc_lo.bytes
+            + self.hc_gate.bytes
+            + self.hc_inject.bytes
+            + self.mixed.bytes
+            + self.block_out.bytes
+            + self.ple_emb_dev.bytes
+            + self.ple_key.bytes
+            + self.ple_val.bytes
+            + self.ple_gate_tmp.bytes
+            + self.ple_norm_gated.bytes
+            + self.gdn_in_fused.bytes
+            + self.gdn_qkv_silu_f32.bytes
+            + self.gdn_g_tmp.bytes
+            + self.gdn_beta_tmp.bytes
+            + self.gdn_ssm_out_f32.bytes
+            + wy_bytes
+            + self.gdn_out_bf16.bytes
+            + self.qsa_qkv_fused.bytes
+            + self.qsa_q.bytes
+            + self.qsa_gate.bytes
+            + self.qsa_idx_qk.bytes
+            + self.qsa_sel_groups.bytes
+            + self.qsa_idx_scores.bytes
+            + self.qsa_attn_out.bytes
+            + self.qsa_flash_out.bytes
+            + self.qsa_flash_ml.bytes
+            + self.moe_in_fused.bytes
+            + self.topk_ids.bytes
+            + self.topk_w.bytes
+            + self.moe_inter.bytes
+            + self.moe_u_bf16.bytes
+            + self.moe_down_sorted.bytes
+            + self.moe_sort_meta.bytes
+            + self.moe_cutlass_meta.bytes
+            + self.moe_a_fp4.bytes
+            + self.moe_a_sf.bytes
+            + self.moe_h_fp4.bytes
+            + self.moe_h_sf.bytes
+            + self.moe_cutlass_ws.bytes
+            + self.sh_g.bytes
+            + self.sh_o.bytes
+            + self.sh_gate_logit.bytes
+            + self.logits_f32.bytes
+            + self.filter_out_dev.bytes
+            + self.filter_ws_max.bytes
+            + self.filter_ws_idx.bytes
+            + self.sample_topk_dev.bytes
+            + self.sample_part_ids.bytes
+            + self.sample_part_vals.bytes
+            + self.small_meta_dev.bytes
+            + self.ids_dev.bytes
+            + self.pos_dev.bytes
+            + self.slots_dev.bytes
+            + self.tok_seq_dev.bytes
+            + self.prev_slots_dev.bytes
+            + self.dst_slots_dev.bytes
+            + self.ple_slots_dev.bytes
+            + self.seq_starts_dev.bytes
+            + self.has_init_dev.bytes
+            + self.last_idx_dev.bytes
+            + self.bt_dev.bytes) as u64;
+        let gpu_scratch_bytes = model_sc + scr_ws_bytes + df_sc;
+
+        let (host_embedding_bytes, ssd_spill_bytes, ssd_spill_items) =
+            self.w.ple_table.as_ref().map_or((0, 0, 0), |pt| {
+                let ssd = pt.ssd_spill_bytes();
+                let items = if ssd > 0 { PLE_N_HEADS as u64 } else { 0 };
+                (pt.host_ram_bytes(), ssd, items)
+            });
+
+        let tc = &self.w.cfg.text_config;
+        let num_layers = tc.num_hidden_layers;
+        let num_experts = tc.num_experts;
+        let top_k_experts = tc.num_experts_per_tok;
+        let bytes_per_kv_block = if self.num_kv_blocks > 0 {
+            qsa_kv_bytes / (self.num_kv_blocks as u64)
+        } else {
+            0
+        };
+        let total_state_slots = (self.state_slots + 1).max(1) as u64;
+        let bytes_per_state_slot = (gdn_state_bytes + (self.ple_history.bytes as u64)) / total_state_slots;
+        let snap_count = if self.state_slots >= 20 {
+            4
+        } else if self.state_slots >= 14 {
+            2
+        } else {
+            0
+        };
+        let max_concurrent_slots = (self.state_slots - snap_count).clamp(1, Q4_MAX_BATCH_SEQS);
+        let (spec_method, spec_k) = match &self.dflash {
+            Some(df) => ("DFlash-2", df.w.cfg.num_spec_tokens()),
+            None => ("none", 0),
+        };
+
+        crate::engine::EngineMemoryBreakdown {
+            gpu_index,
+            gpu_weight_bytes,
+            gpu_base_weight_bytes,
+            gpu_routed_moe_bytes,
+            gpu_trunk_and_drafter_bytes,
+            kv_cache_bytes,
+            gpu_scratch_bytes,
+            host_embedding_bytes,
+            host_vision_bytes: 0,
+            host_weight_bytes: 0,
+            ssd_spill_bytes,
+            ssd_spill_items,
+            bytes_per_kv_block,
+            bytes_per_state_slot,
+            num_layers,
+            num_moe_layers: num_layers,
+            num_experts,
+            top_k_experts,
+            total_routed_experts: num_layers * num_experts,
+            max_concurrent_slots,
+            spec_method,
+            spec_k,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         drv: Arc<CudaDriver>,

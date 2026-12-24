@@ -101,6 +101,81 @@ pub struct Qwen4LoadedWeights {
     pub ple_table: Option<PleTable>,
 }
 
+impl Qwen4LoadedWeights {
+    /// Returns `(total_gpu_weight_bytes, base_checkpoint_gpu_bytes, routed_moe_gpu_bytes)`.
+    pub fn gpu_weight_breakdown(&self) -> (u64, u64, u64) {
+        let head_and_emb = (self.embed_tokens.bytes
+            + self.lm_head.bytes
+            + self.final_hc_norm.bytes
+            + self.final_hc_down.bytes
+            + self.final_hc_up.bytes) as u64;
+        let mut total = head_and_emb;
+        let mut base = head_and_emb;
+        let mut routed_moe = 0u64;
+        for l in &self.layers {
+            let hc_b = (l.attn_hc.hc_norm.bytes
+                + l.attn_hc.down_inject.bytes
+                + l.attn_hc.up.bytes
+                + l.mlp_hc.hc_norm.bytes
+                + l.mlp_hc.down_inject.bytes
+                + l.mlp_hc.up.bytes) as u64;
+            let ple_b = l.ple.as_ref().map_or(0u64, |p| {
+                (p.key_proj.bytes
+                    + p.value_proj.bytes
+                    + p.norm_key.bytes
+                    + p.norm_query.bytes
+                    + p.norm_conv.bytes
+                    + p.conv1d.bytes) as u64
+            });
+            let mix_b = match &l.mixer {
+                Qwen4MixerWeights::Gdn(g) => {
+                    (g.in_proj_all.bytes
+                        + g.out_proj.bytes
+                        + g.conv1d.bytes
+                        + g.a_log.bytes
+                        + g.dt_bias.bytes
+                        + g.norm.bytes) as u64
+                }
+                Qwen4MixerWeights::Qsa(q) => {
+                    (q.qkv_proj.bytes
+                        + q.o_proj.bytes
+                        + q.q_norm.bytes
+                        + q.k_norm.bytes
+                        + q.idx_qk_proj.bytes
+                        + q.idx_q_norm.bytes
+                        + q.idx_k_norm.bytes) as u64
+                }
+            };
+            let moe_shared_b = (l.moe.in_proj_all.bytes + l.moe.shared_down.bytes) as u64;
+            let moe_routed_base = (l.moe.w_gate.bytes
+                + l.moe.s_gate.bytes
+                + l.moe.s2_gate.bytes
+                + l.moe.alpha_gate.bytes
+                + l.moe.w_up.bytes
+                + l.moe.s_up.bytes
+                + l.moe.s2_up.bytes
+                + l.moe.alpha_up.bytes
+                + l.moe.u_ratio_gu.bytes
+                + l.moe.inv_in_gu.bytes
+                + l.moe.w_down.bytes
+                + l.moe.s_down.bytes
+                + l.moe.s2_down.bytes
+                + l.moe.alpha_down.bytes
+                + l.moe.inv_in_down.bytes) as u64;
+            let moe_routed_dup = (l.moe.s_gate_swz.bytes
+                + l.moe.s_up_swz.bytes
+                + l.moe.w_gate_up.bytes
+                + l.moe.s_gate_up_swz.bytes
+                + l.moe.s_down_swz.bytes) as u64;
+            let layer_routed = moe_routed_base + moe_routed_dup;
+            routed_moe += layer_routed;
+            base += hc_b + ple_b + mix_b + moe_shared_b + moe_routed_base;
+            total += hc_b + ple_b + mix_b + moe_shared_b + layer_routed;
+        }
+        (total, base, routed_moe)
+    }
+}
+
 struct MappedShard {
     _file: File,
     mmap: Mmap,

@@ -12,7 +12,7 @@ use crate::model::{
     PagedPrefillReq, PromptLogprobRow, KV_BLOCK_SIZE, MAX_BATCH_M, MAX_BATCH_SEQS,
     MAX_BLOCKS_PER_SEQ, MAX_GDP_SLOTS, MAX_SPEC_K,
 };
-use crate::ple::{PleMode, PLE_NGRAM_SIZE};
+use crate::ple::{PleMode, PLE_HIST_BUCKETS, PLE_NGRAM_SIZE};
 use crate::prefix_cache::{PendingGdpSnap, PrefixCache, PrefixMatch};
 use crate::qwen4_config::Qwen4Config;
 use crate::qwen4_loader::load_qwen4_weights;
@@ -127,9 +127,39 @@ impl StopFilter {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct EngineMemoryBreakdown {
+    pub gpu_index: u32,
+    pub gpu_weight_bytes: u64,
+    pub gpu_base_weight_bytes: u64,
+    pub gpu_routed_moe_bytes: u64,
+    pub gpu_trunk_and_drafter_bytes: u64,
+    pub kv_cache_bytes: u64,
+    pub gpu_scratch_bytes: u64,
+    pub host_embedding_bytes: u64,
+    pub host_vision_bytes: u64,
+    pub host_weight_bytes: u64,
+    pub ssd_spill_bytes: u64,
+    pub ssd_spill_items: u64,
+    pub bytes_per_kv_block: u64,
+    pub bytes_per_state_slot: u64,
+    pub num_layers: usize,
+    pub num_moe_layers: usize,
+    pub num_experts: usize,
+    pub top_k_experts: usize,
+    pub total_routed_experts: usize,
+    pub max_concurrent_slots: usize,
+    pub spec_method: &'static str,
+    pub spec_k: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct EngineTelemetrySnapshot {
     pub prefix_cache_hits: u64,
     pub prefix_cache_queries: u64,
+    pub prefix_cache_parked: u64,
+    pub prefix_cache_bytes: u64,
+    pub prefix_cache_evictions: u64,
+    pub prefix_cache_last_restored: u64,
     pub spec_drafts: u64,
     pub spec_draft_tokens: u64,
     pub spec_accepted_tokens: u64,
@@ -138,12 +168,42 @@ pub struct EngineTelemetrySnapshot {
     pub num_requests_waiting: u64,
     pub kv_blocks_used: u64,
     pub kv_blocks_total: u64,
+    pub forward_tokens_total: u64,
+    pub forward_steps_total: u64,
+    pub ple_bucket_hits: [u64; PLE_HIST_BUCKETS],
 }
 
-#[derive(Default)]
+impl Default for EngineTelemetrySnapshot {
+    fn default() -> Self {
+        Self {
+            prefix_cache_hits: 0,
+            prefix_cache_queries: 0,
+            prefix_cache_parked: 0,
+            prefix_cache_bytes: 0,
+            prefix_cache_evictions: 0,
+            prefix_cache_last_restored: 0,
+            spec_drafts: 0,
+            spec_draft_tokens: 0,
+            spec_accepted_tokens: 0,
+            dynamic_mtp_k: 0,
+            num_requests_running: 0,
+            num_requests_waiting: 0,
+            kv_blocks_used: 0,
+            kv_blocks_total: 0,
+            forward_tokens_total: 0,
+            forward_steps_total: 0,
+            ple_bucket_hits: [0; PLE_HIST_BUCKETS],
+        }
+    }
+}
+
 pub struct EngineTelemetry {
     pub prefix_cache_hits: AtomicU64,
     pub prefix_cache_queries: AtomicU64,
+    pub prefix_cache_parked: AtomicU64,
+    pub prefix_cache_bytes: AtomicU64,
+    pub prefix_cache_evictions: AtomicU64,
+    pub prefix_cache_last_restored: AtomicU64,
     pub spec_drafts: AtomicU64,
     pub spec_draft_tokens: AtomicU64,
     pub spec_accepted_tokens: AtomicU64,
@@ -152,13 +212,50 @@ pub struct EngineTelemetry {
     pub num_requests_waiting: AtomicU64,
     pub kv_blocks_used: AtomicU64,
     pub kv_blocks_total: AtomicU64,
+    pub forward_tokens_total: AtomicU64,
+    pub forward_steps_total: AtomicU64,
+    pub ple_buckets: Option<Arc<[AtomicU64; PLE_HIST_BUCKETS]>>,
+}
+
+impl Default for EngineTelemetry {
+    fn default() -> Self {
+        Self {
+            prefix_cache_hits: AtomicU64::new(0),
+            prefix_cache_queries: AtomicU64::new(0),
+            prefix_cache_parked: AtomicU64::new(0),
+            prefix_cache_bytes: AtomicU64::new(0),
+            prefix_cache_evictions: AtomicU64::new(0),
+            prefix_cache_last_restored: AtomicU64::new(0),
+            spec_drafts: AtomicU64::new(0),
+            spec_draft_tokens: AtomicU64::new(0),
+            spec_accepted_tokens: AtomicU64::new(0),
+            dynamic_mtp_k: AtomicU64::new(0),
+            num_requests_running: AtomicU64::new(0),
+            num_requests_waiting: AtomicU64::new(0),
+            kv_blocks_used: AtomicU64::new(0),
+            kv_blocks_total: AtomicU64::new(0),
+            forward_tokens_total: AtomicU64::new(0),
+            forward_steps_total: AtomicU64::new(0),
+            ple_buckets: None,
+        }
+    }
 }
 
 impl EngineTelemetry {
     pub fn snapshot(&self) -> EngineTelemetrySnapshot {
+        let mut ple_bucket_hits = [0u64; PLE_HIST_BUCKETS];
+        if let Some(ref b) = self.ple_buckets {
+            for (i, a) in b.iter().enumerate() {
+                ple_bucket_hits[i] = a.load(Ordering::Relaxed);
+            }
+        }
         EngineTelemetrySnapshot {
             prefix_cache_hits: self.prefix_cache_hits.load(Ordering::Relaxed),
             prefix_cache_queries: self.prefix_cache_queries.load(Ordering::Relaxed),
+            prefix_cache_parked: self.prefix_cache_parked.load(Ordering::Relaxed),
+            prefix_cache_bytes: self.prefix_cache_bytes.load(Ordering::Relaxed),
+            prefix_cache_evictions: self.prefix_cache_evictions.load(Ordering::Relaxed),
+            prefix_cache_last_restored: self.prefix_cache_last_restored.load(Ordering::Relaxed),
             spec_drafts: self.spec_drafts.load(Ordering::Relaxed),
             spec_draft_tokens: self.spec_draft_tokens.load(Ordering::Relaxed),
             spec_accepted_tokens: self.spec_accepted_tokens.load(Ordering::Relaxed),
@@ -167,6 +264,9 @@ impl EngineTelemetry {
             num_requests_waiting: self.num_requests_waiting.load(Ordering::Relaxed),
             kv_blocks_used: self.kv_blocks_used.load(Ordering::Relaxed),
             kv_blocks_total: self.kv_blocks_total.load(Ordering::Relaxed),
+            forward_tokens_total: self.forward_tokens_total.load(Ordering::Relaxed),
+            forward_steps_total: self.forward_steps_total.load(Ordering::Relaxed),
+            ple_bucket_hits,
         }
     }
 }
@@ -251,6 +351,7 @@ pub struct AikoNativeEngine {
     pub stream_sync_mode: &'static str,
     pub sm_arch: u32,
     pub supports_cluster_launch: bool,
+    pub mem_info: EngineMemoryBreakdown,
     pub telemetry: Arc<EngineTelemetry>,
     req_tx: Mutex<Option<mpsc::Sender<WorkerSubmit>>>,
     worker_handle: Mutex<Option<JoinHandle<()>>>,
@@ -985,7 +1086,14 @@ fn run_solo_bs1_or_promote(
         telemetry
             .prefix_cache_hits
             .fetch_add(hit_tokens as u64, Ordering::Relaxed);
+        telemetry
+            .prefix_cache_last_restored
+            .store(hit_tokens as u64, Ordering::Relaxed);
     }
+    telemetry
+        .forward_tokens_total
+        .fetch_add(prompt_len.saturating_sub(hit_tokens).max(1) as u64, Ordering::Relaxed);
+    telemetry.forward_steps_total.fetch_add(1, Ordering::Relaxed);
 
     let params = sub.params.clone();
     let greedy = params.temperature <= 0.0;
@@ -1462,6 +1570,10 @@ fn run_solo_bs1_or_promote(
         telemetry
             .dynamic_mtp_k
             .store(mtp_ctrl.current_k as u64, Ordering::Relaxed);
+        telemetry
+            .forward_tokens_total
+            .fetch_add((k + 1) as u64, Ordering::Relaxed);
+        telemetry.forward_steps_total.fetch_add(1, Ordering::Relaxed);
 
         let emit_len = emitted.len().min(rem);
         let will_stop = emitted[..emit_len].contains(&tok.eos_id)
@@ -1735,6 +1847,10 @@ fn run_solo_dflash2_bs1(
         telemetry
             .dynamic_mtp_k
             .store(k_steps as u64, Ordering::Relaxed);
+        telemetry
+            .forward_tokens_total
+            .fetch_add((k_steps + 1) as u64, Ordering::Relaxed);
+        telemetry.forward_steps_total.fetch_add(1, Ordering::Relaxed);
 
         let rem = params.max_tokens - generated;
         let emit_len = emitted.len().min(rem);
@@ -1916,7 +2032,24 @@ fn gpu_worker_loop(
         if active.is_empty() && pending.is_empty() {
             telemetry.num_requests_running.store(0, Ordering::Relaxed);
             telemetry.num_requests_waiting.store(0, Ordering::Relaxed);
-            telemetry.kv_blocks_used.store(0, Ordering::Relaxed);
+            telemetry
+                .kv_blocks_used
+                .store(pools.kv_used(), Ordering::Relaxed);
+            let (_, kv_only_b) = model.kv.total_vram_bytes();
+            let blk_b = if model.kv.num_kv_blocks > 0 {
+                kv_only_b / (model.kv.num_kv_blocks as u64)
+            } else {
+                0
+            };
+            telemetry
+                .prefix_cache_parked
+                .store(pools.prefix_cache.gdp_snap_count() as u64, Ordering::Relaxed);
+            telemetry
+                .prefix_cache_bytes
+                .store(pools.prefix_cache.total_parked_bytes(blk_b), Ordering::Relaxed);
+            telemetry
+                .prefix_cache_evictions
+                .store(pools.prefix_cache.eviction_count(), Ordering::Relaxed);
             match rx.recv() {
                 Ok(sub) => {
                     pending.push_back(sub);
@@ -2252,15 +2385,24 @@ fn gpu_worker_loop(
                     .iter()
                     .all(|s| is_screened_compatible(&s.params) && s.top_logprobs_k == 0);
             for (s, pm) in adm_ok.iter().zip(adm_pmatch.iter()) {
+                let hit_toks = pm.as_ref().map_or(0, |m| m.hit_tokens());
                 telemetry
                     .prefix_cache_queries
                     .fetch_add(s.prompt_tokens.len() as u64, Ordering::Relaxed);
-                if let Some(m) = pm {
+                if hit_toks > 0 {
                     telemetry
                         .prefix_cache_hits
-                        .fetch_add(m.hit_tokens() as u64, Ordering::Relaxed);
+                        .fetch_add(hit_toks as u64, Ordering::Relaxed);
+                    telemetry
+                        .prefix_cache_last_restored
+                        .store(hit_toks as u64, Ordering::Relaxed);
                 }
+                telemetry.forward_tokens_total.fetch_add(
+                    s.prompt_tokens.len().saturating_sub(hit_toks).max(1) as u64,
+                    Ordering::Relaxed,
+                );
             }
+            telemetry.forward_steps_total.fetch_add(1, Ordering::Relaxed);
             let mut single_stage_slot: Option<i32> = None;
             let pf_reqs: Vec<PagedPrefillReq<'_>> = adm_ok
                 .iter()
@@ -2968,6 +3110,10 @@ fn gpu_worker_loop(
                     telemetry
                         .spec_accepted_tokens
                         .fetch_add(total_acc, Ordering::Relaxed);
+                    telemetry
+                        .forward_tokens_total
+                        .fetch_add((b_cnt * (k + 1)) as u64, Ordering::Relaxed);
+                    telemetry.forward_steps_total.fetch_add(1, Ordering::Relaxed);
                 }
 
                 // CPU detokenize & SSE streaming (overlaps 100% with GPU MTP update!).
@@ -3083,6 +3229,7 @@ struct Q4PrefixEntry {
 struct Q4PrefixCache {
     cap: usize,
     tick: u64,
+    evictions: u64,
     free_snaps: Vec<i32>,
     entries: Vec<Q4PrefixEntry>,
 }
@@ -3093,9 +3240,23 @@ impl Q4PrefixCache {
         Self {
             cap: snap_count,
             tick: 0,
+            evictions: 0,
             free_snaps,
             entries: Vec::with_capacity(snap_count),
         }
+    }
+
+    fn sync_telemetry(&self, telemetry: &EngineTelemetry, bytes_per_blk: u64, bytes_per_slot: u64) {
+        let parked = self.entries.len() as u64;
+        let total_blks: u64 = self.entries.iter().map(|e| e.kv_blocks.len() as u64).sum();
+        let bytes = total_blks
+            .saturating_mul(bytes_per_blk)
+            .saturating_add(parked.saturating_mul(bytes_per_slot));
+        telemetry.prefix_cache_parked.store(parked, Ordering::Relaxed);
+        telemetry.prefix_cache_bytes.store(bytes, Ordering::Relaxed);
+        telemetry
+            .prefix_cache_evictions
+            .store(self.evictions, Ordering::Relaxed);
     }
 
     fn lookup(&mut self, prompt: &[u32]) -> Option<(usize, i32, Vec<i32>)> {
@@ -3145,6 +3306,7 @@ impl Q4PrefixCache {
             .min_by_key(|(_, e)| e.last_used)?;
         let evicted = self.entries.swap_remove(evict_idx);
         q4_release_blocks(free_blks, block_refs, evicted.kv_blocks);
+        self.evictions = self.evictions.saturating_add(1);
         Some(evicted.snap_slot)
     }
 
@@ -3333,7 +3495,9 @@ fn run_qwen4_solo_dflash2_bs1(
         return Err("Qwen4 need at least block_size+1 state slots for DFlash-2".to_string());
     }
     // Zero-cost DFlash-2 prefix cache hit when cached prefix matches `model.last_df_tokens`.
-    telemetry.prefix_cache_queries.fetch_add(1, Ordering::Relaxed);
+    telemetry
+        .prefix_cache_queries
+        .fetch_add(prompt_len as u64, Ordering::Relaxed);
     let common_df = model
         .last_df_tokens
         .iter()
@@ -3356,7 +3520,12 @@ fn run_qwen4_solo_dflash2_bs1(
                     free_slots.push(commit_slot);
                     return Err(e);
                 }
-                telemetry.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+                telemetry
+                    .prefix_cache_hits
+                    .fetch_add(cached as u64, Ordering::Relaxed);
+                telemetry
+                    .prefix_cache_last_restored
+                    .store(cached as u64, Ordering::Relaxed);
                 (cached, bt)
             }
             None => {
@@ -3373,6 +3542,13 @@ fn run_qwen4_solo_dflash2_bs1(
             }
         }
     };
+    telemetry.num_requests_running.store(1, Ordering::Relaxed);
+    telemetry
+        .kv_blocks_used
+        .store((model.num_kv_blocks - free_blks.len()) as u64, Ordering::Relaxed);
+    telemetry
+        .dynamic_mtp_k
+        .store((blk.saturating_sub(1)) as u64, Ordering::Relaxed);
     let mut scratch_slots: Vec<i32> = (0..blk).map(|_| free_slots.pop().unwrap()).collect();
 
     let temp = if sub.params.temperature <= 0.0 {
@@ -3428,6 +3604,10 @@ fn run_qwen4_solo_dflash2_bs1(
             block_refs,
         );
     }
+    telemetry
+        .forward_tokens_total
+        .fetch_add(prompt_len.saturating_sub(start_pos).max(1) as u64, Ordering::Relaxed);
+    telemetry.forward_steps_total.fetch_add(1, Ordering::Relaxed);
     let req_seed = sub.params.seed.unwrap_or_else(fresh_request_seed);
     let first_tok = match model.sample_last_post_prefill(
         use_scr_pf,
@@ -3562,6 +3742,10 @@ fn run_qwen4_solo_dflash2_bs1(
         telemetry.spec_drafts.fetch_add(1, Ordering::Relaxed);
         telemetry.spec_draft_tokens.fetch_add((blk - 1) as u64, Ordering::Relaxed);
         telemetry.spec_accepted_tokens.fetch_add(n_acc as u64, Ordering::Relaxed);
+        telemetry
+            .forward_tokens_total
+            .fetch_add(blk as u64, Ordering::Relaxed);
+        telemetry.forward_steps_total.fetch_add(1, Ordering::Relaxed);
 
         let mut hist_stream = Vec::with_capacity(n_acc + 1);
         hist_stream.push(anchor_tok);
@@ -3672,8 +3856,17 @@ fn qwen4_gpu_worker_loop(
         model.num_kv_blocks
     );
 
+    let q4_mem = model.memory_breakdown(0);
+    let bytes_per_blk = q4_mem.bytes_per_kv_block;
+    let bytes_per_slot = q4_mem.bytes_per_state_slot;
     loop {
         if active.is_empty() && pending.is_empty() {
+            telemetry.num_requests_running.store(0, Ordering::Relaxed);
+            telemetry.num_requests_waiting.store(0, Ordering::Relaxed);
+            telemetry
+                .kv_blocks_used
+                .store((model.num_kv_blocks - free_blks.len()) as u64, Ordering::Relaxed);
+            prefix_cache.sync_telemetry(&telemetry, bytes_per_blk, bytes_per_slot);
             match rx.recv() {
                 Ok(sub) => pending.push_back(sub),
                 Err(_) => break,
@@ -3691,6 +3884,7 @@ fn qwen4_gpu_worker_loop(
         telemetry
             .num_requests_waiting
             .store(pending.len() as u64, Ordering::Relaxed);
+        prefix_cache.sync_telemetry(&telemetry, bytes_per_blk, bytes_per_slot);
 
         // Fast solo BS=1 DFlash-2 path.
         if active.is_empty()
@@ -3744,7 +3938,7 @@ fn qwen4_gpu_worker_loop(
             }
             telemetry
                 .prefix_cache_queries
-                .fetch_add(1, Ordering::Relaxed);
+                .fetch_add(p_len as u64, Ordering::Relaxed);
             let hit = prefix_cache.lookup(&sub.prompt_tokens);
             let (start_pos, bt) = if let Some((cached, hit_snap, hit_blks)) = hit {
                 match q4_alloc_tail_blocks_ref(&mut free_blks, &mut block_refs, &hit_blks, p_len + 1) {
@@ -3755,7 +3949,12 @@ fn qwen4_gpu_worker_loop(
                             let _ = sub.chunk_tx.send(Err(e));
                             continue;
                         }
-                        telemetry.prefix_cache_hits.fetch_add(1, Ordering::Relaxed);
+                        telemetry
+                            .prefix_cache_hits
+                            .fetch_add(cached as u64, Ordering::Relaxed);
+                        telemetry
+                            .prefix_cache_last_restored
+                            .store(cached as u64, Ordering::Relaxed);
                         (cached, bt)
                     }
                     None => {
@@ -4044,7 +4243,7 @@ fn qwen4_gpu_worker_loop(
                     prompt_tokens: seq.prompt_len,
                     completion_tokens: seq.generated,
                     top_logprobs: Vec::new(),
-                    cached_tokens: 0,
+                    cached_tokens: seq.cached_tokens,
                 }));
                 continue;
             }
@@ -4086,6 +4285,10 @@ fn qwen4_gpu_worker_loop(
                 .collect();
             match model.forward_decode_batch(&batch_seqs, &mut next_tokens) {
                 Ok(()) => {
+                    telemetry
+                        .forward_tokens_total
+                        .fetch_add(batch_seqs.len() as u64, Ordering::Relaxed);
+                    telemetry.forward_steps_total.fetch_add(1, Ordering::Relaxed);
                     for (&idx, &next_tok) in live_indices.iter().zip(&next_tokens) {
                         let seq = &mut active[idx];
                         seq.prev_tokens[0] = seq.prev_tokens[1];
@@ -4276,6 +4479,12 @@ impl AikoNativeEngine {
                 local_budget_bytes,
                 opts.dflash_dir.as_deref(),
             )?;
+            let mem_info = model.memory_breakdown(device_id.max(0) as u32);
+            let ple_buckets = model
+                .w
+                .ple_table
+                .as_ref()
+                .map(|pt| Arc::clone(&pt.bucket_hits));
             let effective_max_seq_len = model.max_seq_len;
             let num_kv_blocks = model.num_kv_blocks;
             let total_kv_slots = model.total_kv_slots;
@@ -4288,10 +4497,18 @@ impl AikoNativeEngine {
                 .and_then(|s| s.to_str())
                 .unwrap_or("Qwen4-35B-A3B")
                 .to_string();
-            let telemetry = Arc::new(EngineTelemetry::default());
+            let telemetry = Arc::new(EngineTelemetry {
+                ple_buckets,
+                ..EngineTelemetry::default()
+            });
             telemetry
                 .kv_blocks_total
                 .store(num_kv_blocks as u64, Ordering::Relaxed);
+            if mem_info.spec_k > 0 {
+                telemetry
+                    .dynamic_mtp_k
+                    .store(mem_info.spec_k as u64, Ordering::Relaxed);
+            }
             let (req_tx, req_rx) = mpsc::channel();
             let tok_w = Arc::clone(&tok_q4);
             let tel_w = Arc::clone(&telemetry);
@@ -4315,6 +4532,7 @@ impl AikoNativeEngine {
                 stream_sync_mode,
                 sm_arch,
                 supports_cluster_launch,
+                mem_info,
                 telemetry,
                 req_tx: Mutex::new(Some(req_tx)),
                 worker_handle: Mutex::new(Some(handle)),
@@ -4365,6 +4583,12 @@ impl AikoNativeEngine {
             local_budget_bytes,
             dflash_dir,
         )?;
+        let host_vision_bytes = vision.as_ref().map_or(0u64, |v| v.host_mmap_bytes());
+        let mem_info = model.memory_breakdown(
+            device_id.max(0) as u32,
+            host_vision_bytes,
+            disable_mtp,
+        );
         let effective_max_seq_len = model.kv.max_seq_len;
         let num_kv_blocks = model.kv.num_kv_blocks;
         let total_kv_slots = model.kv.total_kv_slots;
@@ -4381,6 +4605,11 @@ impl AikoNativeEngine {
         telemetry
             .kv_blocks_total
             .store(num_kv_blocks as u64, Ordering::Relaxed);
+        if mem_info.spec_k > 0 {
+            telemetry
+                .dynamic_mtp_k
+                .store(mem_info.spec_k as u64, Ordering::Relaxed);
+        }
         let (req_tx, req_rx) = mpsc::channel();
         let tok_w = Arc::clone(&tokenizer);
         let tel_w = Arc::clone(&telemetry);
@@ -4407,6 +4636,7 @@ impl AikoNativeEngine {
             stream_sync_mode,
             sm_arch,
             supports_cluster_launch,
+            mem_info,
             telemetry,
             req_tx: Mutex::new(Some(req_tx)),
             worker_handle: Mutex::new(Some(handle)),

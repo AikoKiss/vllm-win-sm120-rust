@@ -298,6 +298,13 @@ fn i32_slice_as_bytes(s: &[i32]) -> &[u8] {
 }
 
 impl PixtralVisionEncoder {
+    pub fn host_mmap_bytes(&self) -> u64 {
+        self.locs
+            .values()
+            .map(|l| l.end.saturating_sub(l.start) as u64)
+            .sum()
+    }
+
     /// Open mmap handles strictly for shards containing vision tensors (`0 B` GPU VRAM).
     /// Returns `Ok(None)` if the checkpoint does not contain `vision_encoder.patch_conv.weight`.
     pub fn from_model_dir(

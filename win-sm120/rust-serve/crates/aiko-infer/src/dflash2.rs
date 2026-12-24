@@ -418,6 +418,56 @@ pub struct DFlash2State {
 }
 
 impl DFlash2State {
+    /// Returns `(weight_bytes, kv_cache_bytes, scratch_bytes)` in GPU VRAM.
+    pub fn memory_breakdown(&self) -> (u64, u64, u64) {
+        let wb = self.w.estimated_vram_bytes() as u64;
+        let kvb: u64 = self
+            .k_caches
+            .iter()
+            .chain(self.v_caches.iter())
+            .map(|b| b.bytes as u64)
+            .sum();
+        let scb = (self.tap_buf.bytes
+            + self.ctx_proj.bytes
+            + self.ctx_norm.bytes
+            + self.hidden.bytes
+            + self.residual.bytes
+            + self.conv_tmp.bytes
+            + self.conv_delta.bytes
+            + self.q_buf.bytes
+            + self.k_buf.bytes
+            + self.attn_out.bytes
+            + self.attn_split_o.bytes
+            + self.attn_split_ml.bytes
+            + self.mlp_g.bytes
+            + self.mlp_gu.bytes
+            + self.mlp_o.bytes
+            + self.pred_h.bytes
+            + self.sel_h_proj.bytes
+            + self.edge_scores.bytes
+            + self.cand_ids.bytes
+            + self.unary_logits.bytes
+            + self.logits_bf16.bytes
+            + self.logits_f32.bytes
+            + self.ctx_pos_dev.bytes
+            + self.ctx_slots_dev.bytes
+            + self.draft_meta_dev.bytes
+            + self.draft_tokens_dev.bytes
+            + self.draft_cand_cnt_dev.bytes
+            + self.draft_cand_ids_dev.bytes
+            + self.draft_cand_probs_dev.bytes
+            + self.verify_out_dev.bytes
+            + self.topk_part_ids_dev.bytes
+            + self.topk_part_vals_dev.bytes
+            + self.ver_zmax_dev.bytes
+            + self.ver_argmax_dev.bytes
+            + self.ver_sum_p_dev.bytes
+            + self.ver_topk_ids_dev.bytes
+            + self.ver_topk_vals_dev.bytes
+            + self.linear_bt_dev.bytes) as u64;
+        (wb, kvb, scb)
+    }
+
     pub fn new(
         w: DFlash2Weights,
         drv: &CudaDriver,

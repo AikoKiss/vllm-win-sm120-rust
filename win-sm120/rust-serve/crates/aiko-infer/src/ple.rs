@@ -34,6 +34,7 @@ pub const PLE_HEAD_DIM: usize = 128;
 pub const PLE_ROW_BYTES: usize = PLE_HEAD_DIM * 2; // 256 bytes (BF16)
 pub const PLE_EMBED_DIM: usize = PLE_N_HEADS * PLE_HEAD_DIM; // 2048
 pub const PLE_TOKEN_BYTES: usize = PLE_N_HEADS * PLE_ROW_BYTES; // 4096 bytes
+pub const PLE_HIST_BUCKETS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PleMode {
@@ -327,6 +328,7 @@ pub struct PleTable {
     pub consts: PleHashConsts,
     pub mode: PleMode,
     pub storage: PleStorage,
+    pub bucket_hits: std::sync::Arc<[AtomicU64; PLE_HIST_BUCKETS]>,
 }
 
 impl PleTable {
@@ -376,11 +378,51 @@ impl PleTable {
                 }
             }
         };
+        let bucket_hits = std::sync::Arc::new(std::array::from_fn(|_| AtomicU64::new(0)));
         Ok(Self {
             consts,
             mode: eff_mode,
             storage,
+            bucket_hits,
         })
+    }
+
+    pub fn host_ram_bytes(&self) -> u64 {
+        match &self.storage {
+            PleStorage::Ram { table, .. } => table.len() as u64,
+            PleStorage::Optane { cache, .. } => cache
+                .lock()
+                .map(|c| c.data.len() as u64)
+                .unwrap_or(0),
+        }
+    }
+
+    pub fn ssd_spill_bytes(&self) -> u64 {
+        match &self.storage {
+            PleStorage::Ram { .. } => 0,
+            PleStorage::Optane { num_rows, .. } => num_rows * (PLE_ROW_BYTES as u64),
+        }
+    }
+
+    #[inline]
+    fn record_bucket_hits(&self, row_ids: &[u32]) {
+        let total_rows = self.consts.total_rows.max(1);
+        let mut counts = [0u32; PLE_HIST_BUCKETS];
+        // Sample up to 256 lookups uniformly so 16K prefill adds < 50 ns on CPU.
+        let step = (row_ids.len() / 256).max(1);
+        let weight = step as u32;
+        let mut i = 0;
+        while i < row_ids.len() {
+            let b = (((row_ids[i] as u64) * (PLE_HIST_BUCKETS as u64)) / total_rows)
+                .min((PLE_HIST_BUCKETS - 1) as u64) as usize;
+            counts[b] = counts[b].saturating_add(weight);
+            i += step;
+        }
+        for (idx, &c) in counts.iter().enumerate() {
+            if c > 0 {
+                self.bucket_hits[idx].fetch_add(c as u64, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Gather `[row_ids.len(), 256]` bytes of BF16 PLE embeddings into `dst`.
@@ -388,6 +430,9 @@ impl PleTable {
     /// misses across Rayon workers using unbuffered 4 KiB-aligned reads.
     pub fn gather_rows(&self, row_ids: &[u32], dst: &mut [u8]) -> Result<(), String> {
         debug_assert_eq!(dst.len(), row_ids.len() * PLE_ROW_BYTES);
+        if !row_ids.is_empty() {
+            self.record_bucket_hits(row_ids);
+        }
         match &self.storage {
             PleStorage::Ram { table, num_rows } => {
                 if row_ids.len() >= 256 {

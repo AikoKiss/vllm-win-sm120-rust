@@ -97,6 +97,7 @@ struct EngineLaunchDefaults {
     kernels_dll: PathBuf,
     max_seq_len: usize,
     gpu_mem_util: f64,
+    load_opts: EngineLoadOpts,
 }
 
 struct AppState {
@@ -1154,6 +1155,9 @@ async fn handle_request_inner(
                 ));
             }
             "/api/bench/metrics" => {
+                if let Some(eng) = state.native_engine.read().await.as_ref() {
+                    state.dash.update_engine_telemetry(eng.telemetry_snapshot());
+                }
                 let bm = state.dash.get_bench_metrics();
                 return Ok(full_json(
                     StatusCode::OK,
@@ -1260,13 +1264,15 @@ async fn handle_request_inner(
                         }
                     }
                 }
+                let def_opts = &state.defaults.load_opts;
                 let disable_mtp = body
                     .get("disable_mtp")
                     .and_then(|x| x.as_bool())
                     .unwrap_or_else(|| {
                         std::env::var("AIKO_DISABLE_MTP")
                             .ok()
-                            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                            .unwrap_or(def_opts.disable_mtp)
                     });
                 let dflash_dir = body
                     .get("dflash_dir")
@@ -1278,7 +1284,8 @@ async fn handle_request_inner(
                             .ok()
                             .filter(|s| !s.trim().is_empty())
                             .map(PathBuf::from)
-                    });
+                    })
+                    .or_else(|| def_opts.dflash_dir.clone());
                 let ple_mode = body
                     .get("ple_mode")
                     .and_then(|x| x.as_str())
@@ -1287,7 +1294,7 @@ async fn handle_request_inner(
                         std::env::var("AIKO_PLE_MODE")
                             .ok()
                             .map(|s| PleMode::parse(&s))
-                            .unwrap_or(PleMode::Auto)
+                            .unwrap_or(def_opts.ple_mode)
                     });
                 let ple_slab_dir = body
                     .get("ple_slab_dir")
@@ -1299,7 +1306,8 @@ async fn handle_request_inner(
                             .ok()
                             .filter(|s| !s.trim().is_empty())
                             .map(PathBuf::from)
-                    });
+                    })
+                    .or_else(|| def_opts.ple_slab_dir.clone());
                 let lora_dir = body
                     .get("lora_dir")
                     .and_then(|x| x.as_str())
@@ -1310,7 +1318,8 @@ async fn handle_request_inner(
                             .ok()
                             .filter(|s| !s.trim().is_empty())
                             .map(PathBuf::from)
-                    });
+                    })
+                    .or_else(|| def_opts.lora_dir.clone());
                 if !model_dir.exists() {
                     return Ok(full_json(
                         StatusCode::BAD_REQUEST,
@@ -1351,6 +1360,8 @@ async fn handle_request_inner(
                         let kv_toks = eng.total_kv_slots;
                         let eff_ctx = eng.max_seq_len;
                         let vis = eng.has_vision;
+                        let mem_info = eng.mem_info.clone();
+                        let init_snap = eng.telemetry_snapshot();
                         {
                             let mut nm = state.served_model_name.write().await;
                             *nm = mname.clone();
@@ -1359,7 +1370,9 @@ async fn handle_request_inner(
                             let mut g = state.native_engine.write().await;
                             *g = Some(eng);
                         }
-                        state.dash.set_model_loaded(&mname, eff_ctx as u64, vis);
+                        state
+                            .dash
+                            .set_engine_profile(&mname, eff_ctx as u64, vis, mem_info, init_snap);
                         state.dash.log(
                             "info",
                             "aiko",
@@ -1653,7 +1666,7 @@ vllm:dynamic_mtp_k {}\n",
                     ));
                 }
             };
-            let rid = state.dash.begin_request(&path, &req_json);
+            let rid = state.dash.begin_request_with_raw(&path, &raw, &req_json);
             let stream = req_json
                 .get("stream")
                 .and_then(|x| x.as_bool())
@@ -1896,6 +1909,7 @@ vllm:dynamic_mtp_k {}\n",
                 struct NativeStreamGuard {
                     tx: mpsc::UnboundedSender<Result<Frame<Bytes>, hyper::Error>>,
                     dash: Arc<AikoDashboard>,
+                    eng: Arc<AikoNativeEngine>,
                     metrics: Arc<Metrics>,
                     rid: String,
                     model_id: String,
@@ -1904,13 +1918,21 @@ vllm:dynamic_mtp_k {}\n",
                     finished: AtomicBool,
                 }
                 impl NativeStreamGuard {
-                    fn mark_finished(&self, status: u16, err: Option<String>) {
+                    fn mark_finished(
+                        &self,
+                        status: u16,
+                        err: Option<String>,
+                        finish_reason: Option<&str>,
+                    ) {
                         if !self.finished.swap(true, Ordering::AcqRel) {
                             self.metrics.active_requests.fetch_sub(1, Ordering::Relaxed);
                             if status >= 400 {
                                 self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                             }
-                            self.dash.finish_request(&self.rid, status, err);
+                            self.dash
+                                .update_engine_telemetry(self.eng.telemetry_snapshot());
+                            self.dash
+                                .finish_request_full(&self.rid, status, err, finish_reason, None);
                         }
                     }
                 }
@@ -1986,7 +2008,10 @@ vllm:dynamic_mtp_k {}\n",
                         let _ = self
                             .tx
                             .send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
-                        self.dash.finish_request(&self.rid, 200, None);
+                        self.dash
+                            .update_engine_telemetry(self.eng.telemetry_snapshot());
+                        self.dash
+                            .finish_request_full(&self.rid, 200, None, Some("length"), None);
                     }
                 }
 
@@ -2005,6 +2030,7 @@ vllm:dynamic_mtp_k {}\n",
                     let guard = NativeStreamGuard {
                         tx: tx.clone(),
                         dash: Arc::clone(&dash_cb),
+                        eng: Arc::clone(&eng_c),
                         metrics: Arc::clone(&metrics_c),
                         rid: rid_cb.clone(),
                         model_id: model_id_cb.clone(),
@@ -2052,11 +2078,12 @@ vllm:dynamic_mtp_k {}\n",
                                         }
                                         dash_cb.record_native_token_fast(
                                             &rid_cb,
-                                            req_tracker.as_deref(),
+                                            req_tracker.as_ref(),
                                             "",
                                             &txt,
                                             chunk.prompt_tokens,
                                             chunk.completion_tokens,
+                                            chunk.cached_tokens,
                                         );
                                     }
                                     MistralParsedEvent::Content(txt) => {
@@ -2072,11 +2099,12 @@ vllm:dynamic_mtp_k {}\n",
                                         }
                                         dash_cb.record_native_token_fast(
                                             &rid_cb,
-                                            req_tracker.as_deref(),
+                                            req_tracker.as_ref(),
                                             &txt,
                                             "",
                                             chunk.prompt_tokens,
                                             chunk.completion_tokens,
+                                            chunk.cached_tokens,
                                         );
                                     }
                                     MistralParsedEvent::ToolCallStart { index, id, name } => {
@@ -2091,13 +2119,21 @@ vllm:dynamic_mtp_k {}\n",
                                         if tx.send(Ok(Frame::data(Bytes::from(line)))).is_err() {
                                             alive = false;
                                         }
+                                        dash_cb.record_tool_call_fast(
+                                            req_tracker.as_ref(),
+                                            index,
+                                            Some(&id),
+                                            Some(&name),
+                                            "",
+                                        );
                                         dash_cb.record_native_token_fast(
                                             &rid_cb,
-                                            req_tracker.as_deref(),
+                                            req_tracker.as_ref(),
                                             "",
                                             "",
                                             chunk.prompt_tokens,
                                             chunk.completion_tokens,
+                                            chunk.cached_tokens,
                                         );
                                     }
                                     MistralParsedEvent::ToolCallArgsDelta { index, delta } => {
@@ -2110,17 +2146,25 @@ vllm:dynamic_mtp_k {}\n",
                                         if tx.send(Ok(Frame::data(Bytes::from(line)))).is_err() {
                                             alive = false;
                                         }
+                                        dash_cb.record_tool_call_fast(
+                                            req_tracker.as_ref(),
+                                            index,
+                                            None,
+                                            None,
+                                            &delta,
+                                        );
                                     }
                                 }
                             }
                             if !emitted_dash {
                                 dash_cb.record_native_token_fast(
                                     &rid_cb,
-                                    req_tracker.as_deref(),
+                                    req_tracker.as_ref(),
                                     "",
                                     "",
                                     chunk.prompt_tokens,
                                     chunk.completion_tokens,
+                                    chunk.cached_tokens,
                                 );
                             }
                             if let Some(fr) = chunk.finish_reason.as_deref() {
@@ -2152,7 +2196,7 @@ vllm:dynamic_mtp_k {}\n",
                                 }
                                 let _ = tx
                                     .send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
-                                guard.mark_finished(200, None);
+                                guard.mark_finished(200, None, Some(final_fr));
                                 return false;
                             }
                             alive
@@ -2160,7 +2204,7 @@ vllm:dynamic_mtp_k {}\n",
                         Err(e) => {
                             let _ =
                                 tx.send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
-                            guard.mark_finished(500, Some(e));
+                            guard.mark_finished(500, Some(e), Some("error"));
                             false
                         }
                     })
@@ -2168,6 +2212,7 @@ vllm:dynamic_mtp_k {}\n",
                     let guard = NativeStreamGuard {
                         tx: tx.clone(),
                         dash: Arc::clone(&dash_cb),
+                        eng: Arc::clone(&eng_c),
                         metrics: Arc::clone(&metrics_c),
                         rid: rid_cb.clone(),
                         model_id: model_id_cb.clone(),
@@ -2192,11 +2237,12 @@ vllm:dynamic_mtp_k {}\n",
                             let alive = tx.send(Ok(Frame::data(Bytes::from(line)))).is_ok();
                             dash_cb.record_native_token_fast(
                                 &rid_cb,
-                                req_tracker.as_deref(),
+                                req_tracker.as_ref(),
                                 &chunk.text,
                                 "",
                                 chunk.prompt_tokens,
                                 chunk.completion_tokens,
+                                chunk.cached_tokens,
                             );
                             if chunk.finish_reason.is_some() {
                                 if include_usage && alive {
@@ -2212,7 +2258,7 @@ vllm:dynamic_mtp_k {}\n",
                                 }
                                 let _ = tx
                                     .send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
-                                guard.mark_finished(200, None);
+                                guard.mark_finished(200, None, chunk.finish_reason.as_deref());
                                 return false;
                             }
                             alive
@@ -2220,7 +2266,7 @@ vllm:dynamic_mtp_k {}\n",
                         Err(e) => {
                             let _ =
                                 tx.send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
-                            guard.mark_finished(500, Some(e));
+                            guard.mark_finished(500, Some(e), Some("error"));
                             false
                         }
                     })
@@ -2241,6 +2287,7 @@ vllm:dynamic_mtp_k {}\n",
             if is_chat {
                 let tok_ns = Arc::clone(&eng_c.tokenizer);
                 let dash_ns = Arc::clone(&state.dash);
+                let req_tr_ns = dash_ns.get_req_tracker(&rid);
                 let metrics_ns = Arc::clone(&metrics_c);
                 let ttft_ns = Arc::clone(&ttft_recorded);
                 let rid_ns = rid.clone();
@@ -2280,34 +2327,47 @@ vllm:dynamic_mtp_k {}\n",
                                 match ev {
                                     MistralParsedEvent::Reasoning(s) => {
                                         emitted = true;
-                                        dash_ns.record_native_token(
+                                        dash_ns.record_native_token_fast(
                                             &rid_ns,
+                                            req_tr_ns.as_ref(),
                                             "",
                                             &s,
                                             chunk.prompt_tokens,
                                             chunk.completion_tokens,
+                                            chunk.cached_tokens,
                                         );
                                         reasoning.push_str(&s);
                                     }
                                     MistralParsedEvent::Content(s) => {
                                         emitted = true;
-                                        dash_ns.record_native_token(
+                                        dash_ns.record_native_token_fast(
                                             &rid_ns,
+                                            req_tr_ns.as_ref(),
                                             &s,
                                             "",
                                             chunk.prompt_tokens,
                                             chunk.completion_tokens,
+                                            chunk.cached_tokens,
                                         );
                                         content.push_str(&s);
                                     }
                                     MistralParsedEvent::ToolCallStart { index, id, name } => {
                                         emitted = true;
-                                        dash_ns.record_native_token(
+                                        dash_ns.record_tool_call_fast(
+                                            req_tr_ns.as_ref(),
+                                            index,
+                                            Some(&id),
+                                            Some(&name),
+                                            "",
+                                        );
+                                        dash_ns.record_native_token_fast(
                                             &rid_ns,
+                                            req_tr_ns.as_ref(),
                                             "",
                                             "",
                                             chunk.prompt_tokens,
                                             chunk.completion_tokens,
+                                            chunk.cached_tokens,
                                         );
                                         while tool_calls.len() <= index {
                                             tool_calls.push(ChatToolCall {
@@ -2320,6 +2380,13 @@ vllm:dynamic_mtp_k {}\n",
                                         tool_calls[index].name = name;
                                     }
                                     MistralParsedEvent::ToolCallArgsDelta { index, delta } => {
+                                        dash_ns.record_tool_call_fast(
+                                            req_tr_ns.as_ref(),
+                                            index,
+                                            None,
+                                            None,
+                                            &delta,
+                                        );
                                         if let Some(tc) = tool_calls.get_mut(index) {
                                             tc.arguments.push_str(&delta);
                                         }
@@ -2327,12 +2394,14 @@ vllm:dynamic_mtp_k {}\n",
                                 }
                             }
                             if !emitted {
-                                dash_ns.record_native_token(
+                                dash_ns.record_native_token_fast(
                                     &rid_ns,
+                                    req_tr_ns.as_ref(),
                                     "",
                                     "",
                                     chunk.prompt_tokens,
                                     chunk.completion_tokens,
+                                    chunk.cached_tokens,
                                 );
                             }
                             true
@@ -2365,7 +2434,6 @@ vllm:dynamic_mtp_k {}\n",
                         stop_reason,
                         cached_toks,
                     ))) => {
-                        state.dash.finish_request(&rid, 200, None);
                         let has_tools = !tool_calls.is_empty();
                         let finish_reason = if has_incomplete_tools {
                             "length"
@@ -2426,7 +2494,18 @@ vllm:dynamic_mtp_k {}\n",
                         if return_token_ids {
                             resp_json["prompt_token_ids"] = serde_json::json!(pt_for_resp);
                         }
-                        Ok(full_json(StatusCode::OK, resp_json.to_string()))
+                        let resp_str = resp_json.to_string();
+                        state
+                            .dash
+                            .update_engine_telemetry(eng.telemetry_snapshot());
+                        state.dash.finish_request_full(
+                            &rid,
+                            200,
+                            None,
+                            Some(finish_reason),
+                            Some(&resp_str),
+                        );
+                        Ok(full_json(StatusCode::OK, resp_str))
                     }
                     Ok(Err(e)) => {
                         state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
@@ -2448,6 +2527,7 @@ vllm:dynamic_mtp_k {}\n",
                 };
             }
             let dash_ns = Arc::clone(&state.dash);
+            let req_tr_ns = dash_ns.get_req_tracker(&rid);
             let metrics_ns = Arc::clone(&metrics_c);
             let ttft_ns = Arc::clone(&ttft_recorded);
             let rid_ns = rid.clone();
@@ -2494,12 +2574,14 @@ vllm:dynamic_mtp_k {}\n",
                                         metrics_ns
                                             .record_ttft(req_t0.elapsed().as_secs_f64() * 1000.0);
                                     }
-                                    dash_ns.record_native_token(
+                                    dash_ns.record_native_token_fast(
                                         &rid_ns,
+                                        req_tr_ns.as_ref(),
                                         &chunk.text,
                                         "",
                                         chunk.prompt_tokens,
                                         chunk.completion_tokens,
+                                        chunk.cached_tokens,
                                     );
                                     true
                                 },
@@ -2559,7 +2641,10 @@ vllm:dynamic_mtp_k {}\n",
             .await;
             return match out {
                 Ok(Ok((choices, pt, ct, cached_toks))) => {
-                    state.dash.finish_request(&rid, 200, None);
+                    let first_fr = choices
+                        .first()
+                        .and_then(|c| c.get("finish_reason"))
+                        .and_then(|x| x.as_str());
                     let mut resp_json = serde_json::json!({
                         "id": rid,
                         "object": "text_completion",
@@ -2572,7 +2657,14 @@ vllm:dynamic_mtp_k {}\n",
                     if return_token_ids {
                         resp_json["prompt_token_ids"] = serde_json::json!(pt_for_outer);
                     }
-                    Ok(full_json(StatusCode::OK, resp_json.to_string()))
+                    let resp_str = resp_json.to_string();
+                    state
+                        .dash
+                        .update_engine_telemetry(eng.telemetry_snapshot());
+                    state
+                        .dash
+                        .finish_request_full(&rid, 200, None, first_fr, Some(&resp_str));
+                    Ok(full_json(StatusCode::OK, resp_str))
                 }
                 Ok(Err(e)) => {
                     state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
@@ -2611,6 +2703,7 @@ struct CliConfig {
     max_model_len: Option<usize>,
     gpu_memory_utilization: f64,
     max_slots: u64,
+    max_slots_explicit: bool,
     web_dir: PathBuf,
     docs_dir: Option<PathBuf>,
     ssd_report: Option<PathBuf>,
@@ -2656,6 +2749,7 @@ fn parse_args() -> CliConfig {
         max_model_len: None,
         gpu_memory_utilization: 0.97,
         max_slots: 64,
+        max_slots_explicit: false,
         web_dir: PathBuf::from("vllm/entrypoints/serve/aiko_dashboard/web"),
         docs_dir: Some(PathBuf::from(".")),
         ssd_report: None,
@@ -2729,6 +2823,7 @@ fn parse_args() -> CliConfig {
             "--max-slots" => {
                 if let Some(v) = args.next() {
                     cfg.max_slots = v.parse().expect("invalid --max-slots");
+                    cfg.max_slots_explicit = true;
                 }
             }
             "--web-dir" => {
@@ -2859,6 +2954,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "[vllm-rust-serve] Loading ZERO-PYTHON native engine from {:?} using {:?} (max_seq_len={}, gpu_mem_util={:.2}, dflash={:?}, ple={})",
         model_dir, dll_path, native_max_seq_len, cfg.gpu_memory_utilization, dflash_dir, ple_mode.as_str()
     );
+    let load_opts = EngineLoadOpts {
+        disable_mtp,
+        dflash_dir,
+        ple_mode,
+        ple_slab_dir,
+        lora_dir,
+    };
     let native_engine = AikoNativeEngine::load_with_full_opts(
         &model_dir,
         &dll_path,
@@ -2867,13 +2969,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         6144,
         cfg.gpu_memory_utilization,
         local_budget,
-        EngineLoadOpts {
-            disable_mtp,
-            dflash_dir,
-            ple_mode,
-            ple_slab_dir,
-            lora_dir,
-        },
+        load_opts.clone(),
     )?;
     let served_model_name = if cfg.model_name_explicit {
         cfg.model_name.clone()
@@ -2896,17 +2992,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
 
     let dash = AikoDashboard::new(
+        cfg.gpu_index.max(0) as u32,
         served_model_name.clone(),
         effective_max_context,
         cfg.max_slots,
+        cfg.max_slots_explicit,
         cfg.web_dir.clone(),
         cfg.docs_dir.clone(),
         cfg.ssd_report.clone(),
     );
-    dash.set_model_loaded(
+    dash.set_engine_profile(
         &served_model_name,
         effective_max_context,
         native_engine.has_vision,
+        native_engine.mem_info.clone(),
+        native_engine.telemetry_snapshot(),
     );
 
     let native_engine_slot = Arc::new(tokio::sync::RwLock::new(Some(Arc::clone(&native_engine))));
@@ -2914,31 +3014,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let tel_slot = Arc::clone(&native_engine_slot);
         let tel_dash = Arc::clone(&dash);
         tokio::spawn(async move {
-            let mut iv = tokio::time::interval(Duration::from_millis(500));
+            let mut iv = tokio::time::interval(Duration::from_millis(250));
             loop {
                 iv.tick().await;
                 let maybe_eng = tel_slot.read().await.clone();
                 let Some(tel_eng) = maybe_eng else {
                     continue;
                 };
-                let s = tel_eng.telemetry_snapshot();
-                let kv_pct = if s.kv_blocks_total > 0 {
-                    (s.kv_blocks_used as f64) / (s.kv_blocks_total as f64)
-                } else {
-                    0.0
-                };
-                tel_dash.update_bench_metrics(dashboard::BenchMetrics {
-                    prefix_cache_hits: s.prefix_cache_hits as f64,
-                    prefix_cache_queries: s.prefix_cache_queries as f64,
-                    spec_drafts: s.spec_drafts as f64,
-                    spec_draft_tokens: s.spec_draft_tokens as f64,
-                    spec_accepted_tokens: s.spec_accepted_tokens as f64,
-                    dynamic_mtp_k: Some(s.dynamic_mtp_k as f64),
-                    num_requests_running: s.num_requests_running as f64,
-                    num_requests_waiting: s.num_requests_waiting as f64,
-                    kv_cache_usage_perc: kv_pct,
-                    num_preemptions: 0.0,
-                });
+                tel_dash.update_engine_telemetry(tel_eng.telemetry_snapshot());
             }
         });
     }
@@ -2955,6 +3038,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             kernels_dll: dll_path,
             max_seq_len: native_max_seq_len,
             gpu_mem_util: cfg.gpu_memory_utilization,
+            load_opts,
         },
     });
 

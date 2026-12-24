@@ -110,6 +110,7 @@ pub struct PrefixCache {
     max_cached_blocks: usize,
     max_gdp_snaps: usize,
     clock: u64,
+    eviction_count: u64,
     blocks: HashMap<u128, CachedBlock>,
     phys_to_hash: HashMap<i32, u128>,
     gdp_snaps: HashMap<u128, GdpSnapshot>,
@@ -129,10 +130,26 @@ impl PrefixCache {
             max_cached_blocks,
             max_gdp_snaps,
             clock: 1,
+            eviction_count: 0,
             blocks: HashMap::new(),
             phys_to_hash: HashMap::new(),
             gdp_snaps: HashMap::new(),
         }
+    }
+
+    #[inline]
+    pub fn eviction_count(&self) -> u64 {
+        self.eviction_count
+    }
+
+    pub fn total_parked_bytes(&self, bytes_per_kv_block: u64) -> u64 {
+        let kv_b = (self.blocks.len() as u64).saturating_mul(bytes_per_kv_block);
+        let gdp_b: u64 = self
+            .gdp_snaps
+            .values()
+            .map(|s| (s.conv_bytes.len() + s.ssm_bytes.len() + s.last_hidden_bf16.len()) as u64)
+            .sum();
+        kv_b.saturating_add(gdp_b)
     }
 
     #[inline]
@@ -280,6 +297,7 @@ impl PrefixCache {
         let entry = self.blocks.remove(&victim)?;
         self.phys_to_hash.remove(&entry.phys_block);
         self.gdp_snaps.remove(&victim);
+        self.eviction_count = self.eviction_count.saturating_add(1);
         Some(entry.phys_block)
     }
 
@@ -295,6 +313,7 @@ impl PrefixCache {
         self.phys_to_hash.remove(&phys_block);
         self.blocks.remove(&h);
         self.gdp_snaps.remove(&h);
+        self.eviction_count = self.eviction_count.saturating_add(1);
         true
     }
 
@@ -309,6 +328,7 @@ impl PrefixCache {
                 break;
             };
             self.gdp_snaps.remove(&victim);
+            self.eviction_count = self.eviction_count.saturating_add(1);
         }
     }
 
