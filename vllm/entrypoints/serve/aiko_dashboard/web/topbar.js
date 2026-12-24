@@ -274,7 +274,14 @@ const BTBar = (function () {
       + `<div class="dd"${open === "model" ? " data-open" : ""}>${modelBtn}${open === "model" ? modelPop(v) : ""}</div><span class="grow"></span>`
       + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./" data-view="console"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor" data-view="requests"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a>`
       + `<button type="button" class="chatnav" data-act="chat" aria-expanded="${typeof BTChat !== "undefined" && !!BTChat && BTChat.isOpen()}" aria-controls="chat">${esc(t("topbar.chat"))}</button></nav>`
-      + `<span class="sep"></span><div class="dd"${open === "share" ? " data-open" : ""}><button type="button" class="btn" data-k="share" data-dd="share" aria-haspopup="menu" aria-expanded="${open === "share"}">${esc(t("topbar.share"))}</button>${open === "share" ? sharePop(v) : ""}</div>`
+      + `<span class="sep"></span>`
+      + (() => {
+          const dv = (M && M.dev_telemetry) || {}, on = !!dv.enabled, an = dv.anomalies || 0;
+          const cls = an > 0 ? "btn sm dev-pill warn" : on ? "btn sm dev-pill on" : "btn q sm dev-pill";
+          const lbl = an > 0 ? `DEV · ${an}!` : on ? "DEV · ON" : "DEV";
+          return `<button type="button" class="${cls}" data-k="dev" data-act="dev" title="Developer Telemetry &amp; Diagnostics">${esc(lbl)}</button>`;
+        })()
+      + `<div class="dd"${open === "share" ? " data-open" : ""}><button type="button" class="btn" data-k="share" data-dd="share" aria-haspopup="menu" aria-expanded="${open === "share"}">${esc(t("topbar.share"))}</button>${open === "share" ? sharePop(v) : ""}</div>`
       + `<div class="dd"${open === "more" ? " data-open" : ""}><button type="button" class="t dots btn q" data-k="more" data-dd="more" aria-haspopup="menu" aria-expanded="${open === "more"}" aria-label="${esc(t("topbar.menu"))}">${ICO.dots}</button>${open === "more" ? morePop(v) : ""}</div>`;
   }
 
@@ -323,6 +330,7 @@ const BTBar = (function () {
     else if (a === "chat") { open = null; render(); BTChat.toggle(); }
     else if (a === "best") { const d = shareData(); if (d) { open = null; render(); BTShare.open(d); } }
     else if (a === "bench") { open = null; render(); BTBench.open(rig); }
+    else if (a === "dev") { open = null; render(); if (typeof BTDev !== "undefined" && BTDev) BTDev.open(); }
   }
   function onKey(e) {
     if (e.key === "Escape") { if (open) { const k = open; closeAll(); const b = top.querySelector(`[data-dd="${k}"]`); if (b) b.focus(); } return; }

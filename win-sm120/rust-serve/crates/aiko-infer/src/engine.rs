@@ -273,18 +273,99 @@ impl EngineTelemetry {
 
 pub type StreamCallback = Arc<dyn Fn(Result<GenerationChunk, String>) -> bool + Send + Sync>;
 
+/// Optional zero-lock stage timing probe attached to a single request when dev telemetry is ON.
+/// When dev telemetry is OFF, `probe` is `None` so hot-path overhead is zero.
+#[derive(Debug)]
+pub struct WorkerStageProbe {
+    pub submitted_at: Instant,
+    pub admitted_us: AtomicU64,
+    pub first_chunk_us: AtomicU64,
+    pub chunk_count: AtomicU64,
+}
+
+impl WorkerStageProbe {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            submitted_at: Instant::now(),
+            admitted_us: AtomicU64::new(0),
+            first_chunk_us: AtomicU64::new(0),
+            chunk_count: AtomicU64::new(0),
+        })
+    }
+
+    #[inline]
+    pub fn mark_admitted(&self) {
+        let us = (self.submitted_at.elapsed().as_micros() as u64).max(1);
+        let _ = self
+            .admitted_us
+            .compare_exchange(0, us, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn mark_chunk(&self) {
+        if self.chunk_count.fetch_add(1, Ordering::Relaxed) == 0 {
+            let us = (self.submitted_at.elapsed().as_micros() as u64).max(1);
+            self.first_chunk_us.store(us, Ordering::Relaxed);
+        }
+    }
+
+    pub fn timings_us(&self) -> (u64, u64, u64) {
+        let q = self.admitted_us.load(Ordering::Relaxed);
+        let f = self.first_chunk_us.load(Ordering::Relaxed);
+        let c = self.chunk_count.load(Ordering::Relaxed);
+        (q, f.saturating_sub(q), c)
+    }
+}
+
 #[derive(Clone)]
-enum ChunkSink {
+enum ChunkSinkInner {
     Chan(mpsc::Sender<Result<GenerationChunk, String>>),
     Cb(StreamCallback),
 }
 
+#[derive(Clone)]
+struct ChunkSink {
+    inner: ChunkSinkInner,
+    probe: Option<Arc<WorkerStageProbe>>,
+}
+
 impl ChunkSink {
     #[inline]
+    fn cb(cb: StreamCallback, probe: Option<Arc<WorkerStageProbe>>) -> Self {
+        Self {
+            inner: ChunkSinkInner::Cb(cb),
+            probe,
+        }
+    }
+
+    #[inline]
+    fn chan(
+        tx: mpsc::Sender<Result<GenerationChunk, String>>,
+        probe: Option<Arc<WorkerStageProbe>>,
+    ) -> Self {
+        Self {
+            inner: ChunkSinkInner::Chan(tx),
+            probe,
+        }
+    }
+
+    #[inline]
+    fn mark_admitted(&self) {
+        if let Some(ref p) = self.probe {
+            p.mark_admitted();
+        }
+    }
+
+    #[inline]
     fn send(&self, item: Result<GenerationChunk, String>) -> Result<(), ()> {
-        match self {
-            Self::Chan(tx) => tx.send(item).map_err(|_| ()),
-            Self::Cb(cb) => {
+        if item.is_ok() {
+            if let Some(ref p) = self.probe {
+                p.mark_chunk();
+            }
+        }
+        match &self.inner {
+            ChunkSinkInner::Chan(tx) => tx.send(item).map_err(|_| ()),
+            ChunkSinkInner::Cb(cb) => {
                 if cb(item) {
                     Ok(())
                 } else {
@@ -2065,6 +2146,7 @@ fn gpu_worker_loop(
         // whenever `active` is idle, regardless of how many requests are queued in `pending`.
         if active.is_empty() && pending.front().is_some_and(requires_non_mtp_solo) {
             let sub = pending.pop_front().unwrap();
+            sub.chunk_tx.mark_admitted();
             pools.invalidate_linear_prefix_range(non_mtp_blocks_needed(
                 &sub,
                 model.kv.num_kv_blocks,
@@ -2099,6 +2181,7 @@ fn gpu_worker_loop(
                             <= model.kv.num_kv_blocks
                 });
             if df_ok {
+                sub.chunk_tx.mark_admitted();
                 let df_need = blocks_needed(
                     sub.prompt_tokens.len()
                         + sub.params.max_tokens
@@ -2146,6 +2229,7 @@ fn gpu_worker_loop(
                     None => pools.prefix_cache.is_empty(),
                 };
                 if can_solo {
+                    sub.chunk_tx.mark_admitted();
                     match run_solo_bs1_or_promote(
                         &mut model,
                         vision.as_deref(),
@@ -2179,6 +2263,7 @@ fn gpu_worker_loop(
                 || sub.prompt_logprobs_k.is_some()
                 || sub.allow_zero_max_tokens
             {
+                sub.chunk_tx.mark_admitted();
                 pools.invalidate_linear_prefix_range(non_mtp_blocks_needed(
                     &sub,
                     model.kv.num_kv_blocks,
@@ -2300,6 +2385,7 @@ fn gpu_worker_loop(
             let mut adm_pmatch: Vec<Option<PrefixMatch>> = Vec::with_capacity(newly_admitted.len());
             let mut adm_hashes: Vec<Vec<u128>> = Vec::with_capacity(newly_admitted.len());
             for (s, pm) in newly_admitted {
+                s.chunk_tx.mark_admitted();
                 let nb = blocks_needed(s.prompt_tokens.len() + 8);
                 let (hit_blks, phashes, extra_nb) = if let Some(ref m) = pm {
                     (
@@ -3900,6 +3986,7 @@ fn qwen4_gpu_worker_loop(
             })
         {
             let sub = pending.pop_front().unwrap();
+            sub.chunk_tx.mark_admitted();
             let err_tx = sub.chunk_tx.clone();
             if let Err(e) = run_qwen4_solo_dflash2_bs1(
                 &mut model,
@@ -3927,6 +4014,7 @@ fn qwen4_gpu_worker_loop(
                 break;
             };
             let sub = pending.pop_front().unwrap();
+            sub.chunk_tx.mark_admitted();
             let p_len = sub.prompt_tokens.len();
             if p_len == 0 || p_len >= model.max_seq_len {
                 free_slots.push(slot);
@@ -4708,6 +4796,28 @@ impl AikoNativeEngine {
         top_logprobs_k: usize,
         cb: StreamCallback,
     ) -> Result<(), String> {
+        self.submit_stream_cb_mm_probed(
+            prompt_tokens,
+            mm_images,
+            mm_salt,
+            params,
+            top_logprobs_k,
+            None,
+            cb,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_stream_cb_mm_probed(
+        &self,
+        prompt_tokens: Vec<u32>,
+        mm_images: Vec<PreprocessedImage>,
+        mm_salt: u64,
+        params: &SamplingParams,
+        top_logprobs_k: usize,
+        probe: Option<Arc<WorkerStageProbe>>,
+        cb: StreamCallback,
+    ) -> Result<(), String> {
         let precomputed_hashes = if self.arch == NativeModelArch::Qwen4Moe {
             Vec::new()
         } else {
@@ -4723,7 +4833,7 @@ impl AikoNativeEngine {
             prompt_logprobs_k: None,
             prompt_lp_tx: None,
             allow_zero_max_tokens: false,
-            chunk_tx: ChunkSink::Cb(cb),
+            chunk_tx: ChunkSink::cb(cb, probe),
         })
     }
 
@@ -4771,6 +4881,44 @@ impl AikoNativeEngine {
         top_logprobs_k: usize,
         prompt_logprobs_k: Option<usize>,
         allow_zero_max_tokens: bool,
+        on_chunk: impl FnMut(GenerationChunk) -> bool,
+    ) -> Result<
+        (
+            String,
+            usize,
+            usize,
+            Vec<Vec<(String, f32)>>,
+            Option<Vec<Option<PromptLogprobRow>>>,
+            Vec<u32>,
+            Option<String>,
+            usize,
+        ),
+        String,
+    > {
+        self.generate_with_options_probed(
+            prompt_tokens,
+            mm_images,
+            mm_salt,
+            params,
+            top_logprobs_k,
+            prompt_logprobs_k,
+            allow_zero_max_tokens,
+            None,
+            on_chunk,
+        )
+    }
+
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub fn generate_with_options_probed(
+        &self,
+        prompt_tokens: Vec<u32>,
+        mm_images: Vec<PreprocessedImage>,
+        mm_salt: u64,
+        params: &SamplingParams,
+        top_logprobs_k: usize,
+        prompt_logprobs_k: Option<usize>,
+        allow_zero_max_tokens: bool,
+        probe: Option<Arc<WorkerStageProbe>>,
         mut on_chunk: impl FnMut(GenerationChunk) -> bool,
     ) -> Result<
         (
@@ -4808,7 +4956,7 @@ impl AikoNativeEngine {
             prompt_logprobs_k,
             prompt_lp_tx: plp_tx,
             allow_zero_max_tokens,
-            chunk_tx: ChunkSink::Chan(chunk_tx),
+            chunk_tx: ChunkSink::chan(chunk_tx, probe),
         })?;
         let mut full_text = String::new();
         let mut generated = 0usize;
@@ -4877,11 +5025,28 @@ impl AikoNativeEngine {
         reasoning_effort: Option<&str>,
         enable_thinking: Option<bool>,
     ) -> Vec<u32> {
-        let include = enable_thinking.unwrap_or_else(|| reasoning_effort != Some("none"));
+        let is_tekken = self.tokenizer.is_tekken();
+        let raw_eff = match (enable_thinking, reasoning_effort) {
+            (Some(false), _) | (_, Some("none")) | (_, Some("off")) => "none",
+            (_, Some(r)) if !r.trim().is_empty() => r.trim(),
+            _ => "high",
+        };
+        // Mistral v15 / Mistral 5 Nano (Tekken) supports `low | high | max` inside
+        // `[MODEL_SETTINGS]` and falls back to `high` if omitted or given `"none"`.
+        let eff = if is_tekken {
+            match raw_eff {
+                "none" | "off" | "minimal" => "low",
+                "xhigh" => "max",
+                other => other,
+            }
+        } else {
+            raw_eff
+        };
+        let include = eff != "none" || is_tekken;
         self.tokenizer.format_chat_messages_with_tools(
             messages,
             tools_json,
-            reasoning_effort.or(Some("high")),
+            Some(eff),
             include,
         )
     }

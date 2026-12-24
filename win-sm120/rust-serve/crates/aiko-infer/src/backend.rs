@@ -62,6 +62,11 @@ impl NativeTokenizer {
     }
 
     #[inline]
+    pub fn is_tekken(&self) -> bool {
+        matches!(self, Self::Tekken(_))
+    }
+
+    #[inline]
     pub fn vocab_size(&self) -> usize {
         match self {
             Self::Tekken(t) => t.vocab_size,

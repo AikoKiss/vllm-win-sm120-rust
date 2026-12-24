@@ -2,7 +2,16 @@
 name = "vllm-rust-serve"
 version = "0.2.0"
 edition = "2021"
+default-run = "vllm-rust-serve"
 description = "Zero-shim native Rust HTTP/1.1 + SSE server and Aiko Super Inference Engine dashboard"
+
+[[bin]]
+name = "vllm-rust-serve"
+path = "src/main.rs"
+
+[[bin]]
+name = "aiko-dev-bench"
+path = "src/bin/aiko_dev_bench.rs"
 
 [features]
 default = []

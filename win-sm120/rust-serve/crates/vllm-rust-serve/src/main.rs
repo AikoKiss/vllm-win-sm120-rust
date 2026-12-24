@@ -5,6 +5,7 @@
 //! `aiko_kernels.dll` (no proxy mode, no upstream Python backend, no PyTorch/LibTorch).
 
 mod dashboard;
+mod dev_telemetry;
 mod telemetry;
 
 use aiko_engine_core::sampler::SamplingParams;
@@ -349,10 +350,14 @@ fn parse_completion_prompts(
     add_special: bool,
 ) -> Result<(Vec<Vec<u32>>, Vec<String>), String> {
     match req_json.get("prompt") {
-        Some(serde_json::Value::String(s)) => Ok((
-            vec![eng.tokenizer.encode(s, add_special, false)],
-            vec![s.clone()],
-        )),
+        Some(serde_json::Value::String(s)) => {
+            let toks = if s.is_empty() {
+                Vec::new()
+            } else {
+                eng.tokenizer.encode(s, add_special, false)
+            };
+            Ok((vec![toks], vec![s.clone()]))
+        }
         Some(serde_json::Value::Array(arr)) if !arr.is_empty() => {
             if arr[0].is_number() {
                 let ids = parse_token_id_array(arr, eng.vocab_size)?;
@@ -366,7 +371,12 @@ fn parse_completion_prompts(
                 let mut txts_list = Vec::with_capacity(arr.len());
                 for item in arr {
                     if let Some(s) = item.as_str() {
-                        toks_list.push(eng.tokenizer.encode(s, add_special, false));
+                        let toks = if s.is_empty() {
+                            Vec::new()
+                        } else {
+                            eng.tokenizer.encode(s, add_special, false)
+                        };
+                        toks_list.push(toks);
                         txts_list.push(s.to_string());
                     } else if let Some(sub) = item.as_array() {
                         let ids = parse_token_id_array(sub, eng.vocab_size)?;
@@ -386,10 +396,7 @@ fn parse_completion_prompts(
             }
         }
         Some(serde_json::Value::Array(_)) => Err("prompt array must not be empty".into()),
-        Some(serde_json::Value::Null) | None => Ok((
-            vec![eng.tokenizer.encode("", add_special, false)],
-            vec![String::new()],
-        )),
+        Some(serde_json::Value::Null) | None => Ok((vec![Vec::new()], vec![String::new()])),
         Some(_) => Err("prompt must be a string, token-ID array, or array of prompts".into()),
     }
 }
@@ -1184,6 +1191,54 @@ async fn handle_request_inner(
                     state.dash.read_doc(&p).to_string(),
                 ));
             }
+            "/v1/dev/telemetry" | "/api/dev/telemetry" => {
+                let lim = query_param(req.uri(), "limit")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(120);
+                return Ok(full_json(
+                    StatusCode::OK,
+                    state.dash.dev_telemetry.snapshot_json(lim).to_string(),
+                ));
+            }
+            "/v1/dev/telemetry/export" | "/api/dev/telemetry/export" => {
+                let w = query_wddm_memory(state.gpu_index);
+                let n = query_nvml_clocks(state.gpu_index.max(0) as u32);
+                let gib = 1024.0_f64.powi(3);
+                let rust_st = serde_json::json!({
+                    "uptime_secs": state.metrics.started_at.elapsed().as_secs_f64(),
+                    "total_requests": state.metrics.total_requests.load(Ordering::Relaxed),
+                    "active_requests": state.metrics.active_requests.load(Ordering::Relaxed),
+                    "total_errors": state.metrics.total_errors.load(Ordering::Relaxed),
+                    "wddm_local_gib": w.local_usage_bytes as f64 / gib,
+                    "wddm_local_budget_gib": w.local_budget_bytes as f64 / gib,
+                    "wddm_shared_gib": w.non_local_usage_bytes as f64 / gib,
+                    "nvml_sm_mhz": n.sm_mhz,
+                    "nvml_mem_mhz": n.mem_mhz,
+                    "nvml_power_w": n.power_mw as f64 / 1000.0,
+                    "nvml_temp_c": n.temp_c,
+                    "nvml_graphics_offset_mhz": n.graphics_offset_mhz,
+                    "nvml_mem_offset_mhz": n.mem_offset_mhz,
+                });
+                let bundle = state.dash.dev_telemetry.export_bundle_json(
+                    state.dash.snapshot_json(),
+                    rust_st,
+                    state.dash.config_json(),
+                );
+                let bytes = serde_json::to_vec_pretty(&bundle).unwrap_or_else(|_| b"{}".to_vec());
+                let mut resp = full_bytes(
+                    StatusCode::OK,
+                    bytes,
+                    "application/json; charset=utf-8",
+                    Some("no-store"),
+                );
+                if let Ok(hv) = hyper::header::HeaderValue::from_str(
+                    "attachment; filename=\"aiko-dev-telemetry.json\"",
+                ) {
+                    resp.headers_mut()
+                        .insert(hyper::header::CONTENT_DISPOSITION, hv);
+                }
+                return Ok(resp);
+            }
             _ => {}
         }
     }
@@ -1208,6 +1263,73 @@ async fn handle_request_inner(
                 return Ok(full_json(
                     StatusCode::OK,
                     state.dash.update_pricing(&val).to_string(),
+                ));
+            }
+            "/v1/dev/telemetry" | "/api/dev/telemetry" => {
+                let collected = req.into_body().collect().await?.to_bytes();
+                let val: serde_json::Value = if collected.is_empty() {
+                    serde_json::json!({})
+                } else {
+                    match serde_json::from_slice(&collected) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Ok(full_json(
+                                StatusCode::BAD_REQUEST,
+                                serde_json::json!({"error": {"message": format!("invalid JSON: {e}")}})
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                };
+                let prev_en = state.dash.dev_telemetry.is_enabled();
+                let enabled = val.get("enabled").and_then(|x| x.as_bool());
+                let clear = val.get("clear").and_then(|x| x.as_bool()).unwrap_or(false);
+                let jsonl_opt = if val.get("jsonl_path").is_some() {
+                    Some(
+                        val.get("jsonl_path")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from),
+                    )
+                } else {
+                    None
+                };
+                let badge = state
+                    .dash
+                    .dev_telemetry
+                    .set_config(enabled, clear, jsonl_opt);
+                let new_en = state.dash.dev_telemetry.is_enabled();
+                if new_en != prev_en {
+                    state.dash.log(
+                        "info",
+                        "dev",
+                        if new_en {
+                            "Developer telemetry ENABLED (capturing microsecond waterfalls, ITL jitter & anomaly checks)"
+                        } else {
+                            "Developer telemetry DISABLED (0 ns lock-free bypass active)"
+                        },
+                    );
+                } else if clear {
+                    state
+                        .dash
+                        .log("info", "dev", "Developer telemetry traces & anomalies cleared");
+                }
+                state.dash.notify_state_change();
+                return Ok(full_json(
+                    StatusCode::OK,
+                    serde_json::json!({ "ok": true, "dev_telemetry": badge }).to_string(),
+                ));
+            }
+            "/v1/dev/telemetry/clear" | "/api/dev/telemetry/clear" => {
+                let badge = state.dash.dev_telemetry.clear();
+                state
+                    .dash
+                    .log("info", "dev", "Developer telemetry traces & anomalies cleared");
+                state.dash.notify_state_change();
+                return Ok(full_json(
+                    StatusCode::OK,
+                    serde_json::json!({ "ok": true, "dev_telemetry": badge }).to_string(),
                 ));
             }
             "/v1/load" => {
@@ -1634,8 +1756,9 @@ vllm:dynamic_mtp_k {}\n",
         }
         if method == Method::POST && (path == "/v1/completions" || path == "/v1/chat/completions") {
             let req_t0 = Instant::now();
+            let dev_on = state.dash.dev_telemetry.is_enabled();
             state.metrics.total_requests.fetch_add(1, Ordering::Relaxed);
-            state
+            let prev_active = state
                 .metrics
                 .active_requests
                 .fetch_add(1, Ordering::Relaxed);
@@ -1659,12 +1782,31 @@ vllm:dynamic_mtp_k {}\n",
                         .active_requests
                         .fetch_sub(1, Ordering::Relaxed);
                     state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                    if dev_on {
+                        let msg = format!("invalid JSON: {e}");
+                        for w in state.dash.dev_telemetry.record_early_error(
+                            "bad-json",
+                            &path,
+                            &served_model_name,
+                            400,
+                            &msg,
+                            req_t0.elapsed().as_secs_f64() * 1000.0,
+                        ) {
+                            state.dash.log("warn", "dev", &w);
+                        }
+                        state.dash.notify_state_change();
+                    }
                     return Ok(full_json(
                         StatusCode::BAD_REQUEST,
                         serde_json::json!({"error": {"message": format!("invalid JSON: {e}"), "type": "invalid_request_error"}})
                             .to_string(),
                     ));
                 }
+            };
+            let http_parse_us = if dev_on {
+                req_t0.elapsed().as_micros() as u64
+            } else {
+                0
             };
             let rid = state.dash.begin_request_with_raw(&path, &raw, &req_json);
             let stream = req_json
@@ -1739,6 +1881,18 @@ vllm:dynamic_mtp_k {}\n",
                     .fetch_sub(1, Ordering::Relaxed);
                 state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                 state.dash.finish_request(&rid, 400, Some(e.clone()));
+                if dev_on {
+                    for w in state.dash.dev_telemetry.record_early_error(
+                        &rid,
+                        &path,
+                        &served_model_name,
+                        400,
+                        &e,
+                        req_t0.elapsed().as_secs_f64() * 1000.0,
+                    ) {
+                        state.dash.log("warn", "dev", &w);
+                    }
+                }
                 return Ok(full_json(
                     StatusCode::BAD_REQUEST,
                     serde_json::json!({"error": {"message": e, "type": "invalid_request_error"}})
@@ -1779,6 +1933,7 @@ vllm:dynamic_mtp_k {}\n",
                 }
                 _ => None,
             };
+            let tok_t0 = dev_on.then(Instant::now);
             let (prompt_tokens, prompt_text_echo, all_prompts, mm_images, mm_salt) = if is_chat {
                 let (msgs, imgs, salt) = match parse_chat_messages_multimodal(&req_json, eng) {
                     Ok(v) => v,
@@ -1824,6 +1979,7 @@ vllm:dynamic_mtp_k {}\n",
                 let (p0, t0) = pairs.first().cloned().unwrap_or_default();
                 (p0, t0, pairs, Vec::new(), 0)
             };
+            let tokenize_us = tok_t0.map_or(0, |t| t.elapsed().as_micros() as u64);
             let allow_zero_mt = !is_chat && prompt_logprobs_k.is_some();
             let req_max_tok_raw = req_json
                 .get("max_tokens")
@@ -1863,6 +2019,18 @@ vllm:dynamic_mtp_k {}\n",
                     .fetch_sub(1, Ordering::Relaxed);
                 state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                 state.dash.finish_request(&rid, 400, Some(err_msg.clone()));
+                if dev_on {
+                    for w in state.dash.dev_telemetry.record_early_error(
+                        &rid,
+                        &path,
+                        &served_model_name,
+                        400,
+                        &err_msg,
+                        req_t0.elapsed().as_secs_f64() * 1000.0,
+                    ) {
+                        state.dash.log("warn", "dev", &w);
+                    }
+                }
                 return Ok(full_json(
                     StatusCode::BAD_REQUEST,
                     serde_json::json!({
@@ -1904,6 +2072,30 @@ vllm:dynamic_mtp_k {}\n",
             let metrics_c = Arc::clone(&state.metrics);
             let rid_c = rid.clone();
             let ttft_recorded = Arc::new(AtomicBool::new(false));
+            let thinking_flag = is_chat
+                && enable_thinking.unwrap_or(
+                    !matches!(reasoning_effort.as_deref(), Some("none") | Some("off")),
+                );
+            let dev_rec = if dev_on {
+                let init_snap = eng.telemetry_snapshot();
+                state.dash.dev_telemetry.begin_trace(
+                    &rid,
+                    &path,
+                    &model_id,
+                    stream,
+                    thinking_flag,
+                    prompt_tokens.len(),
+                    max_tokens,
+                    req_t0,
+                    http_parse_us,
+                    tokenize_us,
+                    prev_active,
+                    &init_snap,
+                )
+            } else {
+                None
+            };
+            let worker_probe = dev_rec.as_ref().map(|r| Arc::clone(&r.worker_probe));
 
             if stream {
                 struct NativeStreamGuard {
@@ -1915,6 +2107,7 @@ vllm:dynamic_mtp_k {}\n",
                     model_id: String,
                     is_chat: bool,
                     parser: Option<Arc<std::sync::Mutex<NativeOutputParser>>>,
+                    dev_rec: Option<Arc<dev_telemetry::DevReqRecorder>>,
                     finished: AtomicBool,
                 }
                 impl NativeStreamGuard {
@@ -1925,12 +2118,28 @@ vllm:dynamic_mtp_k {}\n",
                         finish_reason: Option<&str>,
                     ) {
                         if !self.finished.swap(true, Ordering::AcqRel) {
-                            self.metrics.active_requests.fetch_sub(1, Ordering::Relaxed);
+                            let rem_active =
+                                self.metrics.active_requests.fetch_sub(1, Ordering::Relaxed);
                             if status >= 400 {
                                 self.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                             }
-                            self.dash
-                                .update_engine_telemetry(self.eng.telemetry_snapshot());
+                            let end_snap = self.eng.telemetry_snapshot();
+                            self.dash.update_engine_telemetry(end_snap.clone());
+                            if let Some(ref rec) = self.dev_rec {
+                                let solo_ok = rec.active_at_start == 0 && rem_active <= 1;
+                                for w in self.dash.dev_telemetry.finish_trace(
+                                    rec,
+                                    status,
+                                    finish_reason.unwrap_or("stop"),
+                                    err.as_deref(),
+                                    None,
+                                    None,
+                                    solo_ok,
+                                    &end_snap,
+                                ) {
+                                    self.dash.log("warn", "dev", &w);
+                                }
+                            }
                             self.dash
                                 .finish_request_full(&self.rid, status, err, finish_reason, None);
                         }
@@ -1941,14 +2150,17 @@ vllm:dynamic_mtp_k {}\n",
                         if self.finished.swap(true, Ordering::AcqRel) {
                             return;
                         }
-                        self.metrics.active_requests.fetch_sub(1, Ordering::Relaxed);
+                        let rem_active =
+                            self.metrics.active_requests.fetch_sub(1, Ordering::Relaxed);
                         let mut has_tools = false;
+                        let mut inc_tools = false;
                         if self.is_chat {
                             if let Some(ref parser_arc) = self.parser {
                                 let mut events = Vec::new();
                                 if let Ok(mut p) = parser_arc.lock() {
                                     p.finish(&mut events);
                                     has_tools = p.has_tool_calls();
+                                    inc_tools = p.has_incomplete_tool_args();
                                 }
                                 for ev in events {
                                     let line = match ev {
@@ -2008,8 +2220,25 @@ vllm:dynamic_mtp_k {}\n",
                         let _ = self
                             .tx
                             .send(Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n"))));
-                        self.dash
-                            .update_engine_telemetry(self.eng.telemetry_snapshot());
+                        let end_snap = self.eng.telemetry_snapshot();
+                        self.dash.update_engine_telemetry(end_snap.clone());
+                        if let Some(ref rec) = self.dev_rec {
+                            rec.set_tool_state(has_tools, inc_tools);
+                            rec.mark_client_disconnected();
+                            let solo_ok = rec.active_at_start == 0 && rem_active <= 1;
+                            for w in self.dash.dev_telemetry.finish_trace(
+                                rec,
+                                200,
+                                "length",
+                                None,
+                                None,
+                                None,
+                                solo_ok,
+                                &end_snap,
+                            ) {
+                                self.dash.log("warn", "dev", &w);
+                            }
+                        }
                         self.dash
                             .finish_request_full(&self.rid, 200, None, Some("length"), None);
                     }
@@ -2036,13 +2265,22 @@ vllm:dynamic_mtp_k {}\n",
                         model_id: model_id_cb.clone(),
                         is_chat: true,
                         parser: Some(Arc::clone(&parser)),
+                        dev_rec: dev_rec.clone(),
                         finished: AtomicBool::new(false),
                     };
                     let metrics_cb = Arc::clone(&metrics_c);
                     let ttft_cb = Arc::clone(&ttft_recorded);
                     let tok_cb = Arc::clone(&eng_c.tokenizer);
+                    let dev_cb = dev_rec.clone();
                     Arc::new(move |item| match item {
                         Ok(chunk) => {
+                            if let Some(ref rec) = dev_cb {
+                                rec.on_raw_chunk(
+                                    chunk.token_id,
+                                    chunk.completion_tokens,
+                                    chunk.cached_tokens,
+                                );
+                            }
                             let mut alive = true;
                             let mut has_tools = false;
                             let mut has_incomplete_tools = false;
@@ -2056,6 +2294,12 @@ vllm:dynamic_mtp_k {}\n",
                                 }
                                 has_tools = p.has_tool_calls();
                                 has_incomplete_tools = p.has_incomplete_tool_args();
+                            }
+                            if let Some(ref rec) = dev_cb {
+                                rec.set_tool_state(has_tools, has_incomplete_tools);
+                                if !events.is_empty() || chunk.finish_reason.is_some() {
+                                    rec.on_wire_emit();
+                                }
                             }
                             if (!events.is_empty() || chunk.finish_reason.is_some())
                                 && !ttft_cb.swap(true, Ordering::AcqRel)
@@ -2199,6 +2443,11 @@ vllm:dynamic_mtp_k {}\n",
                                 guard.mark_finished(200, None, Some(final_fr));
                                 return false;
                             }
+                            if !alive {
+                                if let Some(ref rec) = dev_cb {
+                                    rec.mark_client_disconnected();
+                                }
+                            }
                             alive
                         }
                         Err(e) => {
@@ -2218,12 +2467,22 @@ vllm:dynamic_mtp_k {}\n",
                         model_id: model_id_cb.clone(),
                         is_chat: false,
                         parser: None,
+                        dev_rec: dev_rec.clone(),
                         finished: AtomicBool::new(false),
                     };
                     let metrics_cb = Arc::clone(&metrics_c);
                     let ttft_cb = Arc::clone(&ttft_recorded);
+                    let dev_cb = dev_rec.clone();
                     Arc::new(move |item| match item {
                         Ok(chunk) => {
+                            if let Some(ref rec) = dev_cb {
+                                rec.on_raw_chunk(
+                                    chunk.token_id,
+                                    chunk.completion_tokens,
+                                    chunk.cached_tokens,
+                                );
+                                rec.on_wire_emit();
+                            }
                             if !ttft_cb.swap(true, Ordering::AcqRel) {
                                 metrics_cb.record_ttft(req_t0.elapsed().as_secs_f64() * 1000.0);
                             }
@@ -2235,6 +2494,11 @@ vllm:dynamic_mtp_k {}\n",
                                 chunk.finish_reason.as_deref(),
                             );
                             let alive = tx.send(Ok(Frame::data(Bytes::from(line)))).is_ok();
+                            if !alive {
+                                if let Some(ref rec) = dev_cb {
+                                    rec.mark_client_disconnected();
+                                }
+                            }
                             dash_cb.record_native_token_fast(
                                 &rid_cb,
                                 req_tracker.as_ref(),
@@ -2271,10 +2535,31 @@ vllm:dynamic_mtp_k {}\n",
                         }
                     })
                 };
-                if let Err(e) =
-                    eng_c.submit_stream_cb_mm(prompt_tokens, mm_images, mm_salt, &sp, 0, cb)
-                {
+                if let Err(e) = eng_c.submit_stream_cb_mm_probed(
+                    prompt_tokens,
+                    mm_images,
+                    mm_salt,
+                    &sp,
+                    0,
+                    worker_probe,
+                    cb,
+                ) {
                     metrics_c.total_errors.fetch_add(1, Ordering::Relaxed);
+                    if let Some(ref rec) = dev_rec {
+                        let snap = eng.telemetry_snapshot();
+                        for w in state.dash.dev_telemetry.finish_trace(
+                            rec,
+                            500,
+                            "error",
+                            Some(&e),
+                            Some(0),
+                            Some(0),
+                            false,
+                            &snap,
+                        ) {
+                            dash_c.log("warn", "dev", &w);
+                        }
+                    }
                     dash_c.finish_request(&rid_c, 500, Some(e.clone()));
                     return Ok(full_json(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -2295,6 +2580,8 @@ vllm:dynamic_mtp_k {}\n",
                 let thinking_on = enable_thinking.unwrap_or(
                     !matches!(reasoning_effort.as_deref(), Some("none") | Some("off")),
                 );
+                let dev_ns = dev_rec.clone();
+                let probe_ns = worker_probe;
                 let out = tokio::task::spawn_blocking(move || {
                     let mut parser = eng_c.tokenizer.new_output_parser_with_thinking(thinking_on);
                     let mut reasoning = String::new();
@@ -2302,7 +2589,7 @@ vllm:dynamic_mtp_k {}\n",
                     let mut tool_calls: Vec<ChatToolCall> = Vec::new();
                     let mut events = Vec::new();
                     let mut has_incomplete_tools = false;
-                    let res = eng_c.generate_with_options(
+                    let res = eng_c.generate_with_options_probed(
                         prompt_tokens,
                         mm_images,
                         mm_salt,
@@ -2310,7 +2597,15 @@ vllm:dynamic_mtp_k {}\n",
                         logprobs_k,
                         None,
                         false,
+                        probe_ns,
                         |chunk| {
+                            if let Some(ref rec) = dev_ns {
+                                rec.on_raw_chunk(
+                                    chunk.token_id,
+                                    chunk.completion_tokens,
+                                    chunk.cached_tokens,
+                                );
+                            }
                             if !ttft_ns.swap(true, Ordering::AcqRel) {
                                 metrics_ns.record_ttft(req_t0.elapsed().as_secs_f64() * 1000.0);
                             }
@@ -2321,6 +2616,12 @@ vllm:dynamic_mtp_k {}\n",
                             if chunk.finish_reason.is_some() {
                                 parser.finish(&mut events);
                                 has_incomplete_tools = parser.has_incomplete_tool_args();
+                            }
+                            if let Some(ref rec) = dev_ns {
+                                rec.set_tool_state(parser.has_tool_calls(), has_incomplete_tools);
+                                if !events.is_empty() || chunk.finish_reason.is_some() {
+                                    rec.on_wire_emit();
+                                }
                             }
                             let mut emitted = false;
                             for ev in events.drain(..) {
@@ -2495,9 +2796,24 @@ vllm:dynamic_mtp_k {}\n",
                             resp_json["prompt_token_ids"] = serde_json::json!(pt_for_resp);
                         }
                         let resp_str = resp_json.to_string();
-                        state
-                            .dash
-                            .update_engine_telemetry(eng.telemetry_snapshot());
+                        let end_snap = eng.telemetry_snapshot();
+                        state.dash.update_engine_telemetry(end_snap.clone());
+                        if let Some(ref rec) = dev_rec {
+                            let cur_act = state.metrics.active_requests.load(Ordering::Relaxed);
+                            let solo_ok = rec.active_at_start == 0 && cur_act <= 1;
+                            for w in state.dash.dev_telemetry.finish_trace(
+                                rec,
+                                200,
+                                finish_reason,
+                                None,
+                                Some(ct),
+                                Some(cached_toks),
+                                solo_ok,
+                                &end_snap,
+                            ) {
+                                state.dash.log("warn", "dev", &w);
+                            }
+                        }
                         state.dash.finish_request_full(
                             &rid,
                             200,
@@ -2509,6 +2825,21 @@ vllm:dynamic_mtp_k {}\n",
                     }
                     Ok(Err(e)) => {
                         state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                        if let Some(ref rec) = dev_rec {
+                            let snap = eng.telemetry_snapshot();
+                            for w in state.dash.dev_telemetry.finish_trace(
+                                rec,
+                                500,
+                                "error",
+                                Some(&e),
+                                None,
+                                None,
+                                false,
+                                &snap,
+                            ) {
+                                state.dash.log("warn", "dev", &w);
+                            }
+                        }
                         state.dash.finish_request(&rid, 500, Some(e.clone()));
                         Ok(full_json(
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2538,6 +2869,8 @@ vllm:dynamic_mtp_k {}\n",
                 Vec::new()
             };
             let tok_for_plp = Arc::clone(&eng_c.tokenizer);
+            let dev_ns = dev_rec.clone();
+            let probe_ns = worker_probe;
             let out = tokio::task::spawn_blocking(move || {
                 let prompts_to_run = if all_prompts.is_empty() {
                     vec![(prompt_tokens, prompt_text_echo)]
@@ -2548,6 +2881,7 @@ vllm:dynamic_mtp_k {}\n",
                 let mut total_pt = 0usize;
                 let mut total_ct = 0usize;
                 let mut final_cached = 0usize;
+                let mut probe_once = probe_ns;
                 for (pi, (p_toks, p_txt)) in prompts_to_run.into_iter().enumerate() {
                     let p_avail = eng_c.max_seq_len.saturating_sub(p_toks.len()).max(1);
                     let p_max_tokens = if allow_zero_mt && max_tokens == 0 {
@@ -2563,13 +2897,24 @@ vllm:dynamic_mtp_k {}\n",
                         }
                         let plp_k_i = if ci == 0 { prompt_logprobs_k } else { None };
                         let (text, pt, ct, top_lps, plp_rows, gen_ids, stop_reason, cached_toks) =
-                            eng_c.generate_with_prompt_logprobs(
+                            eng_c.generate_with_options_probed(
                                 p_toks.clone(),
+                                Vec::new(),
+                                0,
                                 &sp_i,
                                 logprobs_k,
                                 plp_k_i,
                                 allow_zero_mt,
+                                probe_once.take(),
                                 |chunk| {
+                                    if let Some(ref rec) = dev_ns {
+                                        rec.on_raw_chunk(
+                                            chunk.token_id,
+                                            chunk.completion_tokens,
+                                            chunk.cached_tokens,
+                                        );
+                                        rec.on_wire_emit();
+                                    }
                                     if !ttft_ns.swap(true, Ordering::AcqRel) {
                                         metrics_ns
                                             .record_ttft(req_t0.elapsed().as_secs_f64() * 1000.0);
@@ -2658,9 +3003,24 @@ vllm:dynamic_mtp_k {}\n",
                         resp_json["prompt_token_ids"] = serde_json::json!(pt_for_outer);
                     }
                     let resp_str = resp_json.to_string();
-                    state
-                        .dash
-                        .update_engine_telemetry(eng.telemetry_snapshot());
+                    let end_snap = eng.telemetry_snapshot();
+                    state.dash.update_engine_telemetry(end_snap.clone());
+                    if let Some(ref rec) = dev_rec {
+                        let cur_act = state.metrics.active_requests.load(Ordering::Relaxed);
+                        let solo_ok = rec.active_at_start == 0 && cur_act <= 1;
+                        for w in state.dash.dev_telemetry.finish_trace(
+                            rec,
+                            200,
+                            first_fr.unwrap_or("stop"),
+                            None,
+                            Some(ct),
+                            Some(cached_toks),
+                            solo_ok,
+                            &end_snap,
+                        ) {
+                            state.dash.log("warn", "dev", &w);
+                        }
+                    }
                     state
                         .dash
                         .finish_request_full(&rid, 200, None, first_fr, Some(&resp_str));
@@ -2668,6 +3028,21 @@ vllm:dynamic_mtp_k {}\n",
                 }
                 Ok(Err(e)) => {
                     state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                    if let Some(ref rec) = dev_rec {
+                        let snap = eng.telemetry_snapshot();
+                        for w in state.dash.dev_telemetry.finish_trace(
+                            rec,
+                            500,
+                            "error",
+                            Some(&e),
+                            None,
+                            None,
+                            false,
+                            &snap,
+                        ) {
+                            state.dash.log("warn", "dev", &w);
+                        }
+                    }
                     state.dash.finish_request(&rid, 500, Some(e.clone()));
                     Ok(full_json(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -2713,6 +3088,8 @@ struct CliConfig {
     ple_slab_dir: Option<PathBuf>,
     lora_dir: Option<PathBuf>,
     kernels_dll: Option<PathBuf>,
+    dev_telemetry: bool,
+    dev_telemetry_jsonl: Option<PathBuf>,
 }
 
 fn print_help() {
@@ -2732,6 +3109,8 @@ fn print_help() {
            --web-dir PATH            Path to aiko_dashboard/web static assets\n  \
            --docs-dir PATH           Repo root for /api/docs/search & read\n  \
            --ssd-report PATH         Path to ssd_expert_limit_report.json\n  \
+           --dev-telemetry           Enable deep developer waterfall & anomaly telemetry at boot\n  \
+           --dev-telemetry-jsonl P   Append per-request dev telemetry JSONL traces to file P\n  \
            --mode native             Optional compatibility flag (native is the only mode)\n  \
            --help                    Print this help and exit"
     );
@@ -2759,6 +3138,13 @@ fn parse_args() -> CliConfig {
         ple_slab_dir: None,
         lora_dir: None,
         kernels_dll: None,
+        dev_telemetry: std::env::var("AIKO_DEV_TELEMETRY")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+        dev_telemetry_jsonl: std::env::var("AIKO_DEV_TELEMETRY_JSONL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from),
     };
     let mut web_dir_explicit = false;
     let mut docs_dir_explicit = false;
@@ -2856,6 +3242,15 @@ fn parse_args() -> CliConfig {
             }
             "--kernels-dll" => {
                 cfg.kernels_dll = args.next().map(PathBuf::from);
+            }
+            "--dev-telemetry" => {
+                cfg.dev_telemetry = true;
+            }
+            "--no-dev-telemetry" => {
+                cfg.dev_telemetry = false;
+            }
+            "--dev-telemetry-jsonl" => {
+                cfg.dev_telemetry_jsonl = args.next().map(PathBuf::from);
             }
             other => {
                 eprintln!("Unknown arg ignored: {other}");
@@ -2991,6 +3386,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         native_engine.max_seq_len as u64
     };
 
+    let dev_hub = dev_telemetry::DevTelemetryHub::new(
+        cfg.gpu_index,
+        cfg.dev_telemetry,
+        cfg.dev_telemetry_jsonl.clone(),
+    );
     let dash = AikoDashboard::new(
         cfg.gpu_index.max(0) as u32,
         served_model_name.clone(),
@@ -3000,6 +3400,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         cfg.web_dir.clone(),
         cfg.docs_dir.clone(),
         cfg.ssd_report.clone(),
+        dev_hub,
     );
     dash.set_engine_profile(
         &served_model_name,

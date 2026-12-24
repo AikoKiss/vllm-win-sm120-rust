@@ -388,6 +388,7 @@ pub struct AikoDashboard {
     pub ssd_report_path: Option<PathBuf>,
     pub started_at: u64,
     pub telemetry: TelemetryStore,
+    pub dev_telemetry: Arc<crate::dev_telemetry::DevTelemetryHub>,
     pub logs: RustLogRing,
     inner: Mutex<DashboardInner>,
     next_req_id: AtomicU64,
@@ -517,6 +518,7 @@ impl AikoDashboard {
         web_dir: PathBuf,
         docs_dir: Option<PathBuf>,
         ssd_report_path: Option<PathBuf>,
+        dev_telemetry: Arc<crate::dev_telemetry::DevTelemetryHub>,
     ) -> Arc<Self> {
         let engine_mode = "native".to_string();
         let now = unix_secs();
@@ -545,6 +547,7 @@ impl AikoDashboard {
             ssd_report_path,
             started_at: now,
             telemetry,
+            dev_telemetry,
             logs: ring,
             inner: Mutex::new(DashboardInner {
                 totals: Totals {
@@ -621,6 +624,10 @@ impl AikoDashboard {
         if self.state_tx.receiver_count() > 0 {
             self.state_notify.notify_one();
         }
+    }
+
+    pub fn notify_state_change(&self) {
+        self.trigger_state_push();
     }
 
     pub fn log(&self, level: &str, source: &str, text: &str) {
@@ -1818,6 +1825,7 @@ impl AikoDashboard {
             "hardware_static": tel.hardware_static,
             "history": tel.history,
             "models": models_arr,
+            "dev_telemetry": self.dev_telemetry.status_badge_json(),
             "swap": Value::Null,
         })
     }
