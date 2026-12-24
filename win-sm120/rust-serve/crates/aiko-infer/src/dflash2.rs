@@ -8,7 +8,9 @@
 //!
 //! Zero Python, zero LibTorch. Uses `dflash2_kernels.cu` compiled into `aiko_kernels.dll`.
 
-use crate::kernels_ffi::{AikoKernels, CudaDriver, CudaGraphExec, GpuBuf, StreamWaiter};
+use crate::kernels_ffi::{
+    AikoKernels, CudaDriver, CudaGraphExec, GpuBuf, PinnedBuf, StreamWaiter,
+};
 use safetensors::SafeTensors;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -359,24 +361,27 @@ pub struct DFlash2State {
     pub logits_bf16: GpuBuf,     // [max_b * K, vocab] BF16
     pub logits_f32: GpuBuf,      // [max_b * K, vocab] FP32
     // Device metadata + output buffers for CUDA-graph-safe BS=1..max_b drafting
-    pub ctx_pos_dev: GpuBuf,     // [max_t] i32
-    pub ctx_slots_dev: GpuBuf,   // [max_t] i32
-    pub q_ids_dev: GpuBuf,       // [max_b * block_size] i32
-    pub q_pos_dev: GpuBuf,       // [max_b * block_size] i32
-    pub q_slots_dev: GpuBuf,     // [max_b * block_size] i32
-    pub q_tok_seq_dev: GpuBuf,   // [max_b * block_size] i32
-    pub ctx_lens_dev: GpuBuf,    // [max_b] i32
-    pub anchors_dev: GpuBuf,     // [max_b] i32
-    pub sample_pos_dev: GpuBuf,  // [max_b * K] i32
-    pub temps_dev: GpuBuf,       // [max_b] f32
-    pub seeds_dev: GpuBuf,       // [max_b] u64
+    pub ctx_pos_dev: GpuBuf,          // [max_t] i32
+    pub ctx_slots_dev: GpuBuf,        // [max_t] i32
+    pub draft_meta_dev: GpuBuf,       // packed 16B-aligned [q_ids..seeds] for 1-DMA pinned H2D
+    off_q_ids: usize,
+    off_q_pos: usize,
+    off_q_slots: usize,
+    off_q_tok_seq: usize,
+    off_ctx_lens: usize,
+    off_anchors: usize,
+    off_sample_pos: usize,
+    off_temps: usize,
+    off_seeds: usize,
+    draft_meta_bytes: usize,
+    pub pin_draft_meta: PinnedBuf,
+    pub pin_draft_out: PinnedBuf,
     pub draft_tokens_dev: GpuBuf,     // [max_b * K] i32
     pub draft_cand_cnt_dev: GpuBuf,   // [max_b * K] i32
     pub draft_cand_ids_dev: GpuBuf,   // [max_b * K, top_k] i32
     pub draft_cand_probs_dev: GpuBuf, // [max_b * K, top_k] f32
-    pub verify_emitted_dev: GpuBuf,   // [block_size] i32
-    pub verify_num_acc_dev: GpuBuf,   // [1] i32
-    pub verify_total_dev: GpuBuf,     // [1] i32
+    pub verify_out_dev: GpuBuf,       // packed [num_acc: i32, total: i32, emitted: [blk] i32]
+    pub pin_verify_out: PinnedBuf,
     pub topk_part_ids_dev: GpuBuf,    // [max_q * 16 * 32] i32
     pub topk_part_vals_dev: GpuBuf,   // [max_q * 16 * 32] f32
     pub ver_zmax_dev: GpuBuf,         // [max_q] f32
@@ -451,6 +456,19 @@ impl DFlash2State {
         drv.htod(linear_bt_dev.ptr, linear_bt_bytes, 0)?;
         drv.sync_stream(0)?;
 
+        let align16 = |x: usize| (x + 15) & !15;
+        let off_q_ids = 0usize;
+        let off_q_pos = off_q_ids + align16(max_q * 4);
+        let off_q_slots = off_q_pos + align16(max_q * 4);
+        let off_q_tok_seq = off_q_slots + align16(max_q * 4);
+        let off_ctx_lens = off_q_tok_seq + align16(max_q * 4);
+        let off_anchors = off_ctx_lens + align16(max_b * 4);
+        let off_sample_pos = off_anchors + align16(max_b * 4);
+        let off_temps = off_sample_pos + align16(max_k_rows * 4);
+        let off_seeds = off_temps + align16(max_b * 4);
+        let draft_meta_bytes = off_seeds + align16(max_b * 8);
+        let verify_out_bytes = (2 + blk.max(32)) * 4;
+
         Ok(Self {
             w,
             k_caches,
@@ -477,22 +495,25 @@ impl DFlash2State {
             logits_f32: drv.alloc(max_q * vocab_size * 4)?,
             ctx_pos_dev: drv.alloc(max_tok * 4)?,
             ctx_slots_dev: drv.alloc(max_tok * 4)?,
-            q_ids_dev: drv.alloc(max_q * 4)?,
-            q_pos_dev: drv.alloc(max_q * 4)?,
-            q_slots_dev: drv.alloc(max_q * 4)?,
-            q_tok_seq_dev: drv.alloc(max_q * 4)?,
-            ctx_lens_dev: drv.alloc(max_b * 4)?,
-            anchors_dev: drv.alloc(max_b * 4)?,
-            sample_pos_dev: drv.alloc(max_k_rows * 4)?,
-            temps_dev: drv.alloc(max_b * 4)?,
-            seeds_dev: drv.alloc(max_b * 8)?,
+            draft_meta_dev: drv.alloc(draft_meta_bytes)?,
+            off_q_ids,
+            off_q_pos,
+            off_q_slots,
+            off_q_tok_seq,
+            off_ctx_lens,
+            off_anchors,
+            off_sample_pos,
+            off_temps,
+            off_seeds,
+            draft_meta_bytes,
+            pin_draft_meta: drv.alloc_pinned(draft_meta_bytes)?,
+            pin_draft_out: drv.alloc_pinned(max_k_rows.max(16) * 4)?,
             draft_tokens_dev: drv.alloc(max_k_rows * 4)?,
             draft_cand_cnt_dev: drv.alloc(max_k_rows * 4)?,
             draft_cand_ids_dev: drv.alloc(max_k_rows * top_k * 4)?,
             draft_cand_probs_dev: drv.alloc(max_k_rows * top_k * 4)?,
-            verify_emitted_dev: drv.alloc(blk.max(32) * 4)?,
-            verify_num_acc_dev: drv.alloc(16)?,
-            verify_total_dev: drv.alloc(16)?,
+            verify_out_dev: drv.alloc(verify_out_bytes)?,
+            pin_verify_out: drv.alloc_pinned(verify_out_bytes)?,
             topk_part_ids_dev: drv.alloc(max_q * 16 * 32 * 4)?,
             topk_part_vals_dev: drv.alloc(max_q * 16 * 32 * 4)?,
             ver_zmax_dev: drv.alloc(max_q * 4)?,
@@ -543,6 +564,79 @@ impl DFlash2State {
         self.w.cfg.dflash_config.selector_top_k
     }
 
+    /// Stage all 9 BS=1 draft metadata arrays in pinned memory and upload in 1 contiguous DMA.
+    pub fn upload_draft_meta_bs1_pinned(
+        &mut self,
+        drv: &CudaDriver,
+        anchor_tok: u32,
+        target_pos: usize,
+        temp: f32,
+        seed: u64,
+        stream: u64,
+    ) -> Result<(), String> {
+        let blk = self.block_size();
+        let k_steps = self.num_spec_tokens();
+        let mask_id = self.mask_token_id() as i32;
+        let eff_temp = if temp <= 0.0 { 0.0_f32 } else { temp };
+        {
+            let buf = self.pin_draft_meta.as_mut_slice();
+            for i in 0..blk {
+                let p = (target_pos + i) as i32;
+                let id = if i == 0 { anchor_tok as i32 } else { mask_id };
+                buf[self.off_q_ids + i * 4..self.off_q_ids + (i + 1) * 4]
+                    .copy_from_slice(&id.to_le_bytes());
+                let pb = p.to_le_bytes();
+                buf[self.off_q_pos + i * 4..self.off_q_pos + (i + 1) * 4].copy_from_slice(&pb);
+                buf[self.off_q_slots + i * 4..self.off_q_slots + (i + 1) * 4].copy_from_slice(&pb);
+                buf[self.off_q_tok_seq + i * 4..self.off_q_tok_seq + (i + 1) * 4]
+                    .copy_from_slice(&0i32.to_le_bytes());
+            }
+            for i in 0..k_steps {
+                let sp = (target_pos + 1 + i) as i32;
+                buf[self.off_sample_pos + i * 4..self.off_sample_pos + (i + 1) * 4]
+                    .copy_from_slice(&sp.to_le_bytes());
+            }
+            buf[self.off_ctx_lens..self.off_ctx_lens + 4]
+                .copy_from_slice(&(target_pos as i32).to_le_bytes());
+            buf[self.off_anchors..self.off_anchors + 4]
+                .copy_from_slice(&(anchor_tok as i32).to_le_bytes());
+            buf[self.off_temps..self.off_temps + 4].copy_from_slice(&eff_temp.to_le_bytes());
+            buf[self.off_seeds..self.off_seeds + 8].copy_from_slice(&seed.to_le_bytes());
+        }
+        drv.htod(
+            self.draft_meta_dev.ptr,
+            &self.pin_draft_meta.as_slice()[..self.draft_meta_bytes],
+            stream,
+        )
+    }
+
+    /// Read BS=1 drafted tokens via pre-allocated pinned buffer (0 heap alloc, 0 WDDM stall).
+    pub fn read_draft_tokens_bs1_pinned(
+        &mut self,
+        drv: &CudaDriver,
+        anchor_tok: u32,
+        waiter: &StreamWaiter,
+        spin_limit_us: u32,
+        stream: u64,
+        out_cand_toks: &mut [u32],
+    ) -> Result<(), String> {
+        let k_steps = self.num_spec_tokens();
+        let n_bytes = k_steps * 4;
+        drv.dtoh(
+            &mut self.pin_draft_out.as_mut_slice()[..n_bytes],
+            self.draft_tokens_dev.ptr,
+            stream,
+        )?;
+        waiter.record_and_wait(stream, spin_limit_us)?;
+        out_cand_toks[0] = anchor_tok;
+        let db = &self.pin_draft_out.as_slice()[..n_bytes];
+        for i in 0..k_steps {
+            out_cand_toks[1 + i] =
+                i32::from_le_bytes(db[i * 4..i * 4 + 4].try_into().unwrap()).max(0) as u32;
+        }
+        Ok(())
+    }
+
     /// Clear captured CUDA graphs (must be called before drop/stream destroy).
     pub fn clear_graphs(&mut self) {
         self.draft_graphs_bs1.clear();
@@ -583,7 +677,7 @@ impl DFlash2State {
     /// `target_logits_f32 [K+1, V]` against the drafted tokens & compact `[K, top_k]` probs.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_block_sample_f32_sync(
-        &self,
+        &mut self,
         drv: &CudaDriver,
         k: &AikoKernels,
         target_logits_f32: u64,
@@ -614,7 +708,7 @@ impl DFlash2State {
     /// Exact lossless DFlash-2 block rejection sampling supporting optional `top_k` / `top_p`.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_block_sample_f32_full_sync(
-        &self,
+        &mut self,
         drv: &CudaDriver,
         k: &AikoKernels,
         target_logits_f32: u64,
@@ -631,6 +725,9 @@ impl DFlash2State {
         let vocab_i = self.w.cfg.vocab_size as i32;
         let m = k_steps + 1;
         let top_k_i = self.w.cfg.dflash_config.selector_top_k as i32;
+        let ver_acc_ptr = self.verify_out_dev.ptr;
+        let ver_tot_ptr = self.verify_out_dev.ptr + 4;
+        let ver_emit_ptr = self.verify_out_dev.ptr + 8;
         let use_topk_filter = temp > 0.0 && (top_k_filter > 0 || (top_p > 0.0 && top_p < 1.0));
         if use_topk_filter {
             let eff_k = if top_k_filter > 0 {
@@ -656,9 +753,9 @@ impl DFlash2State {
             })?;
             k.check("df2_ver_topk_sample", unsafe {
                 ver_tk(
-                    self.verify_emitted_dev.ptr,
-                    self.verify_num_acc_dev.ptr,
-                    self.verify_total_dev.ptr,
+                    ver_emit_ptr,
+                    ver_acc_ptr,
+                    ver_tot_ptr,
                     self.ver_topk_ids_dev.ptr,
                     self.ver_topk_vals_dev.ptr,
                     self.draft_tokens_dev.ptr,
@@ -679,9 +776,9 @@ impl DFlash2State {
         } else if let Some(verify_ws) = k.dflash2_verify_sample_f32_ws {
             k.check("df2_verify_sample_ws", unsafe {
                 verify_ws(
-                    self.verify_emitted_dev.ptr,
-                    self.verify_num_acc_dev.ptr,
-                    self.verify_total_dev.ptr,
+                    ver_emit_ptr,
+                    ver_acc_ptr,
+                    ver_tot_ptr,
                     self.ver_zmax_dev.ptr,
                     self.ver_argmax_dev.ptr,
                     self.ver_sum_p_dev.ptr,
@@ -704,9 +801,9 @@ impl DFlash2State {
             let verify_fn = self_fn(k.dflash2_verify_sample_f32, "dflash2_verify_sample_f32")?;
             k.check("df2_verify_sample", unsafe {
                 verify_fn(
-                    self.verify_emitted_dev.ptr,
-                    self.verify_num_acc_dev.ptr,
-                    self.verify_total_dev.ptr,
+                    ver_emit_ptr,
+                    ver_acc_ptr,
+                    ver_tot_ptr,
                     target_logits_f32,
                     self.draft_tokens_dev.ptr,
                     self.draft_cand_cnt_dev.ptr,
@@ -723,18 +820,20 @@ impl DFlash2State {
                 )
             })?;
         }
-        let mut emit_b = vec![0u8; m * 4];
-        let mut acc_b = [0u8; 4];
-        let mut tot_b = [0u8; 4];
-        drv.dtoh(&mut emit_b, self.verify_emitted_dev.ptr, stream)?;
-        drv.dtoh(&mut acc_b, self.verify_num_acc_dev.ptr, stream)?;
-        drv.dtoh(&mut tot_b, self.verify_total_dev.ptr, stream)?;
+        let out_bytes = (2 + m) * 4;
+        drv.dtoh(
+            &mut self.pin_verify_out.as_mut_slice()[..out_bytes],
+            self.verify_out_dev.ptr,
+            stream,
+        )?;
         self.done_waiter.record_and_wait(stream, 2000)?;
-        let n_acc = i32::from_le_bytes(acc_b).clamp(0, k_steps as i32) as usize;
-        let n_tot = i32::from_le_bytes(tot_b).clamp(1, m as i32) as usize;
+        let vb = &self.pin_verify_out.as_slice()[..out_bytes];
+        let n_acc = i32::from_le_bytes(vb[0..4].try_into().unwrap()).clamp(0, k_steps as i32) as usize;
+        let n_tot = i32::from_le_bytes(vb[4..8].try_into().unwrap()).clamp(1, m as i32) as usize;
         out_emitted.clear();
         for i in 0..n_tot {
-            let tid = i32::from_le_bytes(emit_b[i * 4..i * 4 + 4].try_into().unwrap()).max(0) as u32;
+            let off = 8 + i * 4;
+            let tid = i32::from_le_bytes(vb[off..off + 4].try_into().unwrap()).max(0) as u32;
             out_emitted.push(tid);
         }
         Ok(n_acc)
@@ -744,7 +843,7 @@ impl DFlash2State {
     /// against the drafted tokens & compact `[K, top_k]` proposal distributions.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_block_sample_sync(
-        &self,
+        &mut self,
         drv: &CudaDriver,
         k: &AikoKernels,
         target_logits_bf16: u64,
@@ -908,7 +1007,6 @@ impl DFlash2State {
         let cap = self.ingest_context(k, ws_ptr, ws_bytes, n_ctx, positions_dev, slots_dev, stream);
         let g = drv.end_capture_instantiate(stream)?;
         cap?;
-        g.launch(stream)?;
         self.ingest_graphs.insert(n_ctx, g);
         Ok(())
     }
@@ -989,11 +1087,21 @@ impl DFlash2State {
         let topk_fn = self_fn(k.topk_f32_batched, "topk_f32_batched")?;
 
         // 1. Gather embeddings for [anchor, mask, ..., mask] per request into `residual`.
+        let dm = self.draft_meta_dev.ptr;
+        let q_ids_ptr = dm + self.off_q_ids as u64;
+        let q_pos_ptr = dm + self.off_q_pos as u64;
+        let q_slots_ptr = dm + self.off_q_slots as u64;
+        let q_tok_seq_ptr = dm + self.off_q_tok_seq as u64;
+        let ctx_lens_ptr = dm + self.off_ctx_lens as u64;
+        let anchors_ptr = dm + self.off_anchors as u64;
+        let sample_pos_ptr = dm + self.off_sample_pos as u64;
+        let temps_ptr = dm + self.off_temps as u64;
+        let seeds_ptr = dm + self.off_seeds as u64;
         k.check("df2_embed", unsafe {
             (k.embed_gather_bf16)(
                 self.residual.ptr,
                 target_embed_ptr,
-                self.q_ids_dev.ptr,
+                q_ids_ptr,
                 total_q,
                 h_i,
                 stream,
@@ -1073,8 +1181,8 @@ impl DFlash2State {
                     q_dim,
                     q_dim + kv_dim,
                     layer.k_norm.ptr,
-                    self.q_pos_dev.ptr,
-                    self.q_slots_dev.ptr,
+                    q_pos_ptr,
+                    q_slots_ptr,
                     total_q,
                     n_kv,
                     hd,
@@ -1093,9 +1201,9 @@ impl DFlash2State {
                     layer.q_norm.ptr,
                     self.k_caches[l_idx].ptr,
                     self.v_caches[l_idx].ptr,
-                    self.q_pos_dev.ptr,
-                    self.q_tok_seq_dev.ptr,
-                    self.ctx_lens_dev.ptr,
+                    q_pos_ptr,
+                    q_tok_seq_ptr,
+                    ctx_lens_ptr,
                     block_tables_dev,
                     max_blocks_per_seq,
                     total_q,
@@ -1240,23 +1348,28 @@ impl DFlash2State {
         }
 
         // Extract positions 1..block_size for each request into `pred_h [B * K, H]`.
-        let pred_row_bytes = k_steps * h * 2;
-        let blk_row_bytes = blk * h * 2;
-        for b in 0..b_cnt {
-            drv.dtod(
-                self.pred_h.ptr + (b * pred_row_bytes) as u64,
-                self.hidden.ptr + (b * blk_row_bytes + h * 2) as u64,
-                pred_row_bytes,
-                stream,
-            )?;
-        }
+        let pred_h_ptr = if b_cnt == 1 {
+            self.hidden.ptr + (h * 2) as u64
+        } else {
+            let pred_row_bytes = k_steps * h * 2;
+            let blk_row_bytes = blk * h * 2;
+            for b in 0..b_cnt {
+                drv.dtod(
+                    self.pred_h.ptr + (b * pred_row_bytes) as u64,
+                    self.hidden.ptr + (b * blk_row_bytes + h * 2) as u64,
+                    pred_row_bytes,
+                    stream,
+                )?;
+            }
+            self.pred_h.ptr
+        };
 
-        // Compute target LM head unary logits [B * K, vocab] -> FP32 -> Top-K.
-        if let (Some(c12_ptr), true) = (target_lm_head_c12, total_k <= 4 && h_i % 256 == 0) {
+        // Compute target LM head unary logits [B * K, vocab] directly in FP32 -> Top-K.
+        if let (Some(c12_ptr), true) = (target_lm_head_c12, total_k <= 2 && h_i % 256 == 0) {
             k.check("df2_lm_head_c12", unsafe {
                 (k.bf16_c12_gemv)(
                     self.logits_f32.ptr,
-                    self.pred_h.ptr,
+                    pred_h_ptr,
                     c12_ptr,
                     total_k,
                     vocab_i,
@@ -1269,23 +1382,15 @@ impl DFlash2State {
         } else {
             k.check("df2_lm_head", unsafe {
                 (k.gemm_bf16_ws)(
-                    self.logits_bf16.ptr,
-                    self.pred_h.ptr,
+                    self.logits_f32.ptr,
+                    pred_h_ptr,
                     target_lm_head_ptr,
                     total_k,
                     vocab_i,
                     h_i,
-                    0,
+                    1,
                     ws_ptr,
                     ws_bytes,
-                    stream,
-                )
-            })?;
-            k.check("df2_logits_f32", unsafe {
-                (k.bf16_to_f32)(
-                    self.logits_f32.ptr,
-                    self.logits_bf16.ptr,
-                    (total_k as i64) * (vocab_i as i64),
                     stream,
                 )
             })?;
@@ -1321,7 +1426,7 @@ impl DFlash2State {
         k.check("df2_sel_h_proj", unsafe {
             (k.gemm_bf16_ws)(
                 self.sel_h_proj.ptr,
-                self.pred_h.ptr,
+                pred_h_ptr,
                 self.w.sel_hidden_proj.ptr,
                 total_k,
                 rank_i,
@@ -1341,7 +1446,7 @@ impl DFlash2State {
                 self.cand_ids.ptr,
                 self.unary_logits.ptr,
                 self.sel_h_proj.ptr,
-                self.anchors_dev.ptr,
+                anchors_ptr,
                 b_cnt as i32,
                 k_steps_i,
                 top_k_i,
@@ -1359,9 +1464,9 @@ impl DFlash2State {
                 self.draft_cand_probs_dev.ptr,
                 self.edge_scores.ptr,
                 self.cand_ids.ptr,
-                self.sample_pos_dev.ptr,
-                self.temps_dev.ptr,
-                self.seeds_dev.ptr,
+                sample_pos_ptr,
+                temps_ptr,
+                seeds_ptr,
                 b_cnt as i32,
                 k_steps_i,
                 top_k_i,
@@ -1449,7 +1554,6 @@ impl DFlash2State {
         );
         let g = drv.end_capture_instantiate(stream)?;
         cap_res?;
-        g.launch(stream)?;
         self.draft_graphs_bs1.insert(ctx_bucket, g);
         Ok(())
     }

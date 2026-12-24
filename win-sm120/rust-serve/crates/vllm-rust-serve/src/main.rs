@@ -1994,6 +1994,7 @@ vllm:dynamic_mtp_k {}\n",
                 let model_id_cb = model_id.clone();
                 let rid_cb = rid_c.clone();
                 let dash_cb = Arc::clone(&dash_c);
+                let req_tracker = dash_cb.get_req_tracker(&rid_cb);
                 let cb: aiko_infer::engine::StreamCallback = if is_chat {
                     let parser = Arc::new(std::sync::Mutex::new(eng_c.tokenizer.new_output_parser()));
                     let guard = NativeStreamGuard {
@@ -2033,13 +2034,6 @@ vllm:dynamic_mtp_k {}\n",
                                 match ev {
                                     MistralParsedEvent::Reasoning(txt) => {
                                         emitted_dash = true;
-                                        dash_cb.record_native_token(
-                                            &rid_cb,
-                                            "",
-                                            &txt,
-                                            chunk.prompt_tokens,
-                                            chunk.completion_tokens,
-                                        );
                                         let line = format_native_chat_delta_sse(
                                             &rid_cb,
                                             &model_id_cb,
@@ -2049,16 +2043,17 @@ vllm:dynamic_mtp_k {}\n",
                                         if tx.send(Ok(Frame::data(Bytes::from(line)))).is_err() {
                                             alive = false;
                                         }
-                                    }
-                                    MistralParsedEvent::Content(txt) => {
-                                        emitted_dash = true;
-                                        dash_cb.record_native_token(
+                                        dash_cb.record_native_token_fast(
                                             &rid_cb,
-                                            &txt,
+                                            req_tracker.as_deref(),
                                             "",
+                                            &txt,
                                             chunk.prompt_tokens,
                                             chunk.completion_tokens,
                                         );
+                                    }
+                                    MistralParsedEvent::Content(txt) => {
+                                        emitted_dash = true;
                                         let line = format_native_chat_delta_sse(
                                             &rid_cb,
                                             &model_id_cb,
@@ -2068,16 +2063,17 @@ vllm:dynamic_mtp_k {}\n",
                                         if tx.send(Ok(Frame::data(Bytes::from(line)))).is_err() {
                                             alive = false;
                                         }
-                                    }
-                                    MistralParsedEvent::ToolCallStart { index, id, name } => {
-                                        emitted_dash = true;
-                                        dash_cb.record_native_token(
+                                        dash_cb.record_native_token_fast(
                                             &rid_cb,
-                                            "",
+                                            req_tracker.as_deref(),
+                                            &txt,
                                             "",
                                             chunk.prompt_tokens,
                                             chunk.completion_tokens,
                                         );
+                                    }
+                                    MistralParsedEvent::ToolCallStart { index, id, name } => {
+                                        emitted_dash = true;
                                         let line = format_native_chat_tool_start_sse(
                                             &rid_cb,
                                             &model_id_cb,
@@ -2088,6 +2084,14 @@ vllm:dynamic_mtp_k {}\n",
                                         if tx.send(Ok(Frame::data(Bytes::from(line)))).is_err() {
                                             alive = false;
                                         }
+                                        dash_cb.record_native_token_fast(
+                                            &rid_cb,
+                                            req_tracker.as_deref(),
+                                            "",
+                                            "",
+                                            chunk.prompt_tokens,
+                                            chunk.completion_tokens,
+                                        );
                                     }
                                     MistralParsedEvent::ToolCallArgsDelta { index, delta } => {
                                         let line = format_native_chat_tool_args_sse(
@@ -2103,8 +2107,9 @@ vllm:dynamic_mtp_k {}\n",
                                 }
                             }
                             if !emitted_dash {
-                                dash_cb.record_native_token(
+                                dash_cb.record_native_token_fast(
                                     &rid_cb,
+                                    req_tracker.as_deref(),
                                     "",
                                     "",
                                     chunk.prompt_tokens,
@@ -2177,14 +2182,15 @@ vllm:dynamic_mtp_k {}\n",
                                 &chunk.text,
                                 chunk.finish_reason.as_deref(),
                             );
-                            dash_cb.record_native_token(
+                            let alive = tx.send(Ok(Frame::data(Bytes::from(line)))).is_ok();
+                            dash_cb.record_native_token_fast(
                                 &rid_cb,
+                                req_tracker.as_deref(),
                                 &chunk.text,
                                 "",
                                 chunk.prompt_tokens,
                                 chunk.completion_tokens,
                             );
-                            let alive = tx.send(Ok(Frame::data(Bytes::from(line)))).is_ok();
                             if chunk.finish_reason.is_some() {
                                 if include_usage && alive {
                                     let usage_line = format_native_sse_usage(

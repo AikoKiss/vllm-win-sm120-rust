@@ -3375,6 +3375,7 @@ fn qwen4_gpu_worker_loop(
     telemetry: Arc<EngineTelemetry>,
     rx: mpsc::Receiver<WorkerSubmit>,
 ) {
+    boost_gpu_worker_priority();
     let _ = model.drv.ensure_current();
     let mut free_blks: Vec<i32> = (0..model.num_kv_blocks as i32).rev().collect();
     let mut block_refs: Vec<u32> = vec![0; model.num_kv_blocks];
@@ -3967,13 +3968,18 @@ impl AikoNativeEngine {
                 weights.cfg.vision_config.as_ref(),
             );
             let has_vision = vis_meta.as_ref().is_some_and(|v| v.available);
+            let q4_max_t = std::env::var("AIKO_Q4_MAX_T")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| max_t.max(8192))
+                .clamp(256, 8192);
             let model = Qwen4Model::new(
                 drv,
                 k,
                 stream,
                 weights,
                 max_seq_len,
-                max_t.min(8192),
+                q4_max_t,
                 gpu_mem_util,
                 local_budget_bytes,
                 opts.dflash_dir.as_deref(),
@@ -3982,6 +3988,7 @@ impl AikoNativeEngine {
             let num_kv_blocks = model.num_kv_blocks;
             let total_kv_slots = model.total_kv_slots;
             let has_dflash2 = model.dflash.is_some();
+            let stream_sync_mode = model.done_waiter.mode_name();
             let sm_arch = model.drv.sm_arch();
             let supports_cluster_launch = model.drv.supports_cluster_launch();
             let model_name = model_dir
@@ -4013,7 +4020,7 @@ impl AikoNativeEngine {
                 disable_mtp: opts.disable_mtp,
                 has_vision,
                 vision_cfg: None,
-                stream_sync_mode: "sync_stream",
+                stream_sync_mode,
                 sm_arch,
                 supports_cluster_launch,
                 telemetry,
@@ -4160,8 +4167,11 @@ impl AikoNativeEngine {
         top_logprobs_k: usize,
         cb: StreamCallback,
     ) -> Result<(), String> {
-        let precomputed_hashes =
-            crate::prefix_cache::precompute_block_hashes(&prompt_tokens, mm_salt);
+        let precomputed_hashes = if self.arch == NativeModelArch::Qwen4Moe {
+            Vec::new()
+        } else {
+            crate::prefix_cache::precompute_block_hashes(&prompt_tokens, mm_salt)
+        };
         self.send_submit(WorkerSubmit {
             prompt_tokens,
             precomputed_hashes,
@@ -4242,8 +4252,11 @@ impl AikoNativeEngine {
         } else {
             (None, None)
         };
-        let precomputed_hashes =
-            crate::prefix_cache::precompute_block_hashes(&prompt_tokens, mm_salt);
+        let precomputed_hashes = if self.arch == NativeModelArch::Qwen4Moe {
+            Vec::new()
+        } else {
+            crate::prefix_cache::precompute_block_hashes(&prompt_tokens, mm_salt)
+        };
         self.send_submit(WorkerSubmit {
             prompt_tokens,
             precomputed_hashes,

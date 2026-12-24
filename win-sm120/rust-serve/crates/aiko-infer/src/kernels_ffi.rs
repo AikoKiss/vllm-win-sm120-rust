@@ -1851,6 +1851,16 @@ pub struct AikoKernels {
             i32, i32, i32, i32, i32, i32, f32, u64,
         ) -> i32,
     >,
+    pub q4_mhc_up_pre_gated_mma_bf16:
+        Option<unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32>,
+    pub q4_mhc_post_inject_rms_norm_bf16: Option<
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, i32, i32, i32, f32, u64) -> i32,
+    >,
+    pub q4_add_shared_mhc_inject_rms_norm_bf16: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, f32, u64,
+        ) -> i32,
+    >,
 }
 
 unsafe impl Send for AikoKernels {}
@@ -2303,6 +2313,18 @@ impl AikoKernels {
                     .map(|s| *s),
                 q4_qsa_attn_flash_gated_wmma_bf16: lib
                     .get(b"aiko_q4_qsa_attn_flash_gated_wmma_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_mhc_up_pre_gated_mma_bf16: lib
+                    .get(b"aiko_q4_mhc_up_pre_gated_mma_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_mhc_post_inject_rms_norm_bf16: lib
+                    .get(b"aiko_q4_mhc_post_inject_rms_norm_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_add_shared_mhc_inject_rms_norm_bf16: lib
+                    .get(b"aiko_q4_add_shared_mhc_inject_rms_norm_bf16\0")
                     .ok()
                     .map(|s| *s),
                 _lib: lib,

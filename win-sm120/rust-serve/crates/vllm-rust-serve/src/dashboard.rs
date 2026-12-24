@@ -84,6 +84,16 @@ pub struct LiveReqState {
     pub error: Option<String>,
 }
 
+/// Lock-free per-request atomic token counters so hot SSE streaming avoids locking `dash.inner`
+/// on every generated token across concurrent streams once the 400-byte preview is populated.
+pub struct ReqTokenTracker {
+    pub prompt_tokens: AtomicU64,
+    pub output_tokens: AtomicU64,
+    pub has_first_tok: AtomicBool,
+    pub preview_full: AtomicBool,
+    pub reasoning_full: AtomicBool,
+}
+
 pub struct ActiveReqHandle {
     pub id: String,
     pub started: Instant,
@@ -91,11 +101,10 @@ pub struct ActiveReqHandle {
     pub path: String,
     pub model: String,
     pub stream: bool,
-    pub prompt_tokens_est: u64,
-    pub output_tokens_est: u64,
     pub cached_tokens: u64,
     pub preview: String,
     pub reasoning_preview: String,
+    pub tracker: Arc<ReqTokenTracker>,
 }
 
 struct SsdReportCache {
@@ -294,6 +303,13 @@ impl AikoDashboard {
         let id = format!("req-{}", self.next_req_id.fetch_add(1, Ordering::Relaxed));
         let model_name = model.unwrap_or(&self.model_name).to_string();
         let prompt_est = (raw_bytes_len / 4).max(1) as u64;
+        let tracker = Arc::new(ReqTokenTracker {
+            prompt_tokens: AtomicU64::new(prompt_est),
+            output_tokens: AtomicU64::new(0),
+            has_first_tok: AtomicBool::new(false),
+            preview_full: AtomicBool::new(false),
+            reasoning_full: AtomicBool::new(false),
+        });
         if let Ok(mut g) = self.inner.lock() {
             g.live_reqs.insert(
                 id.clone(),
@@ -304,15 +320,21 @@ impl AikoDashboard {
                     path: path.to_string(),
                     model: model_name,
                     stream,
-                    prompt_tokens_est: prompt_est,
-                    output_tokens_est: 0,
                     cached_tokens: 0,
                     preview: String::new(),
                     reasoning_preview: String::new(),
+                    tracker,
                 },
             );
         }
         id
+    }
+
+    pub fn get_req_tracker(&self, req_id: &str) -> Option<Arc<ReqTokenTracker>> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.live_reqs.get(req_id).map(|r| Arc::clone(&r.tracker)))
     }
 
     pub fn begin_request(&self, path: &str, req_json: &Value) -> String {
@@ -333,6 +355,36 @@ impl AikoDashboard {
         self.begin_request_meta(path, model, stream, approx)
     }
 
+    /// Lock-free atomic fast path for native Rust streaming tokens.
+    #[inline]
+    pub fn record_native_token_fast(
+        &self,
+        req_id: &str,
+        tracker: Option<&ReqTokenTracker>,
+        content: &str,
+        reasoning: &str,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+    ) {
+        if let Some(tr) = tracker {
+            tr.prompt_tokens
+                .store(prompt_tokens as u64, Ordering::Relaxed);
+            tr.output_tokens
+                .store(completion_tokens as u64, Ordering::Relaxed);
+            let has_text = !content.is_empty() || !reasoning.is_empty();
+            if !has_text {
+                return;
+            }
+            let need_lock = !tr.has_first_tok.load(Ordering::Relaxed)
+                || (!content.is_empty() && !tr.preview_full.load(Ordering::Relaxed))
+                || (!reasoning.is_empty() && !tr.reasoning_full.load(Ordering::Relaxed));
+            if !need_lock {
+                return;
+            }
+        }
+        self.record_native_token(req_id, content, reasoning, prompt_tokens, completion_tokens);
+    }
+
     /// Zero-parse fast path for native Rust streaming tokens (avoids re-parsing serialized SSE JSON).
     pub fn record_native_token(
         &self,
@@ -351,16 +403,27 @@ impl AikoDashboard {
         if !content.is_empty() || !reasoning.is_empty() {
             if r.first_token_at.is_none() {
                 r.first_token_at = Some(Instant::now());
+                r.tracker.has_first_tok.store(true, Ordering::Relaxed);
             }
             if !content.is_empty() && r.preview.len() < 400 {
                 r.preview.push_str(content);
+                if r.preview.len() >= 400 {
+                    r.tracker.preview_full.store(true, Ordering::Relaxed);
+                }
             }
             if !reasoning.is_empty() && r.reasoning_preview.len() < 400 {
                 r.reasoning_preview.push_str(reasoning);
+                if r.reasoning_preview.len() >= 400 {
+                    r.tracker.reasoning_full.store(true, Ordering::Relaxed);
+                }
             }
         }
-        r.prompt_tokens_est = prompt_tokens as u64;
-        r.output_tokens_est = completion_tokens as u64;
+        r.tracker
+            .prompt_tokens
+            .store(prompt_tokens as u64, Ordering::Relaxed);
+        r.tracker
+            .output_tokens
+            .store(completion_tokens as u64, Ordering::Relaxed);
     }
 
     pub fn finish_request(&self, req_id: &str, status: u16, error: Option<String>) {
@@ -370,6 +433,8 @@ impl AikoDashboard {
         let Some(r) = g.live_reqs.remove(req_id) else {
             return;
         };
+        let prompt_toks = r.tracker.prompt_tokens.load(Ordering::Relaxed);
+        let output_toks = r.tracker.output_tokens.load(Ordering::Relaxed);
         let elapsed_ms = r.started.elapsed().as_secs_f64() * 1000.0;
         let ttft_ms = r
             .first_token_at
@@ -377,7 +442,7 @@ impl AikoDashboard {
         let decode_ms = ttft_ms
             .map(|t| (elapsed_ms - t).max(1.0))
             .unwrap_or(elapsed_ms.max(1.0));
-        let decode_toks = r.output_tokens_est.saturating_sub(1);
+        let decode_toks = output_toks.saturating_sub(1);
         let tok_s = if decode_toks > 0 && ttft_ms.is_some() {
             (decode_toks as f64) * 1000.0 / decode_ms
         } else {
@@ -385,12 +450,12 @@ impl AikoDashboard {
         };
         let prefill_s = ttft_ms
             .filter(|&t| t > 0.1)
-            .map(|t| (r.prompt_tokens_est.saturating_sub(r.cached_tokens) as f64) * 1000.0 / t);
+            .map(|t| (prompt_toks.saturating_sub(r.cached_tokens) as f64) * 1000.0 / t);
 
         g.totals.requests += 1;
-        g.totals.prompt += r.prompt_tokens_est;
+        g.totals.prompt += prompt_toks;
         g.totals.reused += r.cached_tokens;
-        g.totals.written += r.output_tokens_est;
+        g.totals.written += output_toks;
         if let Some(t) = ttft_ms {
             g.totals.prompt_ms += t;
         }
@@ -421,8 +486,8 @@ impl AikoDashboard {
             method: "POST".into(),
             started_at: started_unix,
             ttft_ms: ttft_ms.map(|t| (t * 10.0).round() / 10.0),
-            output_tokens_est: r.output_tokens_est,
-            prompt_tokens_est: r.prompt_tokens_est,
+            output_tokens_est: output_toks,
+            prompt_tokens_est: prompt_toks,
             cached_tokens: r.cached_tokens,
             model: r.model.clone(),
             stream: r.stream,
@@ -447,12 +512,12 @@ impl AikoDashboard {
             "model": r.model,
             "slot": 0,
             "path": r.path,
-            "prompt_tokens": r.prompt_tokens_est,
+            "prompt_tokens": prompt_toks,
             "cached_tokens": r.cached_tokens,
             "prefill_tok_s": prefill_r,
             "ttft_s": ttft_s,
             "ttft_ms": ttft_ms.map(|t| (t * 10.0).round() / 10.0),
-            "output_tokens": r.output_tokens_est,
+            "output_tokens": output_toks,
             "decode_tok_s": tok_s_r,
             "duration_s": dur_s,
             "finish": finish_reason,
@@ -468,14 +533,14 @@ impl AikoDashboard {
         let mut pre_s = 0.0;
         for r in g.live_reqs.values() {
             if let Some(ft) = r.first_token_at {
-                let dec_toks = r.output_tokens_est.saturating_sub(1);
+                let dec_toks = r.tracker.output_tokens.load(Ordering::Relaxed).saturating_sub(1);
                 if dec_toks > 0 {
                     let d = ft.elapsed().as_secs_f64().max(0.05);
                     tok_s += (dec_toks as f64) / d;
                 }
             } else {
                 let e = r.started.elapsed().as_secs_f64().max(0.05);
-                pre_s += (r.prompt_tokens_est as f64) / e;
+                pre_s += (r.tracker.prompt_tokens.load(Ordering::Relaxed) as f64) / e;
             }
         }
         (tok_s, pre_s)
@@ -526,8 +591,8 @@ impl AikoDashboard {
                 g.best_prefill_tok_s,
                 g.bench_metrics.dynamic_mtp_k.map(|k| k.round() as i64),
                 state_str,
-                last_r.map(|r| r.prompt_tokens_est),
-                last_r.map(|r| r.output_tokens_est),
+                last_r.map(|r| r.tracker.prompt_tokens.load(Ordering::Relaxed)),
+                last_r.map(|r| r.tracker.output_tokens.load(Ordering::Relaxed)),
                 last_r.map(|r| (r.started.elapsed().as_secs_f64() * 10.0).round() / 10.0),
             )
         };

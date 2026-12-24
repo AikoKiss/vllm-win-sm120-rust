@@ -7815,36 +7815,20 @@ impl NemoChonkModel {
         // 1. Upload linear/paged block table & DFlash-2 query metadata.
         let bt_refs: [&[i32]; 1] = [block_table];
         self.upload_block_tables(&bt_refs)?;
-        let mask_id = df.mask_token_id() as i32;
-        let mut q_ids = Vec::with_capacity(blk);
         let mut q_pos = Vec::with_capacity(blk);
-        let mut q_slots = Vec::with_capacity(blk);
-        let mut q_tok_seq = Vec::with_capacity(blk);
-        let mut sample_pos = Vec::with_capacity(k_steps);
+        let q_tok_seq = vec![0i32; blk];
         for i in 0..blk {
-            let p = (target_pos + i) as i32;
-            q_ids.push(if i == 0 { anchor_tok as i32 } else { mask_id });
-            q_pos.push(p);
-            q_slots.push(p); // linear BS=1: slot == pos inside DFlash-2 KV cache
-            q_tok_seq.push(0i32);
-            if i >= 1 {
-                sample_pos.push(p);
-            }
+            q_pos.push((target_pos + i) as i32);
         }
-        let ctx_lens = [target_pos as i32];
-        let anchors = [anchor_tok as i32];
-        let temps = [if temp <= 0.0 { 0.0_f32 } else { temp }];
-        let seeds = [seed];
         let draft_res = (|| -> Result<(), String> {
-            self.drv.htod(df.q_ids_dev.ptr, as_bytes(&q_ids), self.stream)?;
-            self.drv.htod(df.q_pos_dev.ptr, as_bytes(&q_pos), self.stream)?;
-            self.drv.htod(df.q_slots_dev.ptr, as_bytes(&q_slots), self.stream)?;
-            self.drv.htod(df.q_tok_seq_dev.ptr, as_bytes(&q_tok_seq), self.stream)?;
-            self.drv.htod(df.ctx_lens_dev.ptr, as_bytes(&ctx_lens), self.stream)?;
-            self.drv.htod(df.anchors_dev.ptr, as_bytes(&anchors), self.stream)?;
-            self.drv.htod(df.sample_pos_dev.ptr, as_bytes(&sample_pos), self.stream)?;
-            self.drv.htod(df.temps_dev.ptr, as_bytes(&temps), self.stream)?;
-            self.drv.htod(df.seeds_dev.ptr, as_bytes(&seeds), self.stream)?;
+            df.upload_draft_meta_bs1_pinned(
+                &self.drv,
+                anchor_tok,
+                target_pos,
+                temp,
+                seed,
+                self.stream,
+            )?;
             df.draft_block_bs1_graphed(
                 &self.drv,
                 &self.k,
@@ -7983,7 +7967,6 @@ impl NemoChonkModel {
                 let g = self.drv.end_capture_instantiate(self.stream)?;
                 cap_body?;
                 cap_lm?;
-                g.launch(self.stream)?;
                 self.dflash_verify_graphs.insert(ctx_bucket, g);
                 eprintln!(
                     "[aiko-infer][DFlash-2] Captured target verify CUDA graph (M={m}, ctx_bucket={ctx_bucket}, graph_seq_kv={graph_seq_kv})"
@@ -8012,8 +7995,8 @@ impl NemoChonkModel {
         }
 
         // 4. Exact lossless DFlash-2 block rejection sampling over target logits [M, V].
-        let df_ref = self.dflash.as_ref().unwrap();
-        let n_acc = df_ref.verify_block_sample_f32_sync(
+        let df_mut = self.dflash.as_mut().unwrap();
+        let n_acc = df_mut.verify_block_sample_f32_sync(
             &self.drv,
             &self.k,
             self.sc.lm_logits_f32.ptr,
@@ -8028,7 +8011,7 @@ impl NemoChonkModel {
 
         // 5. Commit valid accepted+bonus context taps `0..=n_acc` into DFlash-2 KV caches
         //    (overwriting the draft mask K/V slots at positions `target_pos..=target_pos+n_acc`).
-        df_ref.ingest_context(
+        df_mut.ingest_context(
             &self.k,
             self.sc.lt_ws.ptr,
             self.sc.lt_ws.bytes as u64,
