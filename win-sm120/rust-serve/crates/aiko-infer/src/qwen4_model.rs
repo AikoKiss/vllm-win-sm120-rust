@@ -644,6 +644,9 @@ pub struct Qwen4Model {
     pin_filter: PinnedBuf,
     pin_topk: PinnedBuf,
     gdn_repeat_interleave: i32,
+    cur_prefill_min_pos: i32,
+    cur_prefill_max_pos: i32,
+    last_chunk_m: usize,
     prof: Option<Q4Prof>,
 }
 
@@ -988,7 +991,7 @@ impl Qwen4Model {
             None
         };
 
-        Ok(Self {
+        let mut model = Self {
             drv,
             k,
             q4k,
@@ -1108,8 +1111,61 @@ impl Qwen4Model {
             pin_filter,
             pin_topk,
             gdn_repeat_interleave,
+            cur_prefill_min_pos: 0,
+            cur_prefill_max_pos: 0,
+            last_chunk_m: 1,
             prof,
-        })
+        };
+        model.warmup_startup_kernels();
+        Ok(model)
+    }
+
+    /// Pre-warm CUTLASS NVFP4 group GEMM, cuBLASLt M-bucket heuristics, and BS=1 decode CUDA graphs
+    /// on `dummy_state_slot` at engine load so the very first `/v1` request has zero cold-JIT stall.
+    fn warmup_startup_kernels(&mut self) {
+        if self.num_kv_blocks < 4 || self.max_t < 256 {
+            return;
+        }
+        let saved_prof = self.prof.take();
+        let ds = self.dummy_state_slot;
+        let bt = [0i32; 64];
+        for &wm in &[16usize, 32, 64, 128, 256, 512, 1024, 2048] {
+            if wm > self.max_t {
+                continue;
+            }
+            let toks = vec![1u32; wm];
+            let pos: Vec<i32> = (0..wm as i32).collect();
+            let slots: Vec<i32> = (0..wm as i32).map(|p| p & 63).collect();
+            let _ = self.forward_chunk_ex(
+                &toks,
+                &pos,
+                &slots,
+                &bt,
+                [-1, -1],
+                ds,
+                &[ds],
+                false,
+                false,
+                false,
+                false,
+                true,
+                None,
+            );
+        }
+        // Pre-capture M=1 BS=1 decode CUDA graphs (both screened body-only and full LM head).
+        let _ = self.forward_chunk_ex(&[1], &[1], &[1], &bt, [-1, 1], ds, &[ds], true, false, false, false, true, None);
+        let _ = self.forward_chunk_ex(&[1], &[1], &[1], &bt, [-1, 1], ds, &[ds], true, false, false, false, false, None);
+        let h_d = self.w.cfg.text_config.hidden_size * self.w.cfg.text_config.hc_count;
+        let hist_bytes = 9 * h_d * 4;
+        let _ = self.drv.memset_zero(
+            self.ple_history.ptr + (ds as u64) * (hist_bytes as u64),
+            hist_bytes,
+            self.stream,
+        );
+        self.bt_valid_len = [0; Q4_MAX_BATCH_SEQS];
+        self.last_chunk_m = 1;
+        let _ = self.drv.sync_stream(self.stream);
+        self.prof = saved_prof;
     }
 
     #[inline]
@@ -1263,7 +1319,11 @@ impl Qwen4Model {
                 });
             }
         }
-        if self.use_mhc_di_mma && (2..=16).contains(&m) && (h_d & 2047) == 0 {
+        if self.use_mhc_di_mma
+            && (2..=128).contains(&m)
+            && (h_d & 2047) == 0
+            && (8 * (m as usize) * 288 * 4) <= self.hc_fused.bytes
+        {
             if let Some(di_mma) = self.q4k.mhc_down_inject_silu_mma {
                 self.k.check("q4_mhc_di_mma", unsafe {
                     di_mma(
@@ -1327,7 +1387,7 @@ impl Qwen4Model {
                 )
             })?;
         }
-        if (self.use_mhc_up_mma || (self.use_mhc_up_mma_small && m <= 16))
+        if (self.use_mhc_up_mma || (self.use_mhc_up_mma_small && m <= 128))
             && hc == 4
             && hc_lr == 256
             && (h & 63) == 0
@@ -1423,7 +1483,11 @@ impl Qwen4Model {
                 });
             }
         }
-        if self.use_mhc_di_mma && (2..=16).contains(&m) && (h_d & 2047) == 0 {
+        if self.use_mhc_di_mma
+            && (2..=128).contains(&m)
+            && (h_d & 2047) == 0
+            && (8 * (m as usize) * 288 * 4) <= self.hc_fused.bytes
+        {
             if let Some(di_mma) = self.q4k.mhc_down_inject_silu_mma {
                 self.k.check("q4_mhc_di_mma_f", unsafe {
                     di_mma(
@@ -1471,7 +1535,7 @@ impl Qwen4Model {
                 (self.q4k.mhc_down_silu)(self.hc_lo.ptr, (m as i64) * (hc_lr as i64), hc, self.stream)
             })?;
         }
-        if (self.use_mhc_up_mma || (self.use_mhc_up_mma_small && m <= 16))
+        if (self.use_mhc_up_mma || (self.use_mhc_up_mma_small && m <= 128))
             && hc == 4
             && hc_lr == 256
             && (h & 63) == 0
@@ -1912,9 +1976,36 @@ impl Qwen4Model {
                             )
                         })?;
                         if use_sparse_qsa {
-                            let mut row_off = 0usize;
+                            let (mut row_off, eff_groups_cap, tile_cap) =
+                                if m_usize > 16 && self.cur_prefill_max_pos > 0 {
+                                    let need_groups =
+                                        (((self.cur_prefill_max_pos as usize) + 1) >> 2)
+                                            .div_ceil(32)
+                                            * 32;
+                                    let gcap = need_groups
+                                        .clamp(Q4_IDX_BUDGET_GROUPS + 32, Q4_IDX_MAX_GROUPS_CAP);
+                                    let scores_floats =
+                                        Q4_IDX_SCORES_ROWS * Q4_IDX_MAX_GROUPS_CAP;
+                                    let tcap =
+                                        ((scores_floats / gcap) & !15).max(Q4_IDX_SCORES_ROWS);
+                                    let skip_dense = if varlen_prefill_b.is_none()
+                                        && self.cur_prefill_min_pos >= 0
+                                    {
+                                        let min_sparse_pos =
+                                            (Q4_IDX_BUDGET_GROUPS * 4 + 3) as i32;
+                                        (((min_sparse_pos - self.cur_prefill_min_pos).max(0)
+                                            as usize)
+                                            & !15)
+                                            .min(m_usize)
+                                    } else {
+                                        0usize
+                                    };
+                                    (skip_dense, gcap, tcap)
+                                } else {
+                                    (0usize, Q4_IDX_MAX_GROUPS_CAP, Q4_IDX_SCORES_ROWS)
+                                };
                             while row_off < m_usize {
-                                let tile = (m_usize - row_off).min(Q4_IDX_SCORES_ROWS);
+                                let tile = (m_usize - row_off).min(tile_cap);
                                 self.k.check("q4_qsa_idx_select", unsafe {
                                     (self.q4k.qsa_idx_select_topk)(
                                         self.qsa_sel_groups.ptr
@@ -1928,7 +2019,7 @@ impl Qwen4Model {
                                         tok_seq_ptr + (row_off * 4) as u64,
                                         self.bt_dev.ptr,
                                         Q4_MAX_BLOCKS_PER_SEQ as i32,
-                                        Q4_IDX_MAX_GROUPS_CAP as i32,
+                                        eff_groups_cap as i32,
                                         tile as i32,
                                         idx_qk_dim,
                                         Q4_IDX_N_Q_HEADS as i32,
@@ -2484,6 +2575,7 @@ impl Qwen4Model {
         if m == 0 || m > self.max_t {
             return Err(format!("Qwen4 invalid chunk len {m} (max_t={})", self.max_t));
         }
+        self.last_chunk_m = m;
         let max_pos = positions.iter().copied().max().unwrap_or(0);
         let use_sparse = max_pos >= (Q4_IDX_BUDGET_GROUPS as i32) * 4;
         let ple_slot = if has_init && prev_slot >= 0 { prev_slot } else { dst_slots[0] };
@@ -2590,7 +2682,12 @@ impl Qwen4Model {
         if let Some(ref prof) = self.prof {
             prof.reset();
         }
-        self.enqueue_body(
+        if m > 16 {
+            let asc = positions.windows(2).all(|w| w[0] < w[1]);
+            self.cur_prefill_min_pos = if asc { positions[0] } else { -1 };
+            self.cur_prefill_max_pos = max_pos;
+        }
+        let body_res = self.enqueue_body(
             1,
             m as i32,
             has_init,
@@ -2602,7 +2699,10 @@ impl Qwen4Model {
             None,
             skip_lm_head,
             inline_snap,
-        )?;
+        );
+        self.cur_prefill_min_pos = 0;
+        self.cur_prefill_max_pos = 0;
+        body_res?;
         if let Some(ref prof) = self.prof {
             let _ = self.drv.sync_stream(self.stream);
             prof.flush(&self.drv, &format!("chunk(M={m},pos0={},sp={use_sparse})", positions[0]));
@@ -2828,9 +2928,55 @@ impl Qwen4Model {
         Ok(out)
     }
 
+    #[inline]
+    pub fn can_screen_solo(&self, temp: f32, min_p: f32, top_k: usize, top_p: f32) -> bool {
+        self.screened_lm.is_some()
+            && (temp <= 0.0
+                || (top_k > 0 && top_k <= 32)
+                || (top_k == 0 && (top_p <= 0.0 || top_p >= 1.0) && min_p > 0.0))
+    }
+
+    /// Sample token 0 after `forward_prefill_paged_prefix_screened(..., skip_final_lm_head)`:
+    /// uses the 100% lossless INT6-g64 screened LM head on `self.mixed[last_chunk_m - 1]` when
+    /// `used_screened` is true, falling back to `sample_last_full` otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_last_post_prefill(
+        &mut self,
+        used_screened: bool,
+        temp: f32,
+        min_p: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        pos: i64,
+    ) -> Result<u32, String> {
+        if used_screened {
+            let h = self.w.cfg.text_config.hidden_size;
+            let row = self.last_chunk_m.saturating_sub(1);
+            let hidden_ptr = self.mixed.ptr + (row * h * 2) as u64;
+            self.sample_solo_screened_at(hidden_ptr, temp, min_p, top_k, top_p, seed, pos)
+        } else {
+            self.sample_last_full(temp, min_p, top_k, top_p, seed, pos)
+        }
+    }
+
     /// 100% lossless INT6-g64 screened LM head sampling for solo M=1 decode (`self.mixed[0, H]`).
     fn sample_solo_screened(
         &mut self,
+        temp: f32,
+        min_p: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        pos: i64,
+    ) -> Result<u32, String> {
+        self.sample_solo_screened_at(self.mixed.ptr, temp, min_p, top_k, top_p, seed, pos)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_solo_screened_at(
+        &mut self,
+        hidden_ptr: u64,
         temp: f32,
         min_p: f32,
         top_k: usize,
@@ -2855,7 +3001,7 @@ impl Qwen4Model {
                 scr_topk(
                     self.sample_topk_dev.ptr,
                     vals_dev,
-                    self.mixed.ptr,
+                    hidden_ptr,
                     self.w.lm_head.ptr,
                     scr.w_q6_lo,
                     scr.w_q6_hi,
@@ -2905,7 +3051,7 @@ impl Qwen4Model {
         self.k.check("q4_solo_scr_minp", unsafe {
             scr_minp(
                 self.filter_out_dev.ptr,
-                self.mixed.ptr,
+                hidden_ptr,
                 self.w.lm_head.ptr,
                 scr.w_q6_lo,
                 scr.w_q6_hi,
@@ -2958,7 +3104,7 @@ impl Qwen4Model {
         self.q4_linear(
             "q4_lm_head_solo_fallback",
             self.logits_f32.ptr,
-            self.mixed.ptr,
+            hidden_ptr,
             self.w.lm_head.ptr,
             self.c12.lm_head.as_ref(),
             1,
@@ -3094,6 +3240,34 @@ impl Qwen4Model {
         capture_dflash_taps: bool,
         defer_last_df_ingest: bool,
     ) -> Result<usize, String> {
+        self.forward_prefill_paged_prefix_screened(
+            tokens,
+            block_table,
+            state_slot,
+            start_pos,
+            save_boundary,
+            snap_slot,
+            capture_dflash_taps,
+            defer_last_df_ingest,
+            false,
+        )
+    }
+
+    /// Chunked prefill supporting `skip_final_lm_head` so token-0 sampling uses the 100% lossless
+    /// screened INT6 LM head directly on `self.mixed[last_chunk_m - 1]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill_paged_prefix_screened(
+        &mut self,
+        tokens: &[u32],
+        block_table: &[i32],
+        state_slot: i32,
+        start_pos: usize,
+        save_boundary: Option<usize>,
+        snap_slot: Option<i32>,
+        capture_dflash_taps: bool,
+        defer_last_df_ingest: bool,
+        skip_final_lm_head: bool,
+    ) -> Result<usize, String> {
         let m = tokens.len();
         if m == 0 || m > self.max_seq_len {
             return Err(format!("Qwen4 prefill len {m} out of range (max={})", self.max_seq_len));
@@ -3175,7 +3349,7 @@ impl Qwen4Model {
                 false,
                 false,
                 capture_dflash_taps,
-                false,
+                !is_last || skip_final_lm_head,
                 inline_snap,
             )?;
             if inline_snap.is_some() {
@@ -3373,7 +3547,9 @@ impl Qwen4Model {
         if let Some(ref prof) = self.prof {
             prof.reset();
         }
-        self.enqueue_body(
+        self.cur_prefill_min_pos = -1;
+        self.cur_prefill_max_pos = max_pos;
+        let body_res = self.enqueue_body(
             1,
             total_t as i32,
             false,
@@ -3385,7 +3561,10 @@ impl Qwen4Model {
             Some(b_cnt as i32),
             false,
             None,
-        )?;
+        );
+        self.cur_prefill_min_pos = 0;
+        self.cur_prefill_max_pos = 0;
+        body_res?;
 
         let vocab = self.w.cfg.text_config.vocab_size;
         let max_k = reqs

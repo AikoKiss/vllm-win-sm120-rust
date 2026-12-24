@@ -155,9 +155,13 @@ impl NativeTokenizer {
                 include_model_settings,
             ),
             Self::Qwen4(t) => {
-                let enable_thinking = match reasoning_effort {
-                    Some("off") | Some("none") => Some(false),
-                    _ => Some(true),
+                let enable_thinking = if !include_model_settings {
+                    Some(false)
+                } else {
+                    match reasoning_effort {
+                        Some("off") | Some("none") => Some(false),
+                        _ => Some(true),
+                    }
                 };
                 t.format_chat_messages_with_tools(
                     messages,
@@ -172,9 +176,14 @@ impl NativeTokenizer {
 
     #[inline]
     pub fn new_output_parser(&self) -> NativeOutputParser {
+        self.new_output_parser_with_thinking(true)
+    }
+
+    #[inline]
+    pub fn new_output_parser_with_thinking(&self, thinking_enabled: bool) -> NativeOutputParser {
         match self {
             Self::Tekken(_) => NativeOutputParser::Mistral(MistralOutputParser::new()),
-            Self::Qwen4(_) => NativeOutputParser::Qwen4(Qwen4OutputParser::new(true)),
+            Self::Qwen4(_) => NativeOutputParser::Qwen4(Qwen4OutputParser::new(thinking_enabled)),
         }
     }
 

@@ -1995,8 +1995,13 @@ vllm:dynamic_mtp_k {}\n",
                 let rid_cb = rid_c.clone();
                 let dash_cb = Arc::clone(&dash_c);
                 let req_tracker = dash_cb.get_req_tracker(&rid_cb);
+                let thinking_on = enable_thinking.unwrap_or(
+                    !matches!(reasoning_effort.as_deref(), Some("none") | Some("off")),
+                );
                 let cb: aiko_infer::engine::StreamCallback = if is_chat {
-                    let parser = Arc::new(std::sync::Mutex::new(eng_c.tokenizer.new_output_parser()));
+                    let parser = Arc::new(std::sync::Mutex::new(
+                        eng_c.tokenizer.new_output_parser_with_thinking(thinking_on),
+                    ));
                     let guard = NativeStreamGuard {
                         tx: tx.clone(),
                         dash: Arc::clone(&dash_cb),
@@ -2012,9 +2017,6 @@ vllm:dynamic_mtp_k {}\n",
                     let tok_cb = Arc::clone(&eng_c.tokenizer);
                     Arc::new(move |item| match item {
                         Ok(chunk) => {
-                            if !ttft_cb.swap(true, Ordering::AcqRel) {
-                                metrics_cb.record_ttft(req_t0.elapsed().as_secs_f64() * 1000.0);
-                            }
                             let mut alive = true;
                             let mut has_tools = false;
                             let mut has_incomplete_tools = false;
@@ -2028,6 +2030,11 @@ vllm:dynamic_mtp_k {}\n",
                                 }
                                 has_tools = p.has_tool_calls();
                                 has_incomplete_tools = p.has_incomplete_tool_args();
+                            }
+                            if (!events.is_empty() || chunk.finish_reason.is_some())
+                                && !ttft_cb.swap(true, Ordering::AcqRel)
+                            {
+                                metrics_cb.record_ttft(req_t0.elapsed().as_secs_f64() * 1000.0);
                             }
                             let mut emitted_dash = false;
                             for ev in events {
@@ -2238,8 +2245,11 @@ vllm:dynamic_mtp_k {}\n",
                 let ttft_ns = Arc::clone(&ttft_recorded);
                 let rid_ns = rid.clone();
                 let pt_for_resp = prompt_tokens.clone();
+                let thinking_on = enable_thinking.unwrap_or(
+                    !matches!(reasoning_effort.as_deref(), Some("none") | Some("off")),
+                );
                 let out = tokio::task::spawn_blocking(move || {
-                    let mut parser = eng_c.tokenizer.new_output_parser();
+                    let mut parser = eng_c.tokenizer.new_output_parser_with_thinking(thinking_on);
                     let mut reasoning = String::new();
                     let mut content = String::new();
                     let mut tool_calls: Vec<ChatToolCall> = Vec::new();
@@ -2621,7 +2631,7 @@ fn print_help() {
            --host ADDR               Bind host (default: 0.0.0.0)\n  \
            --port PORT               Listen port (default: 8105)\n  \
            --gpu INDEX               GPU index for inference/WDDM/NVML (default: 0)\n  \
-           --model-name NAME         Served model name (default: checkpoint name)\n  \
+           --model-name NAME         Served model name (alias: --served-model-name)\n  \
            --max-context N           Context length shown in dashboard (default: max_seq_len)\n  \
            --max-model-len N         Max context tokens (default: 1048576)\n  \
            --gpu-memory-utilization F VRAM fraction for KV auto-sizing (default: 0.97)\n  \
@@ -2691,7 +2701,7 @@ fn parse_args() -> CliConfig {
                     cfg.gpu_index = v.parse().expect("invalid --gpu");
                 }
             }
-            "--model-name" => {
+            "--model-name" | "--served-model-name" => {
                 if let Some(v) = args.next() {
                     cfg.model_name = v;
                     cfg.model_name_explicit = true;

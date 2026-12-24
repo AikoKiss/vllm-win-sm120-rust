@@ -1141,24 +1141,139 @@ fn run_solo_bs1_or_promote(
         }
         return Ok(None);
     }
+    let mut target_pos = prompt_len;
+    let mtp_start_pos = if cached_mtp_ok && hit_tokens > 0 && (prompt_len - hit_tokens) < model.sc.max_t {
+        hit_tokens - 1
+    } else {
+        prompt_len.saturating_sub(model.sc.max_t).max(hit_tokens)
+    };
     let raw_piece = dec.push_token(tok, last_tok, true);
-    let (piece, matched_stop0) = stop_filter.push(&raw_piece);
-    let send_err_or_stop = sub
-        .chunk_tx
-        .send(Ok(GenerationChunk {
-            text: piece,
-            token_id: Some(last_tok),
-            finish_reason: matched_stop0.as_ref().map(|_| "stop".into()),
-            stop_reason: matched_stop0.clone(),
-            prompt_tokens: prompt_len,
-            completion_tokens: generated,
-            cached_tokens: hit_tokens,
-            top_logprobs: Vec::new(),
-        }))
-        .is_err()
-        || matched_stop0.is_some();
+    let fast_think_on = std::env::var("AIKO_FAST_THINK_TTFT")
+        .ok()
+        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
+    let mut fast_think_tok0: Option<u32> = None;
+    let (piece, matched_stop0, send_err_or_stop) = if fast_think_on
+        && raw_piece.is_empty()
+        && generated < params.max_tokens
+        && !params.has_penalties()
+        && prompt_len < model.kv.max_seq_len
+        && (prompt_len - mtp_start_pos) < model.sc.max_t
+    {
+        // Silent Token-0 TTFT Fast-Path (100% lossless):
+        // When token 0 is `[THINK]` (0 visible text), run one CUDA-graphed M=1 body step + INT6
+        // screened LM head to put the first real visible token on the `/v1` wire BEFORE GDP snapshot DMA + MTP prefill!
+        let _ = model.wait_aux_copy();
+        match model.forward_decode_1_screened(last_tok, prompt_len, inv_temp, min_p_cutoff) {
+            Ok(filt1) => {
+                let tok1 = if let Some(ref f1) = filt1 {
+                    sample_from_filtered(f1, inv_temp, &params, &mut rng, &mut scratch)
+                } else {
+                    let buf = logits_fallback.get_or_insert_with(|| vec![0.0_f32; vocab_size]);
+                    if model.read_full_logits(buf).is_ok() {
+                        sample_logits_f32(buf, &params, &mut rng, &mut scratch, 0).token_id
+                    } else {
+                        tok.eos_id
+                    }
+                };
+                let prev_tok0 = last_tok;
+                let _ = model.save_norm_x_row_to_target_hidden(prompt_len - mtp_start_pos);
+                let pre_err = sub
+                    .chunk_tx
+                    .send(Ok(GenerationChunk {
+                        text: String::new(),
+                        token_id: Some(prev_tok0),
+                        finish_reason: None,
+                        stop_reason: None,
+                        prompt_tokens: prompt_len,
+                        completion_tokens: generated,
+                        cached_tokens: hit_tokens,
+                        top_logprobs: Vec::new(),
+                    }))
+                    .is_err();
+                last_tok = tok1;
+                target_pos = prompt_len + 1;
+                generated += 1;
+                fast_think_tok0 = Some(prev_tok0);
+                if last_tok == tok.eos_id {
+                    stopped = true;
+                    let tail = dec.flush();
+                    let (out_txt, sr) = stop_filter.push(&tail);
+                    let final_txt = if sr.is_some() {
+                        out_txt
+                    } else {
+                        out_txt + &stop_filter.flush()
+                    };
+                    let err1 = sub
+                        .chunk_tx
+                        .send(Ok(GenerationChunk {
+                            text: final_txt,
+                            token_id: Some(last_tok),
+                            finish_reason: Some("stop".into()),
+                            stop_reason: sr,
+                            prompt_tokens: prompt_len,
+                            completion_tokens: generated,
+                            cached_tokens: hit_tokens,
+                            top_logprobs: Vec::new(),
+                        }))
+                        .is_err();
+                    (String::new(), None, pre_err || err1 || stopped)
+                } else {
+                    let rp1 = dec.push_token(tok, last_tok, true);
+                    let (p1, ms1) = stop_filter.push(&rp1);
+                    let err1 = sub
+                        .chunk_tx
+                        .send(Ok(GenerationChunk {
+                            text: p1,
+                            token_id: Some(last_tok),
+                            finish_reason: ms1.as_ref().map(|_| "stop".into()),
+                            stop_reason: ms1.clone(),
+                            prompt_tokens: prompt_len,
+                            completion_tokens: generated,
+                            cached_tokens: hit_tokens,
+                            top_logprobs: Vec::new(),
+                        }))
+                        .is_err();
+                    (String::new(), ms1.clone(), pre_err || err1 || ms1.is_some())
+                }
+            }
+            Err(_) => {
+                let (p0, ms0) = stop_filter.push(&raw_piece);
+                let err0 = sub
+                    .chunk_tx
+                    .send(Ok(GenerationChunk {
+                        text: p0,
+                        token_id: Some(last_tok),
+                        finish_reason: ms0.as_ref().map(|_| "stop".into()),
+                        stop_reason: ms0.clone(),
+                        prompt_tokens: prompt_len,
+                        completion_tokens: generated,
+                        cached_tokens: hit_tokens,
+                        top_logprobs: Vec::new(),
+                    }))
+                    .is_err();
+                (String::new(), ms0.clone(), err0 || ms0.is_some())
+            }
+        }
+    } else {
+        let (p0, ms0) = stop_filter.push(&raw_piece);
+        let err0 = sub
+            .chunk_tx
+            .send(Ok(GenerationChunk {
+                text: p0,
+                token_id: Some(last_tok),
+                finish_reason: ms0.as_ref().map(|_| "stop".into()),
+                stop_reason: ms0.clone(),
+                prompt_tokens: prompt_len,
+                completion_tokens: generated,
+                cached_tokens: hit_tokens,
+                top_logprobs: Vec::new(),
+            }))
+            .is_err();
+        (String::new(), ms0.clone(), err0 || ms0.is_some())
+    };
+    let _ = (&piece, &matched_stop0);
 
-    // Token 0 is already on the wire! Now finalize the staged GDP snapshot via pinned DMA
+    // First visible token is already on the wire! Now finalize the staged GDP snapshot via pinned DMA
     // and publish the prefix immediately so concurrent arrivals hit it while we decode.
     let t_after_tok0 = Instant::now();
     if let (Some(tc), Some(st_slot)) = (staged_save_tokens, stage_gdp_slot.take()) {
@@ -1195,38 +1310,43 @@ fn run_solo_bs1_or_promote(
         }
         return Ok(None);
     }
-    let mut target_pos = prompt_len;
     let mut commit_slot: i32 = 0;
-    let mtp_start_pos = if cached_mtp_ok && hit_tokens > 0 && (prompt_len - hit_tokens) < model.sc.max_t {
-        hit_tokens - 1
-    } else {
-        prompt_len.saturating_sub(model.sc.max_t).max(hit_tokens)
-    };
     let mtp_full_covered = hit_tokens == 0 || (cached_mtp_ok && mtp_start_pos <= hit_tokens);
-    let mtp_ok = model.forward_mtp_prefill_screened_at(
-        &sub.prompt_tokens,
-        mtp_start_pos,
-        last_tok,
-        if greedy { 0.0 } else { params.temperature },
-        if greedy { 0.0 } else { params.min_p },
-        req_seed as i64,
-    );
-    if let Err(e) = mtp_ok {
-        pools.commit_and_free(
-            &sub.prompt_tokens,
-            sub.mm_salt,
-            &block_table,
-            n_full_commit,
-            false,
-            pending_gdp_snap,
-            &prefix_hashes,
+    let mtp_cached_commit = if generated < params.max_tokens && !stopped {
+        let ext_toks: Option<Vec<u32>> = fast_think_tok0.map(|t0| {
+            let mut v = Vec::with_capacity(sub.prompt_tokens.len() + 1);
+            v.extend_from_slice(&sub.prompt_tokens);
+            v.push(t0);
+            v
+        });
+        let mtp_prompt = ext_toks.as_deref().unwrap_or(&sub.prompt_tokens);
+        let mtp_ok = model.forward_mtp_prefill_screened_at(
+            mtp_prompt,
+            mtp_start_pos,
+            last_tok,
+            if greedy { 0.0 } else { params.temperature },
+            if greedy { 0.0 } else { params.min_p },
+            req_seed as i64,
         );
-        for s in (0..SOLO_GDP_SLOTS as i32).rev() {
-            pools.free_gdp(s);
+        if let Err(e) = mtp_ok {
+            pools.commit_and_free(
+                &sub.prompt_tokens,
+                sub.mm_salt,
+                &block_table,
+                n_full_commit,
+                false,
+                pending_gdp_snap,
+                &prefix_hashes,
+            );
+            for s in (0..SOLO_GDP_SLOTS as i32).rev() {
+                pools.free_gdp(s);
+            }
+            return Err(e);
         }
-        return Err(e);
-    }
-    let mtp_cached_commit = mtp_full_covered && prompt_len <= model.sc.max_t + hit_tokens;
+        mtp_full_covered && mtp_prompt.len() <= model.sc.max_t + hit_tokens
+    } else {
+        false
+    };
     if prof_ttft {
         let t_after_mtp = Instant::now();
         eprintln!(
@@ -2077,7 +2197,9 @@ fn gpu_worker_loop(
                             r
                         }
                     } else {
-                        model.zero_gdp_slot(gs)
+                        // Cold paged prefill passes `has_init = 0` on chunk 0, overwriting `gs`
+                        // directly from register 0.0f without reading prior conv/SSM state.
+                        Ok(())
                     };
                     if let Err(e) = gdp_res {
                         pools.prefix_cache.unpin_hashes(&phashes);
@@ -2183,7 +2305,9 @@ fn gpu_worker_loop(
                         } else {
                             1.0 / s.params.temperature
                         },
-                        min_p_cutoff: if s.params.temperature <= 0.0 {
+                        min_p_cutoff: if s.params.has_penalties() || s.top_logprobs_k > 0 {
+                            -100.0
+                        } else if s.params.temperature <= 0.0 {
                             0.0
                         } else if s.params.min_p > 0.0 {
                             s.params.min_p.max(f32::MIN_POSITIVE).ln()
@@ -2377,7 +2501,7 @@ fn gpu_worker_loop(
                                 use_block_verif: false,
                                 upload_bt: true,
                                 use_dev_draft0: false,
-                                skip_graph_capture: true,
+                                skip_graph_capture: false,
                             };
                             if let Ok(mut outs) = model.forward_decode_paged_batch(&batch1) {
                                 if let Some(out) = outs.pop() {
@@ -3251,13 +3375,28 @@ fn run_qwen4_solo_dflash2_bs1(
     };
     let mut scratch_slots: Vec<i32> = (0..blk).map(|_| free_slots.pop().unwrap()).collect();
 
+    let temp = if sub.params.temperature <= 0.0 {
+        0.0
+    } else {
+        sub.params.temperature
+    };
+    let min_p = if temp <= 0.0 { 0.0 } else { sub.params.min_p };
+    let top_k = if temp <= 0.0 {
+        0
+    } else if sub.params.top_k > 0 {
+        sub.params.top_k as usize
+    } else {
+        0
+    };
+    let top_p = if temp <= 0.0 { 1.0 } else { sub.params.top_p };
+    let use_scr_pf = model.can_screen_solo(temp, min_p, top_k, top_p);
     let save_boundary = q4_pick_save_boundary(&sub.prompt_tokens).filter(|&sb| {
         sb > start_pos
             && !prefix_cache.contains_exact(&sub.prompt_tokens[..sb])
             && free_blks.len() >= sb / Q4_KV_BLOCK_SIZE + 64
     });
     let snap_slot = save_boundary.and_then(|_| prefix_cache.reserve_slot(free_blks, block_refs));
-    let deferred_c_len = match model.forward_prefill_paged_prefix_ex(
+    let deferred_c_len = match model.forward_prefill_paged_prefix_screened(
         &sub.prompt_tokens,
         &bt,
         commit_slot,
@@ -3266,6 +3405,7 @@ fn run_qwen4_solo_dflash2_bs1(
         snap_slot,
         true,
         true,
+        use_scr_pf,
     ) {
         Ok(n) => n,
         Err(e) => {
@@ -3288,22 +3428,16 @@ fn run_qwen4_solo_dflash2_bs1(
             block_refs,
         );
     }
-    let temp = if sub.params.temperature <= 0.0 {
-        0.0
-    } else {
-        sub.params.temperature
-    };
-    let min_p = if temp <= 0.0 { 0.0 } else { sub.params.min_p };
-    let top_k = if temp <= 0.0 {
-        0
-    } else if sub.params.top_k > 0 {
-        sub.params.top_k as usize
-    } else {
-        0
-    };
-    let top_p = if temp <= 0.0 { 1.0 } else { sub.params.top_p };
     let req_seed = sub.params.seed.unwrap_or_else(fresh_request_seed);
-    let first_tok = match model.sample_last_full(temp, min_p, top_k, top_p, req_seed, prompt_len as i64) {
+    let first_tok = match model.sample_last_post_prefill(
+        use_scr_pf,
+        temp,
+        min_p,
+        top_k,
+        top_p,
+        req_seed,
+        prompt_len as i64,
+    ) {
         Ok(t) => t,
         Err(e) => {
             model.last_df_tokens.truncate(prompt_len.saturating_sub(deferred_c_len));
@@ -3658,8 +3792,13 @@ fn qwen4_gpu_worker_loop(
             }
 
             let max_new = sub.params.max_tokens.max(1).min(model.max_seq_len - p_len);
+            let temp = if sub.params.temperature <= 0.0 { 0.0 } else { sub.params.temperature };
+            let min_p = if temp <= 0.0 { 0.0 } else { sub.params.min_p };
+            let top_k = if temp <= 0.0 { 0 } else { sub.params.top_k.max(0) as usize };
+            let top_p = if temp <= 0.0 { 1.0 } else { sub.params.top_p };
+            let use_scr_pf = model.can_screen_solo(temp, min_p, top_k, top_p);
             let snap_slot = save_boundary.and_then(|_| prefix_cache.reserve_slot(&mut free_blks, &mut block_refs));
-            if let Err(e) = model.forward_prefill_paged_prefix(
+            if let Err(e) = model.forward_prefill_paged_prefix_screened(
                 &sub.prompt_tokens,
                 &bt,
                 slot,
@@ -3667,6 +3806,8 @@ fn qwen4_gpu_worker_loop(
                 save_boundary,
                 snap_slot,
                 false,
+                false,
+                use_scr_pf,
             ) {
                 if let Some(ss) = snap_slot {
                     prefix_cache.free_snaps.push(ss);
@@ -3686,11 +3827,7 @@ fn qwen4_gpu_worker_loop(
                 );
             }
             let req_seed = sub.params.seed.unwrap_or_else(fresh_request_seed);
-            let temp = if sub.params.temperature <= 0.0 { 0.0 } else { sub.params.temperature };
-            let min_p = if temp <= 0.0 { 0.0 } else { sub.params.min_p };
-            let top_k = if temp <= 0.0 { 0 } else { sub.params.top_k.max(0) as usize };
-            let top_p = if temp <= 0.0 { 1.0 } else { sub.params.top_p };
-            let tok0 = match model.sample_last_full(temp, min_p, top_k, top_p, req_seed, p_len as i64) {
+            let tok0 = match model.sample_last_post_prefill(use_scr_pf, temp, min_p, top_k, top_p, req_seed, p_len as i64) {
                 Ok(t) => t,
                 Err(e) => {
                     q4_release_blocks(&mut free_blks, &mut block_refs, bt);
@@ -3821,7 +3958,12 @@ fn qwen4_gpu_worker_loop(
         } else if let Some((sub, slot, start_pos, bt, req_seed)) = pf_batch.pop() {
             let p_len = sub.prompt_tokens.len();
             let max_new = sub.params.max_tokens.max(1).min(model.max_seq_len - p_len);
-            if let Err(e) = model.forward_prefill_paged_prefix(
+            let temp = if sub.params.temperature <= 0.0 { 0.0 } else { sub.params.temperature };
+            let min_p = if temp <= 0.0 { 0.0 } else { sub.params.min_p };
+            let top_k = if temp <= 0.0 { 0 } else { sub.params.top_k.max(0) as usize };
+            let top_p = if temp <= 0.0 { 1.0 } else { sub.params.top_p };
+            let use_scr_pf = model.can_screen_solo(temp, min_p, top_k, top_p);
+            if let Err(e) = model.forward_prefill_paged_prefix_screened(
                 &sub.prompt_tokens,
                 &bt,
                 slot,
@@ -3829,16 +3971,14 @@ fn qwen4_gpu_worker_loop(
                 None,
                 None,
                 false,
+                false,
+                use_scr_pf,
             ) {
                 q4_release_blocks(&mut free_blks, &mut block_refs, bt);
                 free_slots.push(slot);
                 let _ = sub.chunk_tx.send(Err(e));
             } else {
-                let temp = if sub.params.temperature <= 0.0 { 0.0 } else { sub.params.temperature };
-                let min_p = if temp <= 0.0 { 0.0 } else { sub.params.min_p };
-                let top_k = if temp <= 0.0 { 0 } else { sub.params.top_k.max(0) as usize };
-                let top_p = if temp <= 0.0 { 1.0 } else { sub.params.top_p };
-                match model.sample_last_full(temp, min_p, top_k, top_p, req_seed, p_len as i64) {
+                match model.sample_last_post_prefill(use_scr_pf, temp, min_p, top_k, top_p, req_seed, p_len as i64) {
                     Ok(tok0) => {
                         let mut stop_filter = StopFilter::new(&sub.params.stop);
                         let mut generated = 0usize;
@@ -4203,13 +4343,17 @@ impl AikoNativeEngine {
                     .mem_get_info()
                     .map(|(free, _)| free / (1024 * 1024 * 1024))
                     .unwrap_or(0);
-                if free_gb >= 16 {
+                if free_gb >= 28 {
+                    max_t.max(22528)
+                } else if free_gb >= 24 {
+                    max_t.max(18432)
+                } else if free_gb >= 16 {
                     max_t.max(12288)
                 } else {
                     max_t
                 }
             })
-            .clamp(256, 16384);
+            .clamp(256, 24576);
         let model = NemoChonkModel::new_with_dflash(
             drv,
             k,

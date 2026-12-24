@@ -173,11 +173,101 @@ struct LtAlgoCacheEntry {
   cublasLtMatrixLayout_t c_desc;
   cublasLtMatmulAlgo_t algo;
 };
-static constexpr int kLtAlgoCacheCap = 256;
+static constexpr int kLtAlgoCacheCap = 8192;
+static constexpr int kLtHashCap = 16384; // power-of-2 open-addressed index (1-based into g_lt_cache)
 static LtAlgoCacheEntry g_lt_cache[kLtAlgoCacheCap] = {};
+static int32_t g_lt_hash[kLtHashCap] = {};
 static int g_lt_cache_count = 0;
 static uint32_t g_lt_cache_gen = 1;
 static std::mutex g_lt_cache_mu;
+
+struct LtBucketAlgoEntry {
+  int32_t valid;
+  int32_t kind;
+  int32_t M_bucket, N, K;
+  int32_t out_fp32;
+  uint64_t ws_bytes;
+  cublasLtMatmulAlgo_t algo;
+};
+static constexpr int kLtBucketCacheCap = 1024;
+static LtBucketAlgoEntry g_lt_bucket_cache[kLtBucketCacheCap] = {};
+static int g_lt_bucket_count = 0;
+
+static inline int32_t lt_bucket_m(int32_t M) {
+  if (M <= 1) return 1;
+  if (M <= 2) return 2;
+  if (M <= 4) return 4;
+  if (M <= 8) return 8;
+  if (M <= 16) return 16;
+  if (M <= 32) return 32;
+  if (M <= 64) return 64;
+  if (M <= 128) return 128;
+  if (M <= 256) return 256;
+  if (M <= 512) return 512;
+  if (M <= 1024) return 1024;
+  if (M <= 2048) return 2048;
+  if (M <= 4096) return 4096;
+  if (M <= 8192) return 8192;
+  if (M <= 16384) return 16384;
+  return 32768;
+}
+
+static inline uint32_t lt_hash_key(int32_t kind, int32_t M, int32_t N, int32_t K,
+                                   int32_t out_fp32, uint64_t ws_bytes) {
+  uint32_t h = (static_cast<uint32_t>(kind) * 2654435761u) ^
+               (static_cast<uint32_t>(M) * 2246822519u) ^
+               (static_cast<uint32_t>(N) * 3266489917u) ^
+               (static_cast<uint32_t>(K) * 668265263u) ^
+               (static_cast<uint32_t>(out_fp32) * 374761393u) ^
+               static_cast<uint32_t>(ws_bytes >> 12);
+  h ^= h >> 16;
+  h *= 0x85ebca6bu;
+  h ^= h >> 13;
+  return h;
+}
+
+static bool lt_bucket_algo_lookup(int32_t kind, int32_t M_bucket, int32_t N, int32_t K,
+                                  int32_t out_fp32, uint64_t ws_bytes,
+                                  cublasLtMatmulAlgo_t* out_algo) {
+  std::lock_guard<std::mutex> lk(g_lt_cache_mu);
+  for (int i = 0; i < g_lt_bucket_count; ++i) {
+    const auto& e = g_lt_bucket_cache[i];
+    if (e.valid && e.kind == kind && e.M_bucket == M_bucket && e.N == N && e.K == K &&
+        e.out_fp32 == out_fp32 && e.ws_bytes == ws_bytes) {
+      *out_algo = e.algo;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void lt_bucket_algo_store(int32_t kind, int32_t M, int32_t N, int32_t K,
+                                 int32_t out_fp32, uint64_t ws_bytes,
+                                 const cublasLtMatmulAlgo_t& algo) {
+  const int32_t mb = lt_bucket_m(M);
+  std::lock_guard<std::mutex> lk(g_lt_cache_mu);
+  for (int i = 0; i < g_lt_bucket_count; ++i) {
+    auto& e = g_lt_bucket_cache[i];
+    if (e.valid && e.kind == kind && e.M_bucket == mb && e.N == N && e.K == K &&
+        e.out_fp32 == out_fp32 && e.ws_bytes == ws_bytes) {
+      if (M == mb) {
+        e.algo = algo;
+      }
+      return;
+    }
+  }
+  if (g_lt_bucket_count < kLtBucketCacheCap) {
+    auto& e = g_lt_bucket_cache[g_lt_bucket_count++];
+    e.valid = 1;
+    e.kind = kind;
+    e.M_bucket = mb;
+    e.N = N;
+    e.K = K;
+    e.out_fp32 = out_fp32;
+    e.ws_bytes = ws_bytes;
+    e.algo = algo;
+  }
+}
 
 static cublasLtHandle_t get_lt_handle(cudaStream_t st) {
   for (int i = 0; i < 4; ++i) {
@@ -207,7 +297,7 @@ static cublasLtHandle_t get_lt_handle(cudaStream_t st) {
 
 static LtAlgoCacheEntry* lt_cache_lookup(int32_t kind, int32_t M, int32_t N, int32_t K,
                                          int32_t out_fp32, uint64_t ws_bytes) {
-  static constexpr int kTlsCap = 64;
+  static constexpr int kTlsCap = 1024;
   static thread_local uint32_t tl_gen = 0;
   static thread_local LtAlgoCacheEntry* tl_entries[kTlsCap] = {};
   const uint32_t gen = g_lt_cache_gen;
@@ -215,12 +305,7 @@ static LtAlgoCacheEntry* lt_cache_lookup(int32_t kind, int32_t M, int32_t N, int
     std::memset(tl_entries, 0, sizeof(tl_entries));
     tl_gen = gen;
   }
-  const uint32_t h = (static_cast<uint32_t>(kind) * 2654435761u) ^
-                     (static_cast<uint32_t>(M) * 40503u) ^
-                     (static_cast<uint32_t>(N) * 12289u) ^
-                     (static_cast<uint32_t>(K) * 49157u) ^
-                     (static_cast<uint32_t>(out_fp32) * 97u) ^
-                     static_cast<uint32_t>(ws_bytes >> 12);
+  const uint32_t h = lt_hash_key(kind, M, N, K, out_fp32, ws_bytes);
   const int slot = static_cast<int>(h & (kTlsCap - 1));
   LtAlgoCacheEntry* te = tl_entries[slot];
   if (te && te->valid && te->kind == kind && te->M == M && te->N == N && te->K == K &&
@@ -228,13 +313,18 @@ static LtAlgoCacheEntry* lt_cache_lookup(int32_t kind, int32_t M, int32_t N, int
     return te;
   }
   std::lock_guard<std::mutex> lk(g_lt_cache_mu);
-  for (int i = 0; i < g_lt_cache_count; ++i) {
-    auto& e = g_lt_cache[i];
+  uint32_t mask = static_cast<uint32_t>(kLtHashCap - 1);
+  uint32_t idx = h & mask;
+  for (int probe = 0; probe < kLtHashCap; ++probe) {
+    int32_t entry_plus1 = g_lt_hash[idx];
+    if (entry_plus1 == 0) break;
+    auto& e = g_lt_cache[entry_plus1 - 1];
     if (e.valid && e.kind == kind && e.M == M && e.N == N && e.K == K &&
         e.out_fp32 == out_fp32 && e.ws_bytes == ws_bytes) {
       tl_entries[slot] = &e;
       return &e;
     }
+    idx = (idx + 1) & mask;
   }
   return nullptr;
 }
@@ -246,29 +336,39 @@ static LtAlgoCacheEntry* lt_cache_store(int32_t kind, int32_t M, int32_t N, int3
                                         cublasLtMatrixLayout_t b_desc,
                                         cublasLtMatrixLayout_t c_desc,
                                         const cublasLtMatmulAlgo_t& algo) {
+  const uint32_t h = lt_hash_key(kind, M, N, K, out_fp32, ws_bytes);
   std::lock_guard<std::mutex> lk(g_lt_cache_mu);
-  for (int i = 0; i < g_lt_cache_count; ++i) {
-    auto& e = g_lt_cache[i];
+  uint32_t mask = static_cast<uint32_t>(kLtHashCap - 1);
+  uint32_t idx = h & mask;
+  for (int probe = 0; probe < kLtHashCap; ++probe) {
+    int32_t entry_plus1 = g_lt_hash[idx];
+    if (entry_plus1 == 0) {
+      if (g_lt_cache_count >= kLtAlgoCacheCap) return nullptr;
+      const int new_i = g_lt_cache_count++;
+      auto& e = g_lt_cache[new_i];
+      e.kind = kind;
+      e.M = M;
+      e.N = N;
+      e.K = K;
+      e.out_fp32 = out_fp32;
+      e.ws_bytes = ws_bytes;
+      e.op = op;
+      e.a_desc = a_desc;
+      e.b_desc = b_desc;
+      e.c_desc = c_desc;
+      e.algo = algo;
+      e.valid = 1;
+      g_lt_hash[idx] = new_i + 1;
+      return &e;
+    }
+    auto& e = g_lt_cache[entry_plus1 - 1];
     if (e.valid && e.kind == kind && e.M == M && e.N == N && e.K == K &&
         e.out_fp32 == out_fp32 && e.ws_bytes == ws_bytes) {
       return &e;
     }
+    idx = (idx + 1) & mask;
   }
-  if (g_lt_cache_count >= kLtAlgoCacheCap) return nullptr;
-  auto& e = g_lt_cache[g_lt_cache_count++];
-  e.kind = kind;
-  e.M = M;
-  e.N = N;
-  e.K = K;
-  e.out_fp32 = out_fp32;
-  e.ws_bytes = ws_bytes;
-  e.op = op;
-  e.a_desc = a_desc;
-  e.b_desc = b_desc;
-  e.c_desc = c_desc;
-  e.algo = algo;
-  e.valid = 1;
-  return &e;
+  return nullptr;
 }
 
 /* Lazy-allocated fixed scratch for Split-KV MMA MQA kernels (2.02 MB, graph-safe) */
@@ -2630,6 +2730,8 @@ AIKO_API void aiko_destroy(void) {
       }
     }
     g_lt_cache_count = 0;
+    std::memset(g_lt_hash, 0, sizeof(g_lt_hash));
+    g_lt_bucket_count = 0;
     for (int i = 0; i < g_mxfp8_ops_count; ++i) {
       if (g_mxfp8_ops[i] != nullptr) {
         cublasLtMatmulDescDestroy(g_mxfp8_ops[i]);
@@ -2718,29 +2820,43 @@ AIKO_API int32_t aiko_gemm_bf16_ws(
   cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_16BF, K, M, K);
   cublasLtMatrixLayoutCreate(&c_desc, ctype, N, M, N);
 
-  cublasLtMatmulPreference_t pref = nullptr;
-  cublasLtMatmulPreferenceCreate(&pref);
-  cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
-  cublasLtMatmulHeuristicResult_t res{};
-  int returned = 0;
-  rc = check_lt(cublasLtMatmulAlgoGetHeuristic(lt, op, a_desc, b_desc, c_desc, c_desc, pref, 1, &res, &returned),
-                "bf16 heuristic");
-  cublasLtMatmulPreferenceDestroy(pref);
-  if (!rc && returned == 0) {
-    rc = set_err(-2, "cublasLt returned 0 BF16 algos");
+  cublasLtMatmulAlgo_t chosen_algo{};
+  bool have_algo = false;
+  if (lt_bucket_algo_lookup(0, lt_bucket_m(M), N, K, out_fp32, ws, &chosen_algo)) {
+    cublasLtMatmulHeuristicResult_t chk{};
+    if (cublasLtMatmulAlgoCheck(lt, op, a_desc, b_desc, c_desc, c_desc, &chosen_algo, &chk) ==
+            CUBLAS_STATUS_SUCCESS &&
+        chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ws) {
+      have_algo = true;
+    }
   }
-  if (rc) {
-    cublasLtMatrixLayoutDestroy(c_desc);
-    cublasLtMatrixLayoutDestroy(b_desc);
-    cublasLtMatrixLayoutDestroy(a_desc);
-    cublasLtMatmulDescDestroy(op);
-    return rc;
+  if (!have_algo) {
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulPreferenceCreate(&pref);
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+    cublasLtMatmulHeuristicResult_t res{};
+    int returned = 0;
+    rc = check_lt(cublasLtMatmulAlgoGetHeuristic(lt, op, a_desc, b_desc, c_desc, c_desc, pref, 1, &res, &returned),
+                  "bf16 heuristic");
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (!rc && returned == 0) {
+      rc = set_err(-2, "cublasLt returned 0 BF16 algos");
+    }
+    if (rc) {
+      cublasLtMatrixLayoutDestroy(c_desc);
+      cublasLtMatrixLayoutDestroy(b_desc);
+      cublasLtMatrixLayoutDestroy(a_desc);
+      cublasLtMatmulDescDestroy(op);
+      return rc;
+    }
+    chosen_algo = res.algo;
+    lt_bucket_algo_store(0, M, N, K, out_fp32, ws, chosen_algo);
   }
   float alpha = 1.0f, beta = 0.0f;
   rc = check_lt(cublasLtMatmul(lt, op, &alpha, b_nk, a_desc, a, b_desc, &beta,
                                out, c_desc, out, c_desc,
-                               &res.algo, workspace, ws, st), "bf16 matmul");
-  LtAlgoCacheEntry* stored = lt_cache_store(0, M, N, K, out_fp32, ws, op, a_desc, b_desc, c_desc, res.algo);
+                               &chosen_algo, workspace, ws, st), "bf16 matmul");
+  LtAlgoCacheEntry* stored = lt_cache_store(0, M, N, K, out_fp32, ws, op, a_desc, b_desc, c_desc, chosen_algo);
   if (!stored) {
     cublasLtMatrixLayoutDestroy(c_desc);
     cublasLtMatrixLayoutDestroy(b_desc);
@@ -2803,28 +2919,43 @@ AIKO_API int32_t aiko_gemm_mxfp8(
   cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_8F_E4M3, K, M, K);
   cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_16BF, N, M, N);
 
-  cublasLtMatmulPreference_t pref = nullptr;
-  cublasLtMatmulPreferenceCreate(&pref);
-  cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
-  cublasLtMatmulHeuristicResult_t res{};
-  int returned = 0;
-  int32_t rc = check_lt(cublasLtMatmulAlgoGetHeuristic(lt, tl_mxfp8_op, a_desc, b_desc, c_desc, c_desc, pref, 1, &res, &returned),
-                        "mxfp8 heuristic");
-  cublasLtMatmulPreferenceDestroy(pref);
-  if (!rc && returned == 0) {
-    rc = set_err(-3, "cublasLt returned 0 MXFP8 algos");
+  cublasLtMatmulAlgo_t chosen_algo{};
+  bool have_algo = false;
+  int32_t rc = 0;
+  if (lt_bucket_algo_lookup(1, lt_bucket_m(M), N, K, 0, workspace_bytes, &chosen_algo)) {
+    cublasLtMatmulHeuristicResult_t chk{};
+    if (cublasLtMatmulAlgoCheck(lt, tl_mxfp8_op, a_desc, b_desc, c_desc, c_desc, &chosen_algo, &chk) ==
+            CUBLAS_STATUS_SUCCESS &&
+        chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ws) {
+      have_algo = true;
+    }
   }
-  if (rc) {
-    cublasLtMatrixLayoutDestroy(c_desc);
-    cublasLtMatrixLayoutDestroy(b_desc);
-    cublasLtMatrixLayoutDestroy(a_desc);
-    return rc;
+  if (!have_algo) {
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulPreferenceCreate(&pref);
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
+    cublasLtMatmulHeuristicResult_t res{};
+    int returned = 0;
+    rc = check_lt(cublasLtMatmulAlgoGetHeuristic(lt, tl_mxfp8_op, a_desc, b_desc, c_desc, c_desc, pref, 1, &res, &returned),
+                  "mxfp8 heuristic");
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (!rc && returned == 0) {
+      rc = set_err(-3, "cublasLt returned 0 MXFP8 algos");
+    }
+    if (rc) {
+      cublasLtMatrixLayoutDestroy(c_desc);
+      cublasLtMatrixLayoutDestroy(b_desc);
+      cublasLtMatrixLayoutDestroy(a_desc);
+      return rc;
+    }
+    chosen_algo = res.algo;
+    lt_bucket_algo_store(1, M, N, K, 0, workspace_bytes, chosen_algo);
   }
   float alpha = 1.0f, beta = 0.0f;
   rc = check_lt(cublasLtMatmul(lt, tl_mxfp8_op, &alpha, b_fp8_nk, a_desc, a_fp8, b_desc, &beta,
                                out_bf16, c_desc, out_bf16, c_desc,
-                               &res.algo, workspace, ws, st), "mxfp8 matmul");
-  LtAlgoCacheEntry* stored = lt_cache_store(1, M, N, K, 0, workspace_bytes, nullptr, a_desc, b_desc, c_desc, res.algo);
+                               &chosen_algo, workspace, ws, st), "mxfp8 matmul");
+  LtAlgoCacheEntry* stored = lt_cache_store(1, M, N, K, 0, workspace_bytes, nullptr, a_desc, b_desc, c_desc, chosen_algo);
   if (!stored) {
     cublasLtMatrixLayoutDestroy(c_desc);
     cublasLtMatrixLayoutDestroy(b_desc);

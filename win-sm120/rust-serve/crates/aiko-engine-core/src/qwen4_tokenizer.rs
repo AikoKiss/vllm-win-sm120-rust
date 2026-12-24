@@ -745,7 +745,11 @@ impl Qwen4OutputParser {
                         self.state = Q4State::Content;
                         continue;
                     }
-                    let keep = if eof { 0 } else { "</think>".len() - 1 };
+                    let keep = if eof {
+                        0
+                    } else {
+                        pending_tag_prefix_len(&self.buf, "</think>")
+                    };
                     if self.buf.len() > keep {
                         let mut cut = self.buf.len() - keep;
                         while cut > 0 && !self.buf.is_char_boundary(cut) {
@@ -770,7 +774,11 @@ impl Qwen4OutputParser {
                         self.active_tool_incomplete = true;
                         continue;
                     }
-                    let keep = if eof { 0 } else { "<tool_call>".len() - 1 };
+                    let keep = if eof {
+                        0
+                    } else {
+                        pending_tag_prefix_len(&self.buf, "<tool_call>")
+                    };
                     if self.buf.len() > keep {
                         let mut cut = self.buf.len() - keep;
                         while cut > 0 && !self.buf.is_char_boundary(cut) {
@@ -804,6 +812,20 @@ impl Qwen4OutputParser {
         let block = std::mem::take(&mut self.buf);
         parse_xml_tool_block(&block, &mut self.tool_count, events);
     }
+}
+
+/// Longest proper prefix of `tag` that matches a suffix of `s` (`0` when no partial tag is pending).
+#[inline]
+fn pending_tag_prefix_len(s: &str, tag: &str) -> usize {
+    let sb = s.as_bytes();
+    let tb = tag.as_bytes();
+    let max_k = sb.len().min(tb.len().saturating_sub(1));
+    for k in (1..=max_k).rev() {
+        if sb[sb.len() - k..] == tb[..k] {
+            return k;
+        }
+    }
+    0
 }
 
 fn parse_xml_tool_block(
@@ -928,5 +950,46 @@ mod tests {
         assert_eq!(cnt, 1);
         assert!(matches!(&ev2[0], MistralParsedEvent::ToolCallStart { name, .. } if name == "get_weather"));
         assert!(matches!(&ev2[1], MistralParsedEvent::ToolCallArgsDelta { delta, .. } if delta.contains("\"Tokyo\"") && delta.contains("\"days\":3")));
+    }
+
+    #[test]
+    fn qwen4_zero_holdback_first_token_and_exact_split_tags() {
+        // Immediate emission on short first tokens ("The", "200") with zero holdback
+        let mut p = Qwen4OutputParser::new(true);
+        let mut ev = Vec::new();
+        p.buf.push_str("The");
+        p.drain_events(&mut ev, false);
+        assert_eq!(ev, vec![MistralParsedEvent::Reasoning("The".into())]);
+        assert!(p.buf.is_empty());
+
+        // Arbitrary byte/chunk splits across "</think>", false prefixes "</this>", and "<tool_call>"
+        let full = "Step 1: </this> is fine</think>Answer <tool_caller> ok<tool_call>\n<function=ping>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>done";
+        for step in [1usize, 2, 3, 5, 7, 11] {
+            let mut ps = Qwen4OutputParser::new(true);
+            let mut rsn = String::new();
+            let mut cnt = String::new();
+            let mut tools = 0usize;
+            let mut out = Vec::new();
+            for ch in full.as_bytes().chunks(step) {
+                ps.utf8_pending.extend_from_slice(ch);
+                ps.flush_utf8();
+                ps.drain_events(&mut out, false);
+            }
+            ps.finish(&mut out);
+            for e in out {
+                match e {
+                    MistralParsedEvent::Reasoning(s) => rsn.push_str(&s),
+                    MistralParsedEvent::Content(s) => cnt.push_str(&s),
+                    MistralParsedEvent::ToolCallStart { name, .. } => {
+                        assert_eq!(name, "ping");
+                        tools += 1;
+                    }
+                    MistralParsedEvent::ToolCallArgsDelta { .. } => {}
+                }
+            }
+            assert_eq!(rsn, "Step 1: </this> is fine");
+            assert_eq!(cnt, "Answer <tool_caller> okdone");
+            assert_eq!(tools, 1);
+        }
     }
 }
