@@ -65,6 +65,9 @@ pub struct Qwen4Nvfp4MoeWeights {
     pub s_up_swz: GpuBuf,          // [256, inter, H/16] UE4M3 (F8_128x4 swizzled, CUTLASS)
     pub s2_up: GpuBuf,             // [256] F32
     pub alpha_up: GpuBuf,          // [256] F32 (= input_scale_u * s2_up)
+    pub w_gate_up: GpuBuf,         // [256, 2*inter, H/2] U8 (fused Gate+Up for 1-call CUTLASS)
+    pub s_gate_up_swz: GpuBuf,     // [256, 2*inter, H/16] UE4M3 (F8_128x4 swizzled)
+    pub u_ratio_gu: GpuBuf,        // [256] F32 (= alpha_up / alpha_gate)
     pub inv_in_gu: GpuBuf,         // [256] F32 (= 1.0 / input_scale_g)
     pub w_down: GpuBuf,            // [256, H, inter/2] U8
     pub s_down: GpuBuf,            // [256, H, inter/16] E4M3
@@ -202,6 +205,9 @@ struct PackedLayerExperts {
     s_up_swz: Vec<u8>,
     s2_up: Vec<u8>,
     alpha_up: Vec<u8>,
+    w_gate_up: Vec<u8>,
+    s_gate_up_swz: Vec<u8>,
+    u_ratio_gu: Vec<u8>,
     inv_in_gu: Vec<u8>,
     w_down: Vec<u8>,
     s_down: Vec<u8>,
@@ -240,6 +246,12 @@ fn pack_layer_experts_host(
     let mut s_up_swz = vec![0u8; n_experts * gate_s_swz_sz];
     let mut s2_up = vec![0u8; n_experts * 4];
     let mut alpha_up = vec![0u8; n_experts * 4];
+    let gu_w_sz = 2 * gate_w_sz;
+    let gu_s_swz_sz = ((2 * inter).div_ceil(128) * 128) * (gate_k_sf.div_ceil(4) * 4);
+    let mut w_gate_up = vec![0u8; n_experts * gu_w_sz];
+    let mut s_gate_up_swz = vec![0u8; n_experts * gu_s_swz_sz];
+    let mut u_ratio_gu = vec![0u8; n_experts * 4];
+    let mut s_gu_tmp = vec![0u8; 2 * gate_s_sz];
     let mut inv_in_gu = vec![0u8; n_experts * 4];
     let mut w_down = vec![0u8; n_experts * down_w_sz];
     let mut s_down = vec![0u8; n_experts * down_s_sz];
@@ -292,6 +304,22 @@ fn pack_layer_experts_host(
                 id_buf[e * 4..(e + 1) * 4].copy_from_slice(&inv_f.to_le_bytes());
             }
         }
+        // Pack fused [gate; up] per expert for 1-call CUTLASS NVFP4 grouped GEMM.
+        let gu_w_dst = &mut w_gate_up[e * gu_w_sz..(e + 1) * gu_w_sz];
+        gu_w_dst[..gate_w_sz].copy_from_slice(&w_gate[e * gate_w_sz..(e + 1) * gate_w_sz]);
+        gu_w_dst[gate_w_sz..].copy_from_slice(&w_up[e * gate_w_sz..(e + 1) * gate_w_sz]);
+        s_gu_tmp[..gate_s_sz].copy_from_slice(&s_gate[e * gate_s_sz..(e + 1) * gate_s_sz]);
+        s_gu_tmp[gate_s_sz..].copy_from_slice(&s_up[e * gate_s_sz..(e + 1) * gate_s_sz]);
+        swizzle_sf_128x4(
+            &mut s_gate_up_swz[e * gu_s_swz_sz..(e + 1) * gu_s_swz_sz],
+            &s_gu_tmp,
+            2 * inter,
+            gate_k_sf,
+        );
+        let ag = f32::from_le_bytes(alpha_gate[e * 4..(e + 1) * 4].try_into().unwrap());
+        let au = f32::from_le_bytes(alpha_up[e * 4..(e + 1) * 4].try_into().unwrap());
+        let ur = if ag.abs() > 1e-30 { au / ag } else { 1.0 };
+        u_ratio_gu[e * 4..(e + 1) * 4].copy_from_slice(&ur.to_le_bytes());
     }
     Ok(PackedLayerExperts {
         w_gate,
@@ -304,6 +332,9 @@ fn pack_layer_experts_host(
         s_up_swz,
         s2_up,
         alpha_up,
+        w_gate_up,
+        s_gate_up_swz,
+        u_ratio_gu,
         inv_in_gu,
         w_down,
         s_down,
@@ -519,6 +550,9 @@ pub fn load_qwen4_weights(
             s_up_swz: upload_bytes(drv, stream, &pe.s_up_swz)?,
             s2_up: upload_bytes(drv, stream, &pe.s2_up)?,
             alpha_up: upload_bytes(drv, stream, &pe.alpha_up)?,
+            w_gate_up: upload_bytes(drv, stream, &pe.w_gate_up)?,
+            s_gate_up_swz: upload_bytes(drv, stream, &pe.s_gate_up_swz)?,
+            u_ratio_gu: upload_bytes(drv, stream, &pe.u_ratio_gu)?,
             inv_in_gu: upload_bytes(drv, stream, &pe.inv_in_gu)?,
             w_down: upload_bytes(drv, stream, &pe.w_down)?,
             s_down: upload_bytes(drv, stream, &pe.s_down)?,

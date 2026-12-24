@@ -3840,7 +3840,8 @@ __global__ void __launch_bounds__(256)
         const int32_t* __restrict__ state_indices,
         const bool* __restrict__ has_initial_state,
         int64_t stride_qkv_tok, int64_t stride_cs_seq, int64_t stride_cs_dim,
-        int64_t stride_cs_tok, int DIM, int num_seqs, int null_block_id) {
+        int64_t stride_cs_tok, int DIM, int num_seqs, int null_block_id,
+        int snap_tok_idx = -1, int snap_slot = -1) {
   const int seq = blockIdx.y;
   if (seq >= num_seqs) return;
   const int slot = state_indices[seq];
@@ -3853,6 +3854,22 @@ __global__ void __launch_bounds__(256)
   const bool has_is = has_initial_state[seq];
   __nv_bfloat16* cs = conv_state + static_cast<int64_t>(slot) * stride_cs_seq +
                       static_cast<int64_t>(c) * stride_cs_dim;
+  if (snap_slot >= 0 && snap_tok_idx > 0 && seq == 0 && snap_tok_idx <= (eos - bos)) {
+    const int snap_eos = bos + snap_tok_idx;
+    __nv_bfloat16* scs = conv_state + static_cast<int64_t>(snap_slot) * stride_cs_seq +
+                         static_cast<int64_t>(c) * stride_cs_dim;
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+      const int pos = snap_eos - 3 + k;
+      if (pos >= bos) {
+        scs[k * stride_cs_tok] = mixed_qkv[static_cast<int64_t>(pos) * stride_qkv_tok + c];
+      } else if (has_is) {
+        scs[k * stride_cs_tok] = cs[static_cast<int64_t>(3 + (pos - bos)) * stride_cs_tok];
+      } else {
+        scs[k * stride_cs_tok] = __float2bfloat16(0.0f);
+      }
+    }
+  }
   __nv_bfloat16 out_s[3];
 #pragma unroll
   for (int k = 0; k < 3; ++k) {
@@ -6649,14 +6666,14 @@ __global__ void __launch_bounds__(256)
 }
 
 constexpr int kGdpScanLanes = 8;
-constexpr int kGdpScanStage = 8;
+constexpr int kGdpScanStage = 16;
 constexpr int kGdpScanKeys = 128 / kGdpScanLanes;  // 16
 
 template <int Rows>
-struct GdpScanStage {
-  float k[kGdpScanStage][3][128];
-  float q[kGdpScanStage][128];
-  float v[kGdpScanStage][3][Rows];
+struct __align__(16) GdpScanStage {
+  __nv_bfloat16 k[kGdpScanStage][3][128];
+  __nv_bfloat16 q[kGdpScanStage][128];
+  __nv_bfloat16 v[kGdpScanStage][3][Rows];
   GdpScanRecord record[kGdpScanStage];
 };
 
@@ -6671,7 +6688,8 @@ __global__ void __launch_bounds__(Rows * kGdpScanLanes)
         const int32_t* __restrict__ query_start_loc,
         const int32_t* __restrict__ state_indices,
         const bool* __restrict__ has_initial_state, int64_t state_s0,
-        int64_t state_s1, int64_t state_s2, int H, int null_block_id) {
+        int64_t state_s1, int64_t state_s2, int H, int null_block_id,
+        int snap_tok_idx = -1, int snap_slot = -1) {
   constexpr int kThreads = Rows * kGdpScanLanes;
   constexpr int kTargets = Rows / 8;  // 1 for Rows=8, 2 for Rows=16
   // 16B units per token: 48 (3*k) + 16 (q) + 3*kTargets (v) + 2 (record)
@@ -6679,11 +6697,9 @@ __global__ void __launch_bounds__(Rows * kGdpScanLanes)
   constexpr int kTotalUnits = kGdpScanStage * kUnits;
   constexpr int kLoads = (kTotalUnits + kThreads - 1) / kThreads;
   static_assert(Rows % 8 == 0);
-  static_assert(sizeof(GdpScanStage<Rows>) * 2 + sizeof(uint4) * kTotalUnits <=
-                48 * 1024);
+  static_assert(sizeof(GdpScanStage<Rows>) * 2 <= 48 * 1024);
 
   __shared__ __align__(16) GdpScanStage<Rows> stages[2];
-  __shared__ __align__(16) uint4 pending[kTotalUnits];
 
   const int h = static_cast<int>(blockIdx.x);
   const int first = static_cast<int>(blockIdx.y) * Rows;
@@ -6717,7 +6733,7 @@ __global__ void __launch_bounds__(Rows * kGdpScanLanes)
     for (int j = 0; j < kGdpScanKeys; ++j) s[j] = 0.0f;
   }
 
-  const auto fetch = [&](int stage) {
+  const auto fetch = [&](int stage, GdpScanStage<Rows>& dst) {
 #pragma unroll
     for (int i = 0; i < kLoads; ++i) {
       const int unit = i * kThreads + tid;
@@ -6728,15 +6744,18 @@ __global__ void __launch_bounds__(Rows * kGdpScanLanes)
       if (t >= n) continue;
       const int64_t g_t = static_cast<int64_t>(bos + t);
       const void* from;
+      void* to;
       if (u < 48) {
         const int r = u >> 4;
         const int uk = u & 15;
         from = reinterpret_cast<const uint4*>(
                    k_exp + ((g_t * 3 + r) * H + h) * 128) +
                uk;
+        to = &dst.k[j][r][uk << 3];
       } else if (u < 64) {
         const int uq = u - 48;
         from = reinterpret_cast<const uint4*>(q_norm + (g_t * H + h) * 128) + uq;
+        to = &dst.q[j][uq << 3];
       } else if (u < 64 + 3 * kTargets) {
         const int xv = u - 64;
         const int r = xv / kTargets;
@@ -6744,53 +6763,15 @@ __global__ void __launch_bounds__(Rows * kGdpScanLanes)
         from = reinterpret_cast<const uint4*>(
                    v_exp + ((g_t * 3 + r) * H + h) * 64 + first) +
                uv;
+        to = &dst.v[j][r][uv << 3];
       } else {
         const int xr = u - (64 + 3 * kTargets);
         from = reinterpret_cast<const uint4*>(records + g_t * H + h) + xr;
+        to = reinterpret_cast<uint4*>(&dst.record[j]) + xr;
       }
-      cp_async_cg_16(&pending[unit], from);
+      cp_async_cg_16(to, from);
     }
     cp_async_commit();
-  };
-
-  const auto put = [&](GdpScanStage<Rows>& z, int stage) {
-    cp_async_wait0();
-#pragma unroll
-    for (int i = 0; i < kLoads; ++i) {
-      const int unit = i * kThreads + tid;
-      if (unit >= kTotalUnits) continue;
-      const int j = unit / kUnits;
-      const int u = unit - j * kUnits;
-      if (stage * kGdpScanStage + j >= n) continue;
-      const uint4 w = pending[unit];
-      float* to;
-      if (u < 48) {
-        const int r = u >> 4;
-        const int uk = u & 15;
-        to = &z.k[j][r][0] + (uk << 3);
-      } else if (u < 64) {
-        to = &z.q[j][0] + ((u - 48) << 3);
-      } else if (u < 64 + 3 * kTargets) {
-        const int xv = u - 64;
-        const int r = xv / kTargets;
-        const int uv = xv - r * kTargets;
-        to = &z.v[j][r][0] + (uv << 3);
-      } else {
-        const int xr = u - (64 + 3 * kTargets);
-        reinterpret_cast<uint4*>(&z.record[j])[xr] = w;
-        continue;
-      }
-      const float2 a =
-          __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.x));
-      const float2 b =
-          __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.y));
-      const float2 c =
-          __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.z));
-      const float2 e =
-          __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w.w));
-      reinterpret_cast<float4*>(to)[0] = make_float4(a.x, a.y, b.x, b.y);
-      reinterpret_cast<float4*>(to)[1] = make_float4(c.x, c.y, e.x, e.y);
-    }
   };
 
   constexpr float kQScale = 0.08838834764831844f;
@@ -6808,24 +6789,30 @@ __global__ void __launch_bounds__(Rows * kGdpScanLanes)
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
 #pragma unroll
     for (int i = 0; i < kGdpScanKeys / 4; ++i) {
-      const float4 x =
-          reinterpret_cast<const float4*>(z.k[j][0])[l + kGdpScanLanes * i];
-      const float4 y =
-          reinterpret_cast<const float4*>(z.k[j][1])[l + kGdpScanLanes * i];
-      const float4 w =
-          reinterpret_cast<const float4*>(z.k[j][2])[l + kGdpScanLanes * i];
-      k0[4 * i + 0] = x.x;
-      k0[4 * i + 1] = x.y;
-      k0[4 * i + 2] = x.z;
-      k0[4 * i + 3] = x.w;
-      k1[4 * i + 0] = y.x;
-      k1[4 * i + 1] = y.y;
-      k1[4 * i + 2] = y.z;
-      k1[4 * i + 3] = y.w;
-      k2[4 * i + 0] = w.x;
-      k2[4 * i + 1] = w.y;
-      k2[4 * i + 2] = w.z;
-      k2[4 * i + 3] = w.w;
+      const uint2 bx =
+          reinterpret_cast<const uint2*>(z.k[j][0])[l + kGdpScanLanes * i];
+      const uint2 by =
+          reinterpret_cast<const uint2*>(z.k[j][1])[l + kGdpScanLanes * i];
+      const uint2 bw =
+          reinterpret_cast<const uint2*>(z.k[j][2])[l + kGdpScanLanes * i];
+      const float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bx.x));
+      const float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bx.y));
+      const float2 y0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&by.x));
+      const float2 y1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&by.y));
+      const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bw.x));
+      const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bw.y));
+      k0[4 * i + 0] = x0.x;
+      k0[4 * i + 1] = x0.y;
+      k0[4 * i + 2] = x1.x;
+      k0[4 * i + 3] = x1.y;
+      k1[4 * i + 0] = y0.x;
+      k1[4 * i + 1] = y0.y;
+      k1[4 * i + 2] = y1.x;
+      k1[4 * i + 3] = y1.y;
+      k2[4 * i + 0] = w0.x;
+      k2[4 * i + 1] = w0.y;
+      k2[4 * i + 2] = w1.x;
+      k2[4 * i + 3] = w1.y;
     }
 #pragma unroll
     for (int i = 0; i < kGdpScanKeys; ++i) {
@@ -6846,10 +6833,13 @@ __global__ void __launch_bounds__(Rows * kGdpScanLanes)
     const float d0 = r.decay * a0;
     const float d1 = r.decay * a1;
     const float d2 = r.decay * a2;
-    const float c0 = r.b0 * (z.v[j][0][at] - d0);
-    const float c1 = r.b1 * (z.v[j][1][at] - fmaf(c0, r.g01, d1));
+    const float v0 = __bfloat162float(z.v[j][0][at]);
+    const float v1 = __bfloat162float(z.v[j][1][at]);
+    const float v2 = __bfloat162float(z.v[j][2][at]);
+    const float c0 = r.b0 * (v0 - d0);
+    const float c1 = r.b1 * (v1 - fmaf(c0, r.g01, d1));
     const float c2 =
-        r.b2 * (z.v[j][2][at] - fmaf(c1, r.g12, fmaf(c0, r.g02, d2)));
+        r.b2 * (v2 - fmaf(c1, r.g12, fmaf(c0, r.g02, d2)));
 #pragma unroll
     for (int i = 0; i < kGdpScanKeys; ++i) {
       s[i] = fmaf(c2, k2[i], fmaf(c1, k1[i], fmaf(c0, k0[i], r.decay * s[i])));
@@ -6857,27 +6847,41 @@ __global__ void __launch_bounds__(Rows * kGdpScanLanes)
     o = 0.0f;
 #pragma unroll
     for (int i = 0; i < kGdpScanKeys / 4; ++i) {
-      const float4 x =
-          reinterpret_cast<const float4*>(z.q[j])[l + kGdpScanLanes * i];
-      o = fmaf(x.x, s[4 * i + 0], o);
-      o = fmaf(x.y, s[4 * i + 1], o);
-      o = fmaf(x.z, s[4 * i + 2], o);
-      o = fmaf(x.w, s[4 * i + 3], o);
+      const uint2 bq =
+          reinterpret_cast<const uint2*>(z.q[j])[l + kGdpScanLanes * i];
+      const float2 q0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bq.x));
+      const float2 q1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bq.y));
+      o = fmaf(q0.x, s[4 * i + 0], o);
+      o = fmaf(q0.y, s[4 * i + 1], o);
+      o = fmaf(q1.x, s[4 * i + 2], o);
+      o = fmaf(q1.y, s[4 * i + 3], o);
     }
   };
 
-  fetch(0);
-  put(stages[0], 0);
+  fetch(0, stages[0]);
+  cp_async_wait0();
   __syncthreads();
   for (int stage = 0; stage * kGdpScanStage < n; ++stage) {
-    fetch(stage + 1);
-    const auto& z = stages[stage & 1];
+    const int cur = stage & 1;
+    const bool has_next = (stage + 1) * kGdpScanStage < n;
+    if (has_next) fetch(stage + 1, stages[cur ^ 1]);
+    const auto& z = stages[cur];
 #pragma unroll 1
     for (int j = 0, t = stage * kGdpScanStage; j < kGdpScanStage && t < n;
          ++j, ++t) {
       step(z, j, t);
+      if (snap_slot >= 0 && t + 1 == snap_tok_idx && seq == 0) {
+        float4* snap_own = reinterpret_cast<float4*>(
+            ssm_state + static_cast<int64_t>(snap_slot) * state_s0 +
+            static_cast<int64_t>(h) * state_s1 + static_cast<int64_t>(row) * state_s2);
+#pragma unroll
+        for (int sj = 0; sj < kGdpScanKeys / 4; ++sj) {
+          snap_own[l + kGdpScanLanes * sj] =
+              make_float4(s[4 * sj + 0], s[4 * sj + 1], s[4 * sj + 2], s[4 * sj + 3]);
+        }
+      }
     }
-    put(stages[(stage + 1) & 1], stage + 1);
+    if (has_next) cp_async_wait0();
     __syncthreads();
   }
 #pragma unroll

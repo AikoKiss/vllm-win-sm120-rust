@@ -11,7 +11,7 @@
 //! - Zero-sync GPU PLE history rollback for DFlash-2 speculative verify (`K=7, block=8`)
 //! - GPU GDN+PLE prefix state snapshots for instant warm TTFT
 
-use crate::dflash2::{DFlash2State, DFlash2Weights};
+use crate::dflash2::{DFlash2ScreenedLmHead, DFlash2State, DFlash2Weights};
 use crate::kernels_ffi::{
     AikoKernels, AikoSampleFilterOut, CuStream, CudaDriver, GpuBuf, PinnedBuf, StreamWaiter,
 };
@@ -70,6 +70,21 @@ struct Q4Kernels {
         u64, u64, u64, u64, u64, u64,
         i32, i32, i32, i32, u64,
     ) -> i32,
+    moe_nvfp4_silu_mul_quant_fused: Option<
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32,
+    >,
+    ple_postops_devslot_snap: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, f32, i32, i32, u64,
+        ) -> i32,
+    >,
+    gdn_forward_devslot_strided_snap: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, i32, i32, i32, f32, i32, i32, u64,
+        ) -> i32,
+    >,
     moe_nvfp4_weighted_reduce: unsafe extern "C" fn(
         u64, u64, u64, u64,
         i32, i32, i32, i32, u64,
@@ -96,6 +111,9 @@ struct Q4Kernels {
     ) -> i32,
     mhc_down_inject_silu_c12:
         unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32,
+    mhc_down_inject_silu_mma: Option<
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32,
+    >,
     mhc_up_pre_gated_c12:
         unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32,
     mhc_up_pre_gated_mma:
@@ -153,6 +171,9 @@ impl Q4Kernels {
                 k.q4_moe_nvfp4_silu_mul_quant,
                 "aiko_q4_moe_nvfp4_silu_mul_quant",
             )?,
+            moe_nvfp4_silu_mul_quant_fused: k.q4_moe_nvfp4_silu_mul_quant_fused,
+            ple_postops_devslot_snap: k.q4_ple_postops_devslot_snap,
+            gdn_forward_devslot_strided_snap: k.q4_gdn_forward_devslot_strided_snap,
             moe_nvfp4_weighted_reduce: req(
                 k.q4_moe_nvfp4_weighted_reduce_bf16,
                 "aiko_q4_moe_nvfp4_weighted_reduce_bf16",
@@ -179,6 +200,7 @@ impl Q4Kernels {
                 k.q4_mhc_down_inject_silu_c12_bf16,
                 "aiko_q4_mhc_down_inject_silu_c12_bf16",
             )?,
+            mhc_down_inject_silu_mma: k.q4_mhc_down_inject_silu_mma_bf16,
             mhc_up_pre_gated_c12: req(
                 k.q4_mhc_up_pre_gated_c12_bf16,
                 "aiko_q4_mhc_up_pre_gated_c12_bf16",
@@ -486,6 +508,18 @@ impl Q4Prof {
     }
 }
 
+struct Q4ScreenedLmHead {
+    w_q6_lo: GpuBuf,
+    w_q6_hi: GpuBuf,
+    w_scale_g64: GpuBuf,
+    w_res_norm_int6: GpuBuf,
+    ws_ub: GpuBuf,
+    ws_lb: GpuBuf,
+    ws_meta: GpuBuf,
+    ws_cand_ids: GpuBuf,
+    ws_cand_vals: GpuBuf,
+}
+
 pub struct Qwen4Model {
     pub drv: Arc<CudaDriver>,
     pub k: Arc<AikoKernels>,
@@ -494,14 +528,20 @@ pub struct Qwen4Model {
     pub done_waiter: StreamWaiter,
     pub w: Qwen4LoadedWeights,
     c12: Q4C12Weights,
+    screened_lm: Option<Q4ScreenedLmHead>,
     max_gemv_m: i32,
     moe_grouped_min_m: i32,
+    use_moe_dedup_smallm: bool,
     use_moe_cutlass: bool,
     moe_cutlass_min_m: i32,
     use_mhc_fused: bool,
+    mhc_fused_max_m: i32,
     use_mhc_up_mma: bool,
+    use_mhc_up_mma_small: bool,
+    use_mhc_di_mma: bool,
     use_gdn_wy: bool,
     use_qsa_wmma: bool,
+    df2_screened_lm_head: bool,
     pub dflash: Option<DFlash2State>,
     pub last_df_tokens: Vec<u32>,
     // State pools (allocated with `state_slots + 1` so the last slot is a safe dummy pad slot!)
@@ -522,6 +562,7 @@ pub struct Qwen4Model {
     graph_disabled: bool,
     // CUDA graph caches
     decode_bs1_graphs: HashMap<u8, crate::kernels_ffi::CudaGraphExec>,
+    decode_bs1_body_graphs: HashMap<u8, crate::kernels_ffi::CudaGraphExec>,
     dflash_verify_graphs: HashMap<u8, crate::kernels_ffi::CudaGraphExec>,
     batch_decode_graphs: HashMap<(usize, u8), crate::kernels_ffi::CudaGraphExec>,
     // Scratch buffers
@@ -613,6 +654,7 @@ impl Drop for Qwen4Model {
             let _ = self.drv.sync_stream(self.stream);
         }
         self.decode_bs1_graphs.clear();
+        self.decode_bs1_body_graphs.clear();
         self.dflash_verify_graphs.clear();
         self.batch_decode_graphs.clear();
         if let Some(ref mut df) = self.dflash {
@@ -646,7 +688,7 @@ impl Qwen4Model {
         let hc = tc.hc_count;
         let hc_lr = tc.hc_lowrank;
         let h_d = h * hc;
-        let max_t = max_t.clamp(256, 8192);
+        let max_t = max_t.clamp(256, 24576);
         let max_df_m = 16usize;
         let gdn_qkv_dim = tc.gdn_qkv_dim();
         let gdn_v_dim = tc.gdn_value_dim();
@@ -713,16 +755,24 @@ impl Qwen4Model {
                 .ok()
                 .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         };
-        let use_moe_cutlass = env_on("AIKO_Q4_MOE_CUTLASS_NVFP4");
         let env_opt_in = |name: &str| -> bool {
             std::env::var(name)
                 .ok()
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         };
+        let use_moe_dedup_smallm = env_opt_in("AIKO_Q4_MOE_DEDUP_SMALLM");
+        let use_moe_cutlass = env_on("AIKO_Q4_MOE_CUTLASS_NVFP4");
         let use_mhc_fused = env_on("AIKO_Q4_MHC_FUSED");
+        let mhc_fused_max_m: i32 = std::env::var("AIKO_Q4_MHC_FUSED_MAX_M")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
         let use_mhc_up_mma = env_opt_in("AIKO_Q4_MHC_UP_MMA");
+        let use_mhc_up_mma_small = env_on("AIKO_Q4_MHC_UP_MMA_SMALL");
+        let use_mhc_di_mma = env_on("AIKO_Q4_MHC_DI_MMA");
         let use_gdn_wy = env_opt_in("AIKO_Q4_GDN_WY");
         let use_qsa_wmma = env_opt_in("AIKO_Q4_QSA_WMMA");
+        let df2_screened_lm_head = env_opt_in("AIKO_Q4_DF2_SCREENED_LM_HEAD");
 
         let lt_ws = drv.alloc(32 * 1024 * 1024)?;
         let (cu_free, cu_total) = drv.mem_get_info()?;
@@ -830,7 +880,7 @@ impl Qwen4Model {
         let topk_ids = drv.alloc(max_t * topk * 4)?;
         let topk_w = drv.alloc(max_t * topk * 4)?;
         let moe_inter = drv.alloc(max_t * topk * inter * 2)?;
-        let moe_u_bf16 = drv.alloc(max_t * topk * inter * 2)?;
+        let moe_u_bf16 = drv.alloc(max_t * topk * (2 * inter) * 2)?;
         let moe_down_sorted = drv.alloc(max_t * topk * h * 2)?;
         let moe_total = max_t * topk;
         let moe_max_tiles = moe_total.div_ceil(16) + n_experts;
@@ -884,6 +934,60 @@ impl Qwen4Model {
         let pin_filter = drv.alloc_pinned(std::mem::size_of::<AikoSampleFilterOut>())?;
         let pin_topk = drv.alloc_pinned(2 * Q4_MAX_BATCH_SEQS * 32 * 4)?;
 
+        let scr_enabled = std::env::var("AIKO_Q4_SCREENED_LM_HEAD")
+            .ok()
+            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
+        let screened_lm = if scr_enabled
+            && (h & 63) == 0
+            && k.screened_lm_head_topk_f32.is_some()
+            && k.screened_lm_head_minp_filter_f32.is_some()
+            && k.screened_lm_head_dflash2_verify_f32.is_some()
+        {
+            let t_scr = std::time::Instant::now();
+            let scr_m = max_df_m.max(8);
+            let w_q6_lo = drv.alloc(vocab * (h / 2))?;
+            let w_q6_hi = drv.alloc(vocab * (h / 4))?;
+            let w_scale_g64 = drv.alloc(vocab * (h / 64) * 2)?;
+            let w_res_norm_int6 = drv.alloc(vocab * 4)?;
+            k.check("q4_prepare_screen_int6", unsafe {
+                (k.lm_head_prepare_screen_int6)(
+                    w.lm_head.ptr,
+                    w_q6_lo.ptr,
+                    w_q6_hi.ptr,
+                    w_scale_g64.ptr,
+                    w_res_norm_int6.ptr,
+                    vocab as i32,
+                    h as i32,
+                    stream,
+                )
+            })?;
+            drv.sync_stream(stream)?;
+            let ws_ub = drv.alloc(scr_m * vocab * 4)?;
+            let ws_lb = drv.alloc(scr_m * vocab * 4)?;
+            let ws_meta = drv.alloc(3 * scr_m * 4)?;
+            let ws_cand_ids = drv.alloc(scr_m * vocab * 4)?;
+            let ws_cand_vals = drv.alloc(scr_m * vocab * 4)?;
+            eprintln!(
+                "[aiko-infer][Qwen4] Prepared 100% lossless INT6-g64 screened LM head ({:.1} MiB weights) in {:.2}s",
+                (w_q6_lo.bytes + w_q6_hi.bytes + w_scale_g64.bytes + w_res_norm_int6.bytes) as f64
+                    / (1024.0 * 1024.0),
+                t_scr.elapsed().as_secs_f64()
+            );
+            Some(Q4ScreenedLmHead {
+                w_q6_lo,
+                w_q6_hi,
+                w_scale_g64,
+                w_res_norm_int6,
+                ws_ub,
+                ws_lb,
+                ws_meta,
+                ws_cand_ids,
+                ws_cand_vals,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             drv,
             k,
@@ -892,14 +996,20 @@ impl Qwen4Model {
             done_waiter,
             w,
             c12,
+            screened_lm,
             max_gemv_m,
             moe_grouped_min_m,
+            use_moe_dedup_smallm,
             use_moe_cutlass,
             moe_cutlass_min_m,
             use_mhc_fused,
+            mhc_fused_max_m,
             use_mhc_up_mma,
+            use_mhc_up_mma_small,
+            use_mhc_di_mma,
             use_gdn_wy,
             use_qsa_wmma,
+            df2_screened_lm_head,
             dflash,
             last_df_tokens: Vec::new(),
             gdn_conv,
@@ -918,6 +1028,7 @@ impl Qwen4Model {
             max_t,
             graph_disabled,
             decode_bs1_graphs: HashMap::new(),
+            decode_bs1_body_graphs: HashMap::new(),
             dflash_verify_graphs: HashMap::new(),
             batch_decode_graphs: HashMap::new(),
             lt_ws,
@@ -1122,7 +1233,7 @@ impl Qwen4Model {
                 )
             })?;
         }
-        if self.use_mhc_fused && m <= 12 && hc_lr == 256 {
+        if self.use_mhc_fused && m <= self.mhc_fused_max_m && hc_lr == 256 {
             if let (Some(di_c12), Some(up_c12)) = (down_inject_c12, up_c12) {
                 self.k.check("q4_mhc_di_c12", unsafe {
                     (self.q4k.mhc_down_inject_silu_c12)(
@@ -1152,29 +1263,75 @@ impl Qwen4Model {
                 });
             }
         }
-        self.q4_linear(
-            "q4_hc_down_inj",
-            self.hc_fused.ptr,
-            self.r_norm.ptr,
-            down_inject_ptr,
-            down_inject_c12,
-            m,
-            hc_lr + hc,
-            h_d,
-            false,
-        )?;
-        self.k.check("q4_split_hc_di", unsafe {
-            (self.q4k.split_hc_down_inject)(
-                self.hc_lo.ptr,
-                self.hc_inject.ptr,
+        if self.use_mhc_di_mma && (2..=16).contains(&m) && (h_d & 2047) == 0 {
+            if let Some(di_mma) = self.q4k.mhc_down_inject_silu_mma {
+                self.k.check("q4_mhc_di_mma", unsafe {
+                    di_mma(
+                        self.hc_lo.ptr,
+                        self.hc_inject.ptr,
+                        self.hc_fused.ptr,
+                        self.r_norm.ptr,
+                        down_inject_ptr,
+                        m,
+                        hc_lr,
+                        hc,
+                        h_d,
+                        self.stream,
+                    )
+                })?;
+            } else {
+                self.q4_linear(
+                    "q4_hc_down_inj",
+                    self.hc_fused.ptr,
+                    self.r_norm.ptr,
+                    down_inject_ptr,
+                    down_inject_c12,
+                    m,
+                    hc_lr + hc,
+                    h_d,
+                    false,
+                )?;
+                self.k.check("q4_split_hc_di", unsafe {
+                    (self.q4k.split_hc_down_inject)(
+                        self.hc_lo.ptr,
+                        self.hc_inject.ptr,
+                        self.hc_fused.ptr,
+                        m,
+                        hc_lr,
+                        hc,
+                        self.stream,
+                    )
+                })?;
+            }
+        } else {
+            self.q4_linear(
+                "q4_hc_down_inj",
                 self.hc_fused.ptr,
+                self.r_norm.ptr,
+                down_inject_ptr,
+                down_inject_c12,
                 m,
-                hc_lr,
-                hc,
-                self.stream,
-            )
-        })?;
-        if self.use_mhc_up_mma && hc == 4 && hc_lr == 256 && (h & 63) == 0 {
+                hc_lr + hc,
+                h_d,
+                false,
+            )?;
+            self.k.check("q4_split_hc_di", unsafe {
+                (self.q4k.split_hc_down_inject)(
+                    self.hc_lo.ptr,
+                    self.hc_inject.ptr,
+                    self.hc_fused.ptr,
+                    m,
+                    hc_lr,
+                    hc,
+                    self.stream,
+                )
+            })?;
+        }
+        if (self.use_mhc_up_mma || (self.use_mhc_up_mma_small && m <= 16))
+            && hc == 4
+            && hc_lr == 256
+            && (h & 63) == 0
+        {
             return self.k.check("q4_mhc_up_pre_mma", unsafe {
                 (self.q4k.mhc_up_pre_gated_mma)(
                     self.mixed.ptr,
@@ -1234,7 +1391,7 @@ impl Qwen4Model {
                 )
             })?;
         }
-        if self.use_mhc_fused && m <= 12 && hc_lr == 256 {
+        if self.use_mhc_fused && m <= self.mhc_fused_max_m && hc_lr == 256 {
             if let (Some(di_c12), Some(up_c12)) =
                 (self.c12.final_hc_down.as_ref(), self.c12.final_hc_up.as_ref())
             {
@@ -1266,21 +1423,59 @@ impl Qwen4Model {
                 });
             }
         }
-        self.q4_linear(
-            "q4_hc_down_f",
-            self.hc_lo.ptr,
-            self.r_norm.ptr,
-            self.w.final_hc_down.ptr,
-            self.c12.final_hc_down.as_ref(),
-            m,
-            hc_lr,
-            h_d,
-            false,
-        )?;
-        self.k.check("q4_hc_silu_f", unsafe {
-            (self.q4k.mhc_down_silu)(self.hc_lo.ptr, (m as i64) * (hc_lr as i64), hc, self.stream)
-        })?;
-        if self.use_mhc_up_mma && hc == 4 && hc_lr == 256 && (h & 63) == 0 {
+        if self.use_mhc_di_mma && (2..=16).contains(&m) && (h_d & 2047) == 0 {
+            if let Some(di_mma) = self.q4k.mhc_down_inject_silu_mma {
+                self.k.check("q4_mhc_di_mma_f", unsafe {
+                    di_mma(
+                        self.hc_lo.ptr,
+                        0,
+                        self.hc_fused.ptr,
+                        self.r_norm.ptr,
+                        self.w.final_hc_down.ptr,
+                        m,
+                        hc_lr,
+                        hc,
+                        h_d,
+                        self.stream,
+                    )
+                })?;
+            } else {
+                self.q4_linear(
+                    "q4_hc_down_f",
+                    self.hc_lo.ptr,
+                    self.r_norm.ptr,
+                    self.w.final_hc_down.ptr,
+                    self.c12.final_hc_down.as_ref(),
+                    m,
+                    hc_lr,
+                    h_d,
+                    false,
+                )?;
+                self.k.check("q4_hc_silu_f", unsafe {
+                    (self.q4k.mhc_down_silu)(self.hc_lo.ptr, (m as i64) * (hc_lr as i64), hc, self.stream)
+                })?;
+            }
+        } else {
+            self.q4_linear(
+                "q4_hc_down_f",
+                self.hc_lo.ptr,
+                self.r_norm.ptr,
+                self.w.final_hc_down.ptr,
+                self.c12.final_hc_down.as_ref(),
+                m,
+                hc_lr,
+                h_d,
+                false,
+            )?;
+            self.k.check("q4_hc_silu_f", unsafe {
+                (self.q4k.mhc_down_silu)(self.hc_lo.ptr, (m as i64) * (hc_lr as i64), hc, self.stream)
+            })?;
+        }
+        if (self.use_mhc_up_mma || (self.use_mhc_up_mma_small && m <= 16))
+            && hc == 4
+            && hc_lr == 256
+            && (h & 63) == 0
+        {
             return self.k.check("q4_mhc_up_pre_mma_f", unsafe {
                 (self.q4k.mhc_up_pre_gated_mma)(
                     self.mixed.ptr,
@@ -1319,7 +1514,22 @@ impl Qwen4Model {
         })
     }
 
-    /// CUDA-graph-safe body executing all 40 layers + final readout + LM head!
+    #[inline]
+    fn screened_lm_head_ptrs(&self) -> Option<DFlash2ScreenedLmHead> {
+        self.screened_lm.as_ref().map(|s| DFlash2ScreenedLmHead {
+            w_q6_lo: s.w_q6_lo.ptr,
+            w_q6_hi: s.w_q6_hi.ptr,
+            w_scale_g64: s.w_scale_g64.ptr,
+            w_res_norm_int6: s.w_res_norm_int6.ptr,
+            ws_ub_f32: s.ws_ub.ptr,
+            ws_lb_f32: s.ws_lb.ptr,
+            ws_meta_u32: s.ws_meta.ptr,
+            ws_cand_ids_i32: s.ws_cand_ids.ptr,
+            ws_cand_vals_f32: s.ws_cand_vals.ptr,
+        })
+    }
+
+    /// CUDA-graph-safe body executing all 40 layers + final readout + optional LM head!
     /// Assumes `ids_dev`, `pos_dev`, `slots_dev`, `tok_seq_dev`, `prev_slots_dev`,
     /// `dst_slots_dev`, `ple_slots_dev`, `bt_dev`, and `ple_emb_dev` are already uploaded.
     #[allow(clippy::too_many_arguments)]
@@ -1334,6 +1544,8 @@ impl Qwen4Model {
         use_sparse_qsa: bool,
         ple_inline_fn: Option<&dyn Fn() -> Result<(), String>>,
         varlen_prefill_b: Option<i32>,
+        skip_lm_head: bool,
+        inline_snap: Option<(i32, i32)>,
     ) -> Result<(), String> {
         let tc = &self.w.cfg.text_config;
         let h = tc.hidden_size as i32;
@@ -1441,6 +1653,33 @@ impl Qwen4Model {
                                 self.stream,
                             )
                         })
+                    } else if let (Some((snap_t, snap_sl)), Some(ple_snap)) =
+                        (inline_snap, self.q4k.ple_postops_devslot_snap)
+                    {
+                        self.k.check("q4_ple_postops_ds_snap", unsafe {
+                            ple_snap(
+                                self.r_buf.ptr,
+                                self.ple_history.ptr,
+                                ple_slots_ptr,
+                                self.ple_gate_tmp.ptr,
+                                self.ple_norm_gated.ptr,
+                                self.ple_key.ptr,
+                                self.ple_val.ptr,
+                                self.r_buf.ptr,
+                                pw.norm_key.ptr,
+                                pw.norm_query.ptr,
+                                pw.norm_conv.ptr,
+                                pw.conv1d.ptr,
+                                b_cnt,
+                                t_per_seq,
+                                h,
+                                hc,
+                                eps,
+                                snap_t,
+                                snap_sl,
+                                self.stream,
+                            )
+                        })
                     } else {
                         self.k.check("q4_ple_postops_ds", unsafe {
                             (self.q4k.ple_postops_devslot)(
@@ -1522,6 +1761,38 @@ impl Qwen4Model {
                                     h_v,
                                     self.gdn_repeat_interleave,
                                     eps,
+                                    self.stream,
+                                )
+                            })
+                        } else if let (Some((snap_t, snap_sl)), Some(gdn_snap)) =
+                            (inline_snap, self.q4k.gdn_forward_devslot_strided_snap)
+                        {
+                            self.k.check("q4_gdn_devslot_strided_snap", unsafe {
+                                gdn_snap(
+                                    self.gdn_out_bf16.ptr,
+                                    self.gdn_conv[gdn_idx].ptr,
+                                    self.gdn_ssm[gdn_idx].ptr,
+                                    self.gdn_qkv_silu_f32.ptr,
+                                    self.gdn_g_tmp.ptr,
+                                    self.gdn_beta_tmp.ptr,
+                                    self.gdn_ssm_out_f32.ptr,
+                                    self.gdn_in_fused.ptr,
+                                    gw.conv1d.ptr,
+                                    gw.dt_bias.ptr,
+                                    gw.a_log.ptr,
+                                    gw.norm.ptr,
+                                    prev_slots_ptr,
+                                    dst_slots_ptr,
+                                    b_cnt,
+                                    t_per_seq,
+                                    h_k,
+                                    h_v,
+                                    i32::from(has_init),
+                                    i32::from(slot_per_tok),
+                                    self.gdn_repeat_interleave,
+                                    eps,
+                                    snap_t,
+                                    snap_sl,
                                     self.stream,
                                 )
                             })
@@ -1769,79 +2040,134 @@ impl Qwen4Model {
                     let act_ids_p = mb + ((4 * n_exp + 2) as u64) * 4;
                     let prob_gu_p = mb + ((5 * n_exp + 2) as u64) * 4;
                     let prob_dn_p = mb + ((8 * n_exp + 2) as u64) * 4;
-                    self.k.check("q4_moe_nvfp4_meta_sq", unsafe {
-                        (self.q4k.moe_nvfp4_meta_scatter_quant)(
-                            self.moe_a_fp4.ptr,
-                            self.moe_a_sf.ptr,
-                            mb,
-                            self.mixed.ptr,
-                            self.topk_ids.ptr,
-                            mw.inv_in_gu.ptr,
-                            m_i,
-                            n_exp,
-                            topk,
-                            h,
-                            inter,
-                            self.stream,
-                        )
-                    })?;
-                    self.k.check("q4_cutlass_nvfp4_gate", unsafe {
-                        (self.q4k.cutlass_nvfp4_group_mm)(
-                            self.moe_inter.ptr,
-                            self.moe_a_fp4.ptr,
-                            mw.w_gate.ptr,
-                            self.moe_a_sf.ptr,
-                            mw.s_gate_swz.ptr,
-                            mw.alpha_gate.ptr,
-                            prob_gu_p,
-                            exp_off_p,
-                            sf_off_p,
-                            act_ids_p,
-                            n_exp,
-                            s_tot,
-                            inter,
-                            h,
-                            self.moe_cutlass_ws.ptr,
-                            self.moe_cutlass_ws.bytes as u64,
-                            self.stream,
-                        )
-                    })?;
-                    self.k.check("q4_cutlass_nvfp4_up", unsafe {
-                        (self.q4k.cutlass_nvfp4_group_mm)(
-                            self.moe_u_bf16.ptr,
-                            self.moe_a_fp4.ptr,
-                            mw.w_up.ptr,
-                            self.moe_a_sf.ptr,
-                            mw.s_up_swz.ptr,
-                            mw.alpha_up.ptr,
-                            prob_gu_p,
-                            exp_off_p,
-                            sf_off_p,
-                            act_ids_p,
-                            n_exp,
-                            s_tot,
-                            inter,
-                            h,
-                            self.moe_cutlass_ws.ptr,
-                            self.moe_cutlass_ws.bytes as u64,
-                            self.stream,
-                        )
-                    })?;
-                    self.k.check("q4_moe_nvfp4_silu_mul_q", unsafe {
-                        (self.q4k.moe_nvfp4_silu_mul_quant)(
-                            self.moe_h_fp4.ptr,
-                            self.moe_h_sf.ptr,
-                            self.moe_inter.ptr,
-                            self.moe_u_bf16.ptr,
-                            mw.inv_in_down.ptr,
-                            mb,
-                            m_i,
-                            n_exp,
-                            topk,
-                            inter,
-                            self.stream,
-                        )
-                    })?;
+                    if let Some(silu_fused) = self.q4k.moe_nvfp4_silu_mul_quant_fused {
+                        self.k.check("q4_moe_nvfp4_meta_sq_fused", unsafe {
+                            (self.q4k.moe_nvfp4_meta_scatter_quant)(
+                                self.moe_a_fp4.ptr,
+                                self.moe_a_sf.ptr,
+                                mb,
+                                self.mixed.ptr,
+                                self.topk_ids.ptr,
+                                mw.inv_in_gu.ptr,
+                                m_i,
+                                n_exp,
+                                topk,
+                                h,
+                                -inter,
+                                self.stream,
+                            )
+                        })?;
+                        self.k.check("q4_cutlass_nvfp4_gate_up", unsafe {
+                            (self.q4k.cutlass_nvfp4_group_mm)(
+                                self.moe_u_bf16.ptr,
+                                self.moe_a_fp4.ptr,
+                                mw.w_gate_up.ptr,
+                                self.moe_a_sf.ptr,
+                                mw.s_gate_up_swz.ptr,
+                                mw.alpha_gate.ptr,
+                                prob_gu_p,
+                                exp_off_p,
+                                sf_off_p,
+                                act_ids_p,
+                                n_exp,
+                                s_tot,
+                                2 * inter,
+                                h,
+                                self.moe_cutlass_ws.ptr,
+                                self.moe_cutlass_ws.bytes as u64,
+                                self.stream,
+                            )
+                        })?;
+                        self.k.check("q4_moe_nvfp4_silu_mul_qf", unsafe {
+                            silu_fused(
+                                self.moe_h_fp4.ptr,
+                                self.moe_h_sf.ptr,
+                                self.moe_u_bf16.ptr,
+                                mw.u_ratio_gu.ptr,
+                                mw.inv_in_down.ptr,
+                                mb,
+                                m_i,
+                                n_exp,
+                                topk,
+                                inter,
+                                self.stream,
+                            )
+                        })?;
+                    } else {
+                        self.k.check("q4_moe_nvfp4_meta_sq", unsafe {
+                            (self.q4k.moe_nvfp4_meta_scatter_quant)(
+                                self.moe_a_fp4.ptr,
+                                self.moe_a_sf.ptr,
+                                mb,
+                                self.mixed.ptr,
+                                self.topk_ids.ptr,
+                                mw.inv_in_gu.ptr,
+                                m_i,
+                                n_exp,
+                                topk,
+                                h,
+                                inter,
+                                self.stream,
+                            )
+                        })?;
+                        self.k.check("q4_cutlass_nvfp4_gate", unsafe {
+                            (self.q4k.cutlass_nvfp4_group_mm)(
+                                self.moe_inter.ptr,
+                                self.moe_a_fp4.ptr,
+                                mw.w_gate.ptr,
+                                self.moe_a_sf.ptr,
+                                mw.s_gate_swz.ptr,
+                                mw.alpha_gate.ptr,
+                                prob_gu_p,
+                                exp_off_p,
+                                sf_off_p,
+                                act_ids_p,
+                                n_exp,
+                                s_tot,
+                                inter,
+                                h,
+                                self.moe_cutlass_ws.ptr,
+                                self.moe_cutlass_ws.bytes as u64,
+                                self.stream,
+                            )
+                        })?;
+                        self.k.check("q4_cutlass_nvfp4_up", unsafe {
+                            (self.q4k.cutlass_nvfp4_group_mm)(
+                                self.moe_u_bf16.ptr,
+                                self.moe_a_fp4.ptr,
+                                mw.w_up.ptr,
+                                self.moe_a_sf.ptr,
+                                mw.s_up_swz.ptr,
+                                mw.alpha_up.ptr,
+                                prob_gu_p,
+                                exp_off_p,
+                                sf_off_p,
+                                act_ids_p,
+                                n_exp,
+                                s_tot,
+                                inter,
+                                h,
+                                self.moe_cutlass_ws.ptr,
+                                self.moe_cutlass_ws.bytes as u64,
+                                self.stream,
+                            )
+                        })?;
+                        self.k.check("q4_moe_nvfp4_silu_mul_q", unsafe {
+                            (self.q4k.moe_nvfp4_silu_mul_quant)(
+                                self.moe_h_fp4.ptr,
+                                self.moe_h_sf.ptr,
+                                self.moe_inter.ptr,
+                                self.moe_u_bf16.ptr,
+                                mw.inv_in_down.ptr,
+                                mb,
+                                m_i,
+                                n_exp,
+                                topk,
+                                inter,
+                                self.stream,
+                            )
+                        })?;
+                    }
                     self.k.check("q4_cutlass_nvfp4_down", unsafe {
                         (self.q4k.cutlass_nvfp4_group_mm)(
                             self.moe_down_sorted.ptr,
@@ -1876,7 +2202,9 @@ impl Qwen4Model {
                             self.stream,
                         )
                     })
-                } else if m_i >= self.moe_grouped_min_m {
+                } else if m_i >= self.moe_grouped_min_m
+                    || (self.use_moe_dedup_smallm && (2..=8).contains(&m_i))
+                {
                     self.k.check("q4_nvfp4_moe_grouped", unsafe {
                         (self.q4k.nvfp4_moe_grouped)(
                             self.block_out.ptr,
@@ -1984,6 +2312,9 @@ impl Qwen4Model {
         let final_norm_done = r_norm_ready;
         pspan(2, &mut || self.hc_pre_read_final(m_i, final_norm_done))?;
 
+        if skip_lm_head {
+            return Ok(());
+        }
         let vocab = tc.vocab_size as i32;
         pspan(11, &mut || {
             if lm_head_all_rows {
@@ -2115,6 +2446,40 @@ impl Qwen4Model {
         lm_head_all_rows: bool,
         capture_dflash_taps: bool,
     ) -> Result<(), String> {
+        self.forward_chunk_ex(
+            tokens,
+            positions,
+            slots,
+            block_table,
+            prev_tokens,
+            prev_slot,
+            dst_slots,
+            has_init,
+            slot_per_tok,
+            lm_head_all_rows,
+            capture_dflash_taps,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chunk_ex(
+        &mut self,
+        tokens: &[u32],
+        positions: &[i32],
+        slots: &[i32],
+        block_table: &[i32],
+        prev_tokens: [i64; PLE_NGRAM_SIZE - 1],
+        prev_slot: i32,
+        dst_slots: &[i32],
+        has_init: bool,
+        slot_per_tok: bool,
+        lm_head_all_rows: bool,
+        capture_dflash_taps: bool,
+        skip_lm_head: bool,
+        inline_snap: Option<(i32, i32)>,
+    ) -> Result<(), String> {
         let m = tokens.len();
         if m == 0 || m > self.max_t {
             return Err(format!("Qwen4 invalid chunk len {m} (max_t={})", self.max_t));
@@ -2187,21 +2552,37 @@ impl Qwen4Model {
         self.sync_bt_lane(0, block_table)?;
 
         // Fast CUDA-graph path for solo BS=1 decode (`m == 1`, `has_init`, `!lm_head_all_rows`, `!capture_dflash_taps`).
-        let can_graph_bs1 = !self.graph_disabled && m == 1 && has_init && !slot_per_tok && !lm_head_all_rows && !capture_dflash_taps;
+        let can_graph_bs1 = !self.graph_disabled
+            && m == 1
+            && has_init
+            && !slot_per_tok
+            && !lm_head_all_rows
+            && !capture_dflash_taps
+            && inline_snap.is_none();
         if can_graph_bs1 {
             self.upload_ple_rows(tokens, prev_tokens)?;
             let bucket = u8::from(use_sparse);
-            if let Some(g) = self.decode_bs1_graphs.get(&bucket) {
+            let graphs = if skip_lm_head {
+                &mut self.decode_bs1_body_graphs
+            } else {
+                &mut self.decode_bs1_graphs
+            };
+            if let Some(g) = graphs.get(&bucket) {
                 return g.launch(self.stream);
             }
-            self.enqueue_body(1, 1, true, false, false, false, use_sparse, None, None)?;
+            self.enqueue_body(1, 1, true, false, false, false, use_sparse, None, None, skip_lm_head, None)?;
             self.drv.sync_stream(self.stream)?;
             self.drv.begin_capture(self.stream)?;
-            let cap = self.enqueue_body(1, 1, true, false, false, false, use_sparse, None, None);
+            let cap = self.enqueue_body(1, 1, true, false, false, false, use_sparse, None, None, skip_lm_head, None);
             let g = self.drv.end_capture_instantiate(self.stream)?;
             cap?;
-            self.decode_bs1_graphs.insert(bucket, g);
-            eprintln!("[aiko-infer][Qwen4] Captured decode_bs1 CUDA graph (sparse={use_sparse})");
+            if skip_lm_head {
+                self.decode_bs1_body_graphs.insert(bucket, g);
+                eprintln!("[aiko-infer][Qwen4] Captured decode_bs1_body CUDA graph (sparse={use_sparse})");
+            } else {
+                self.decode_bs1_graphs.insert(bucket, g);
+                eprintln!("[aiko-infer][Qwen4] Captured decode_bs1 CUDA graph (sparse={use_sparse})");
+            }
             return Ok(());
         }
 
@@ -2219,6 +2600,8 @@ impl Qwen4Model {
             use_sparse,
             None,
             None,
+            skip_lm_head,
+            inline_snap,
         )?;
         if let Some(ref prof) = self.prof {
             let _ = self.drv.sync_stream(self.stream);
@@ -2243,7 +2626,11 @@ impl Qwen4Model {
         }
         if b_cnt == 1 {
             let s = &seqs[0];
-            self.forward_chunk(
+            let can_screen_solo = self.screened_lm.is_some()
+                && (s.temp <= 0.0
+                    || (s.top_k > 0 && s.top_k <= 32)
+                    || (s.top_k == 0 && (s.top_p <= 0.0 || s.top_p >= 1.0) && s.min_p > 0.0));
+            self.forward_chunk_ex(
                 &[s.tok],
                 &[s.pos],
                 &[s.kv_slot],
@@ -2255,8 +2642,14 @@ impl Qwen4Model {
                 false,
                 false,
                 false,
+                can_screen_solo,
+                None,
             )?;
-            let tok = self.sample_last_full(s.temp, s.min_p, s.top_k, s.top_p, s.seed, (s.pos + 1) as i64)?;
+            let tok = if can_screen_solo {
+                self.sample_solo_screened(s.temp, s.min_p, s.top_k, s.top_p, s.seed, (s.pos + 1) as i64)?
+            } else {
+                self.sample_last_full(s.temp, s.min_p, s.top_k, s.top_p, s.seed, (s.pos + 1) as i64)?
+            };
             out_tokens.clear();
             out_tokens.push(tok);
             return Ok(());
@@ -2317,10 +2710,10 @@ impl Qwen4Model {
             if let Some(g) = self.batch_decode_graphs.get(&gkey) {
                 g.launch(self.stream)?;
             } else {
-                self.enqueue_body(b_pad as i32, 1, true, false, true, false, use_sparse, None, None)?;
+                self.enqueue_body(b_pad as i32, 1, true, false, true, false, use_sparse, None, None, false, None)?;
                 self.drv.sync_stream(self.stream)?;
                 self.drv.begin_capture(self.stream)?;
-                let cap = self.enqueue_body(b_pad as i32, 1, true, false, true, false, use_sparse, None, None);
+                let cap = self.enqueue_body(b_pad as i32, 1, true, false, true, false, use_sparse, None, None, false, None);
                 let g = self.drv.end_capture_instantiate(self.stream)?;
                 cap?;
                 self.batch_decode_graphs.insert(gkey, g);
@@ -2330,7 +2723,7 @@ impl Qwen4Model {
             if let Some(ref prof) = self.prof {
                 prof.reset();
             }
-            self.enqueue_body(b_pad as i32, 1, true, false, true, false, use_sparse, None, None)?;
+            self.enqueue_body(b_pad as i32, 1, true, false, true, false, use_sparse, None, None, false, None)?;
         }
 
         // Batched GPU Top-K sampling across all B sequences in 1 launch (<= 256 B/seq D2H!).
@@ -2433,6 +2826,147 @@ impl Qwen4Model {
             std::ptr::read_unaligned(self.pin_filter.as_slice().as_ptr().cast::<AikoSampleFilterOut>())
         };
         Ok(out)
+    }
+
+    /// 100% lossless INT6-g64 screened LM head sampling for solo M=1 decode (`self.mixed[0, H]`).
+    fn sample_solo_screened(
+        &mut self,
+        temp: f32,
+        min_p: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+        pos: i64,
+    ) -> Result<u32, String> {
+        let scr = self.screened_lm_head_ptrs().expect("screened_lm");
+        let vocab = self.w.cfg.text_config.vocab_size;
+        let h = self.w.cfg.text_config.hidden_size as i32;
+        if temp <= 0.0 || (top_k > 0 && top_k <= 32) {
+            let k_eff = if temp <= 0.0 { 1 } else { top_k };
+            let scr_topk = self
+                .k
+                .screened_lm_head_topk_f32
+                .ok_or_else(|| "missing screened_lm_head_topk_f32".to_string())?;
+            let n_b = k_eff * 4;
+            let vals_dev = self.sample_topk_dev.ptr + n_b as u64;
+            let kth_ids = self.sample_topk_dev.ptr + (Q4_MAX_BATCH_SEQS * 32 * 4) as u64;
+            let kth_vals = kth_ids + 32 * 4;
+            self.k.check("q4_solo_scr_topk", unsafe {
+                scr_topk(
+                    self.sample_topk_dev.ptr,
+                    vals_dev,
+                    self.mixed.ptr,
+                    self.w.lm_head.ptr,
+                    scr.w_q6_lo,
+                    scr.w_q6_hi,
+                    scr.w_scale_g64,
+                    scr.w_res_norm_int6,
+                    scr.ws_ub_f32,
+                    scr.ws_lb_f32,
+                    scr.ws_meta_u32,
+                    self.sample_part_ids.ptr,
+                    self.sample_part_vals.ptr,
+                    kth_ids,
+                    kth_vals,
+                    scr.ws_cand_ids_i32,
+                    scr.ws_cand_vals_f32,
+                    1,
+                    vocab as i32,
+                    h,
+                    k_eff as i32,
+                    self.stream,
+                )
+            })?;
+            let read_b = if temp <= 0.0 { 4 } else { 2 * n_b };
+            self.drv.dtoh(
+                &mut self.pin_topk.as_mut_slice()[..read_b],
+                self.sample_topk_dev.ptr,
+                self.stream,
+            )?;
+            self.wait_stream()?;
+            let pin_raw = self.pin_topk.as_slice();
+            if temp <= 0.0 {
+                let id = i32::from_le_bytes(pin_raw[..4].try_into().unwrap());
+                return Ok(id.max(0) as u32);
+            }
+            let ids: &[i32] = unsafe { std::slice::from_raw_parts(pin_raw.as_ptr().cast(), k_eff) };
+            let vals: &[f32] =
+                unsafe { std::slice::from_raw_parts(pin_raw[n_b..].as_ptr().cast(), k_eff) };
+            return Ok(sample_from_sorted_topk(ids, vals, temp, min_p, top_p, seed, pos));
+        }
+
+        // Non-greedy `min_p` filter (`top_k == 0, top_p == 1.0, min_p > 0.0`)
+        let scr_minp = self
+            .k
+            .screened_lm_head_minp_filter_f32
+            .ok_or_else(|| "missing screened_lm_head_minp_filter_f32".to_string())?;
+        let inv_t = 1.0 / temp;
+        let min_p_cut = min_p.ln();
+        self.k.check("q4_solo_scr_minp", unsafe {
+            scr_minp(
+                self.filter_out_dev.ptr,
+                self.mixed.ptr,
+                self.w.lm_head.ptr,
+                scr.w_q6_lo,
+                scr.w_q6_hi,
+                scr.w_scale_g64,
+                scr.w_res_norm_int6,
+                scr.ws_ub_f32,
+                scr.ws_meta_u32,
+                scr.ws_cand_ids_i32,
+                scr.ws_cand_vals_f32,
+                vocab as i32,
+                h,
+                inv_t,
+                min_p_cut,
+                self.stream,
+            )
+        })?;
+        let sz = std::mem::size_of::<AikoSampleFilterOut>();
+        self.drv.dtoh(
+            &mut self.pin_filter.as_mut_slice()[..sz],
+            self.filter_out_dev.ptr,
+            self.stream,
+        )?;
+        self.wait_stream()?;
+        let filt = unsafe {
+            std::ptr::read_unaligned(self.pin_filter.as_slice().as_ptr().cast::<AikoSampleFilterOut>())
+        };
+        if filt.overflow == 0 && filt.count > 0 {
+            let n = (filt.count as usize).min(filt.ids.len());
+            let mut sum_w = 0.0_f32;
+            let zmax = filt.max_logit;
+            let mut probs = vec![0.0_f32; n];
+            for (i, p) in probs.iter_mut().enumerate() {
+                let w = ((filt.logits[i] - zmax) * inv_t).exp();
+                *p = w;
+                sum_w += w;
+            }
+            let u = splitmix_u01(seed, pos);
+            let mut cdf = 0.0_f64;
+            if sum_w > 0.0 {
+                for (i, &w) in probs.iter().enumerate() {
+                    cdf += (w / sum_w) as f64;
+                    if u <= cdf {
+                        return Ok(filt.ids[i].max(0) as u32);
+                    }
+                }
+            }
+            return Ok(filt.argmax.max(0) as u32);
+        }
+        // Rare >256-candidate overflow: exact full BF16 LM head fallback!
+        self.q4_linear(
+            "q4_lm_head_solo_fallback",
+            self.logits_f32.ptr,
+            self.mixed.ptr,
+            self.w.lm_head.ptr,
+            self.c12.lm_head.as_ref(),
+            1,
+            vocab as i32,
+            h,
+            true,
+        )?;
+        self.sample_last_full(temp, min_p, top_k, top_p, seed, pos)
     }
 
     pub fn sample_last_full(
@@ -2601,10 +3135,17 @@ impl Qwen4Model {
                 chunks_in_flight = 0;
             }
             let mut c_len = (m - off).min(chunk_cap);
+            let can_inline_snap = self.q4k.ple_postops_devslot_snap.is_some()
+                && self.q4k.gdn_forward_devslot_strided_snap.is_some();
+            let mut inline_snap: Option<(i32, i32)> = None;
             if !saved {
-                if let (Some(sb), Some(_)) = (save_boundary, snap_slot) {
+                if let (Some(sb), Some(ss)) = (save_boundary, snap_slot) {
                     if sb > off && sb < off + c_len {
-                        c_len = sb - off;
+                        if can_inline_snap && ss != state_slot {
+                            inline_snap = Some(((sb - off - 1) as i32, ss));
+                        } else {
+                            c_len = sb - off;
+                        }
                     }
                 }
             }
@@ -2622,7 +3163,7 @@ impl Qwen4Model {
                 if off >= 2 { tokens[off - 2] as i64 } else { -1 },
                 if off >= 1 { tokens[off - 1] as i64 } else { -1 },
             ];
-            self.forward_chunk(
+            self.forward_chunk_ex(
                 chunk_toks,
                 &positions,
                 &slots,
@@ -2634,7 +3175,12 @@ impl Qwen4Model {
                 false,
                 false,
                 capture_dflash_taps,
+                false,
+                inline_snap,
             )?;
+            if inline_snap.is_some() {
+                saved = true;
+            }
             if capture_dflash_taps {
                 if is_last && defer_last_df_ingest {
                     deferred_c_len = c_len;
@@ -2837,6 +3383,8 @@ impl Qwen4Model {
             use_sparse,
             None,
             Some(b_cnt as i32),
+            false,
+            None,
         )?;
 
         let vocab = self.w.cfg.text_config.vocab_size;
@@ -2946,8 +3494,22 @@ impl Qwen4Model {
             return Err("Qwen4 DFlash-2 need m state slots".to_string());
         }
 
+        let stage_prof = std::env::var("AIKO_Q4_DF2_STAGE_PROF")
+            .ok()
+            .is_some_and(|v| v == "1");
+        let st_t0 = if stage_prof {
+            let _ = self.drv.sync_stream(self.stream);
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let mut cand_toks = [0u32; 32];
         debug_assert!(m <= cand_toks.len());
+        let scr_ptrs = if self.df2_screened_lm_head {
+            self.screened_lm_head_ptrs()
+        } else {
+            None
+        };
         let draft_res = (|| -> Result<(), String> {
             df.upload_draft_meta_bs1_pinned(
                 &self.drv,
@@ -2963,6 +3525,7 @@ impl Qwen4Model {
                 self.w.embed_tokens.ptr,
                 self.w.lm_head.ptr,
                 self.c12.lm_head.as_ref().map(|b| b.ptr),
+                scr_ptrs,
                 self.lt_ws.ptr,
                 self.lt_ws.bytes as u64,
                 target_pos,
@@ -2981,6 +3544,7 @@ impl Qwen4Model {
             self.dflash = Some(df);
             return Err(e);
         }
+        let st_t1 = st_t0.map(|_| std::time::Instant::now());
 
         // 2. Snapshot PLE history row + upload verify metadata & PLE rows via pinned DMA.
         let h_d = self.w.cfg.text_config.hidden_size * self.w.cfg.text_config.hc_count;
@@ -3054,54 +3618,84 @@ impl Qwen4Model {
             self.pos_dev.ptr
         };
         self.upload_ple_rows(&cand_toks[..m], prev_tokens)?;
+        let st_t2 = st_t0.map(|_| {
+            let _ = self.drv.sync_stream(self.stream);
+            std::time::Instant::now()
+        });
 
-        // 3. CUDA-graphed target verify forward (`M = 8`, fused GEMMs, tap capture, LM head).
+        // 3. CUDA-graphed target verify forward (`M = 8`, fused GEMMs, tap capture, optional screened LM head).
         let use_sparse = (target_pos + m - 1) >= Q4_IDX_BUDGET_GROUPS * 4;
         let has_init = target_pos > 0;
-        let bucket = (u8::from(use_sparse) << 1) | u8::from(has_init);
+        let use_screened_ver = scr_ptrs.is_some()
+            && (temp <= 0.0 || min_p > 0.0 || top_k > 0 || (top_p > 0.0 && top_p < 1.0));
+        let bucket = (u8::from(use_screened_ver) << 2) | (u8::from(use_sparse) << 1) | u8::from(has_init);
         self.dflash = Some(df);
         if !self.graph_disabled {
             if let Some(g) = self.dflash_verify_graphs.get(&bucket) {
                 g.launch(self.stream)?;
             } else {
-                self.enqueue_body(1, m as i32, has_init, true, true, true, use_sparse, None, None)?;
+                self.enqueue_body(1, m as i32, has_init, true, true, true, use_sparse, None, None, use_screened_ver, None)?;
                 self.drv.sync_stream(self.stream)?;
                 self.drv.begin_capture(self.stream)?;
-                let cap = self.enqueue_body(1, m as i32, has_init, true, true, true, use_sparse, None, None);
+                let cap = self.enqueue_body(1, m as i32, has_init, true, true, true, use_sparse, None, None, use_screened_ver, None);
                 let g = self.drv.end_capture_instantiate(self.stream)?;
                 cap?;
                 self.dflash_verify_graphs.insert(bucket, g);
-                eprintln!("[aiko-infer][Qwen4-DFlash2] Captured verify CUDA graph (M={m}, sparse={use_sparse}, init={has_init})");
+                eprintln!("[aiko-infer][Qwen4-DFlash2] Captured verify CUDA graph (M={m}, sparse={use_sparse}, init={has_init}, screened={use_screened_ver})");
             }
         } else {
             if let Some(ref prof) = self.prof {
                 prof.reset();
             }
-            self.enqueue_body(1, m as i32, has_init, true, true, true, use_sparse, None, None)?;
+            self.enqueue_body(1, m as i32, has_init, true, true, true, use_sparse, None, None, use_screened_ver, None)?;
             if let Some(ref prof) = self.prof {
                 let _ = self.drv.sync_stream(self.stream);
                 prof.flush(&self.drv, &format!("df2_ver(M={m},pos={target_pos},sp={use_sparse})"));
             }
         }
 
-        // 4. Exact lossless rejection sampling (temp + min_p + top_k + top_p).
+        // 4. Exact lossless rejection sampling (100% lossless INT6 screened LM head or full BF16).
+        let st_t3 = st_t0.map(|_| {
+            let _ = self.drv.sync_stream(self.stream);
+            std::time::Instant::now()
+        });
         let df_mut = self.dflash.as_mut().unwrap();
-        let n_acc = df_mut.verify_block_sample_f32_full_sync(
-            &self.drv,
-            &self.k,
-            self.logits_f32.ptr,
-            k_steps,
-            if temp <= 0.0 { 0.0 } else { temp },
-            if temp <= 0.0 { 0.0 } else { min_p },
-            top_k,
-            top_p,
-            seed,
-            target_pos as i64,
-            self.stream,
-            out_emitted,
-        )?;
+        let n_acc = if let (true, Some(scr)) = (use_screened_ver, scr_ptrs) {
+            df_mut.verify_block_sample_screened_sync(
+                &self.drv,
+                &self.k,
+                self.mixed.ptr,
+                self.w.lm_head.ptr,
+                scr,
+                k_steps,
+                if temp <= 0.0 { 0.0 } else { temp },
+                if temp <= 0.0 { 0.0 } else { min_p },
+                top_k,
+                top_p,
+                seed,
+                target_pos as i64,
+                self.stream,
+                out_emitted,
+            )?
+        } else {
+            df_mut.verify_block_sample_f32_full_sync(
+                &self.drv,
+                &self.k,
+                self.logits_f32.ptr,
+                k_steps,
+                if temp <= 0.0 { 0.0 } else { temp },
+                if temp <= 0.0 { 0.0 } else { min_p },
+                top_k,
+                top_p,
+                seed,
+                target_pos as i64,
+                self.stream,
+                out_emitted,
+            )?
+        };
 
         // 5. Commit accepted+bonus taps `0..=n_acc` into DFlash-2 KV caches (CUDA-graphed!).
+        let st_t4 = st_t0.map(|_| std::time::Instant::now());
         df_mut.ingest_context_graphed(
             &self.drv,
             &self.k,
@@ -3131,6 +3725,19 @@ impl Qwen4Model {
                     self.stream,
                 )
             })?;
+        }
+        if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (st_t0, st_t1, st_t2, st_t3, st_t4) {
+            let _ = self.drv.sync_stream(self.stream);
+            let t5 = std::time::Instant::now();
+            eprintln!(
+                "[Q4DF2-STAGE] pos={target_pos} sp={use_sparse} acc={n_acc} | draft={:.3}ms ple_meta={:.3}ms verify={:.3}ms sample={:.3}ms ingest_rb={:.3}ms | sum={:.3}ms",
+                (t1 - t0).as_secs_f64() * 1000.0,
+                (t2 - t1).as_secs_f64() * 1000.0,
+                (t3 - t2).as_secs_f64() * 1000.0,
+                (t4 - t3).as_secs_f64() * 1000.0,
+                (t5 - t4).as_secs_f64() * 1000.0,
+                (t5 - t0).as_secs_f64() * 1000.0,
+            );
         }
         Ok(n_acc)
     }

@@ -160,6 +160,13 @@ AIKO_API int32_t aiko_gdp_decode(
     int32_t num_seqs, int32_t H, int32_t HV, int32_t V_dim, int32_t Hh,
     int32_t null_block_id, uint64_t stream);
 
+AIKO_API int32_t aiko_gdp_conv1d_state_write_snap(
+    void* conv_state, const void* mixed_qkv,
+    const int32_t* query_start_loc, const int32_t* state_indices,
+    const uint8_t* has_init_state,
+    int32_t num_seqs, int32_t DIM, int32_t conv_k, int32_t null_block_id,
+    int32_t snap_tok_idx, int32_t snap_slot, uint64_t stream);
+
 AIKO_API int32_t aiko_gdp_prefill_scan(
     void* out_bf16, float* ssm_state_f32, void* records_ws,
     const void* q_norm, const void* k_exp, const void* v_exp,
@@ -168,6 +175,15 @@ AIKO_API int32_t aiko_gdp_prefill_scan(
     const uint8_t* has_init_state,
     int32_t T, int32_t num_seqs, int32_t H, int32_t HV, int32_t V_dim,
     int32_t null_block_id, uint64_t stream);
+
+AIKO_API int32_t aiko_gdp_prefill_scan_snap(
+    void* out_bf16, float* ssm_state_f32, void* records_ws,
+    const void* q_norm, const void* k_exp, const void* v_exp,
+    const float* g_exp, const float* beta_exp,
+    const int32_t* query_start_loc, const int32_t* state_indices,
+    const uint8_t* has_init_state,
+    int32_t T, int32_t num_seqs, int32_t H, int32_t HV, int32_t V_dim,
+    int32_t null_block_id, int32_t snap_tok_idx, int32_t snap_slot, uint64_t stream);
 
 AIKO_API int32_t aiko_rmsnorm_gated_silu(
     void* out_bf16, const void* x_bf16, const void* gate_bf16, const void* w_bf16,
@@ -502,6 +518,40 @@ AIKO_API int32_t aiko_kvbm_transfer_blocks(
     void* staging_contiguous, void* kv_pool,
     const int32_t* block_ids, int32_t num_blocks,
     int64_t block_bytes, int32_t to_staging, uint64_t stream);
+
+/* 100% Lossless INT6-g64 Cauchy-Schwarz Screened Top-K / min_p / DFlash-2 Verify LM Head */
+AIKO_API int32_t aiko_screened_lm_head_topk_f32(
+    void* out_ids_i32, void* out_vals_f32,
+    const void* x_bf16, const void* w_bf16,
+    const void* w_q6_lo, const void* w_q6_hi,
+    const void* w_scale_g64, const void* w_res_norm_int6,
+    void* ws_ub_f32, void* ws_lb_f32,
+    void* ws_meta_u32,
+    void* ws_part_ids_i32, void* ws_part_vals_f32,
+    void* ws_kth_ids_i32, void* ws_kth_vals_f32,
+    void* ws_cand_ids_i32, void* ws_cand_vals_f32,
+    int32_t M, int32_t V, int32_t H, int32_t K, uint64_t stream);
+
+AIKO_API int32_t aiko_screened_lm_head_minp_filter_f32(
+    AikoSampleFilterOut* out_struct,
+    const void* x_bf16, const void* w_bf16,
+    const void* w_q6_lo, const void* w_q6_hi,
+    const void* w_scale_g64, const void* w_res_norm_int6,
+    void* ws_ub_f32, void* ws_meta_u32,
+    void* ws_cand_ids_i32, void* ws_cand_vals_f32,
+    int32_t V, int32_t H, float inv_temp, float min_p_logit_cutoff, uint64_t stream);
+
+AIKO_API int32_t aiko_screened_lm_head_dflash2_verify_f32(
+    void* out_emitted, void* out_num_accepted, void* out_total,
+    const void* x_bf16, const void* w_bf16,
+    const void* w_q6_lo, const void* w_q6_hi,
+    const void* w_scale_g64, const void* w_res_norm_int6,
+    const void* draft_tokens, const void* draft_cand_cnt,
+    const void* draft_cand_ids, const void* draft_cand_probs,
+    void* ws_ub_f32, void* ws_meta_u32,
+    void* ws_cand_ids_i32, void* ws_cand_vals_f32,
+    int32_t K, int32_t draft_stride, int32_t V, int32_t H,
+    float temp, float min_p, uint64_t seed, int64_t base_pos, uint64_t stream);
 
 #ifdef __cplusplus
 }  /* extern "C" */

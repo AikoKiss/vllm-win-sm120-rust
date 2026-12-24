@@ -639,9 +639,19 @@ fn ensure_kv_blocks(seq: &mut ActiveSeq, target_tokens: usize, pools: &mut PoolS
 }
 
 fn emit_tokens(tok: &TekkenTokenizer, seq: &mut ActiveSeq, emitted: &[u32]) -> (usize, bool) {
+    let (cnt, fin, _) = emit_tokens_vis(tok, seq, emitted);
+    (cnt, fin)
+}
+
+fn emit_tokens_vis(
+    tok: &TekkenTokenizer,
+    seq: &mut ActiveSeq,
+    emitted: &[u32],
+) -> (usize, bool, bool) {
     let rem = seq.params.max_tokens.saturating_sub(seq.generated);
     let emit_len = emitted.len().min(rem);
     let mut finished = false;
+    let mut had_visible = false;
     for &tid in &emitted[..emit_len] {
         seq.generated += 1;
         if tid == tok.eos_id && !seq.params.ignore_eos {
@@ -652,6 +662,9 @@ fn emit_tokens(tok: &TekkenTokenizer, seq: &mut ActiveSeq, emitted: &[u32]) -> (
             } else {
                 out_txt + &seq.stop_filter.flush()
             };
+            if !final_txt.is_empty() {
+                had_visible = true;
+            }
             let _ = seq.chunk_tx.send(Ok(GenerationChunk {
                 text: final_txt,
                 token_id: Some(tid),
@@ -680,6 +693,9 @@ fn emit_tokens(tok: &TekkenTokenizer, seq: &mut ActiveSeq, emitted: &[u32]) -> (
         } else {
             piece
         };
+        if !final_piece.is_empty() {
+            had_visible = true;
+        }
         let ok = seq
             .chunk_tx
             .send(Ok(GenerationChunk {
@@ -702,7 +718,7 @@ fn emit_tokens(tok: &TekkenTokenizer, seq: &mut ActiveSeq, emitted: &[u32]) -> (
         seq.dead = true;
         finished = true;
     }
-    (emit_len, finished)
+    (emit_len, finished, had_visible)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1181,10 +1197,10 @@ fn run_solo_bs1_or_promote(
     }
     let mut target_pos = prompt_len;
     let mut commit_slot: i32 = 0;
-    let mtp_start_pos = if cached_mtp_ok && hit_tokens > 0 && (prompt_len - hit_tokens + 1) <= model.sc.max_t {
+    let mtp_start_pos = if cached_mtp_ok && hit_tokens > 0 && (prompt_len - hit_tokens) < model.sc.max_t {
         hit_tokens - 1
     } else {
-        prompt_len.saturating_sub(model.sc.max_t)
+        prompt_len.saturating_sub(model.sc.max_t).max(hit_tokens)
     };
     let mtp_full_covered = hit_tokens == 0 || (cached_mtp_ok && mtp_start_pos <= hit_tokens);
     let mtp_ok = model.forward_mtp_prefill_screened_at(
@@ -2095,14 +2111,15 @@ fn gpu_worker_loop(
                     s.prompt_tokens.len().saturating_sub(ht) + extra
                 })
                 .sum();
-            let all_short = adm_ok
-                .iter()
-                .zip(adm_pmatch.iter())
-                .all(|(s, pm)| {
-                    let ht = pm.as_ref().map(|m| m.hit_tokens()).unwrap_or(0);
-                    s.prompt_tokens.len().saturating_sub(ht) <= 2048
-                })
-                && eff_mtp_toks <= model.sc.max_t;
+            let all_short = adm_ok.len() == 1
+                || (adm_ok
+                    .iter()
+                    .zip(adm_pmatch.iter())
+                    .all(|(s, pm)| {
+                        let ht = pm.as_ref().map(|m| m.hit_tokens()).unwrap_or(0);
+                        s.prompt_tokens.len().saturating_sub(ht) <= 2048
+                    })
+                    && eff_mtp_toks <= model.sc.max_t);
             let can_mtp_pf = !disable_mtp
                 && model.w.mtp.is_some()
                 && model.has_screened_lm_head()
@@ -2242,7 +2259,7 @@ fn gpu_worker_loop(
                     let mut rng_iter = rngs.into_iter();
                     let mut hash_iter = adm_hashes.into_iter();
                     let mut pm_iter = adm_pmatch.into_iter();
-                    let mut emitted_list: Vec<(ActiveSeq, bool, usize, usize, Option<usize>)> =
+                    let mut emitted_list: Vec<(ActiveSeq, bool, usize, usize, Option<usize>, bool)> =
                         Vec::with_capacity(adm_ok.len());
                     for (i, ((sub, bt), gs)) in
                         adm_ok.into_iter().zip(adm_blocks).zip(adm_gdp).enumerate()
@@ -2260,15 +2277,18 @@ fn gpu_worker_loop(
                             .max_tokens
                             .min(model.kv.max_seq_len.saturating_sub(prompt_len))
                             .max(1);
+                        let tail_cap = if can_mtp_pf {
+                            model.sc.max_t.saturating_sub(1).max(1)
+                        } else {
+                            model.sc.max_t
+                        };
                         let mtp_start_pos = if cached_mtp_ok
                             && hit_tokens > 0
-                            && (prompt_len - hit_tokens + 1) <= model.sc.max_t
+                            && (prompt_len - hit_tokens) < tail_cap
                         {
                             hit_tokens - 1
-                        } else if hit_tokens > 0 {
-                            hit_tokens
                         } else {
-                            prompt_len.saturating_sub(model.sc.max_t)
+                            prompt_len.saturating_sub(tail_cap).max(hit_tokens)
                         };
                         let tok_counts = if seq_params.has_penalties() {
                             let mut tc = HashMap::with_capacity(
@@ -2309,10 +2329,109 @@ fn gpu_worker_loop(
                             chunk_tx: sub.chunk_tx,
                             dead: false,
                         };
-                        let (_, fin) = emit_tokens(&tok, &mut seq, &[tok0]);
-                        emitted_list.push((seq, fin, cur_hid_off, mtp_start_pos, staged_tc));
+                        let (_, fin, had_vis) = emit_tokens_vis(&tok, &mut seq, &[tok0]);
+                        emitted_list.push((seq, fin, cur_hid_off, mtp_start_pos, staged_tc, had_vis));
                     }
-                    // Token 0 is already on the wire! Finalize any staged GDP snapshot via pinned DMA.
+                    // Silent Token-0 TTFT Fast-Path (100% lossless):
+                    // When token 0 is a control/special token (e.g. `[THINK]`) emitting zero visible
+                    // text, run one ~3ms M=1 target step to put the first real visible text token on
+                    // the wire BEFORE blocking on GDP snapshot DMA + MTP prefill!
+                    let fast_think_on = std::env::var("AIKO_FAST_THINK_TTFT")
+                        .ok()
+                        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"));
+                    let mut fast_think_tok0: Option<u32> = None;
+                    if fast_think_on && active.is_empty() && emitted_list.len() == 1 {
+                        let (ref mut seq, ref mut fin, cur_hid_off, mtp_start_pos, _, had_vis) =
+                            emitted_list[0];
+                        if !*fin
+                            && !had_vis
+                            && !seq.params.has_penalties()
+                            && seq.generated < seq.params.max_tokens
+                            && (!can_mtp_pf
+                                || cur_hid_off + (seq.prompt_len - mtp_start_pos)
+                                    < model.sc.max_t)
+                            && ensure_kv_blocks(seq, seq.target_pos + 2, &mut pools)
+                        {
+                            let ds = [seq.gdp_slot];
+                            let dseq = [PagedDecodeSeq {
+                                last_tok: seq.last_tok,
+                                draft_0: 0,
+                                target_pos: seq.target_pos,
+                                block_table: seq.block_table.as_slice(),
+                                dst_slots: &ds,
+                                temperature: if seq.greedy {
+                                    0.0
+                                } else {
+                                    seq.params.temperature
+                                },
+                                min_p: if seq.greedy { 0.0 } else { seq.params.min_p },
+                                seed: seq.req_seed as i64,
+                            }];
+                            let all_scr = model.has_screened_lm_head()
+                                && (seq.greedy || seq.screened_ok);
+                            let batch1 = PagedDecodeBatch {
+                                seqs: &dseq,
+                                k: 0,
+                                all_greedy: seq.greedy,
+                                all_screened: all_scr,
+                                use_block_verif: false,
+                                upload_bt: true,
+                                use_dev_draft0: false,
+                                skip_graph_capture: true,
+                            };
+                            if let Ok(mut outs) = model.forward_decode_paged_batch(&batch1) {
+                                if let Some(out) = outs.pop() {
+                                    let tok1 = if all_scr && !out.emitted.is_empty() {
+                                        out.emitted[0]
+                                    } else if let Some(ref f) = out.filtered_fallback {
+                                        let inv_t = if seq.greedy {
+                                            1.0
+                                        } else {
+                                            1.0 / seq.params.temperature
+                                        };
+                                        sample_from_filtered(
+                                            f,
+                                            inv_t,
+                                            &seq.params,
+                                            &mut seq.rng,
+                                            &mut scratch,
+                                        )
+                                    } else {
+                                        let buf = logits_fallback
+                                            .get_or_insert_with(|| vec![0.0_f32; vocab_size]);
+                                        if model.read_logits_row(0, buf).is_ok() {
+                                            sample_logits_f32(
+                                                buf,
+                                                &seq.params,
+                                                &mut seq.rng,
+                                                &mut scratch,
+                                                0,
+                                            )
+                                            .token_id
+                                        } else {
+                                            tok.eos_id
+                                        }
+                                    };
+                                    let prev_tok0 = seq.last_tok;
+                                    if can_mtp_pf {
+                                        let dst_row = cur_hid_off + (seq.prompt_len - mtp_start_pos);
+                                        if dst_row < model.sc.max_t {
+                                            let _ = model.save_norm_x_row_to_target_hidden(dst_row);
+                                        }
+                                    }
+                                    seq.last_tok = tok1;
+                                    seq.target_pos += 1;
+                                    let (_, f1, _) = emit_tokens_vis(&tok, seq, &[tok1]);
+                                    if f1 {
+                                        *fin = true;
+                                    }
+                                    fast_think_tok0 = Some(prev_tok0);
+                                }
+                            }
+                        }
+                    }
+                    // Token 0 (and visible token 1 if token 0 was `[THINK]`) is already on the wire!
+                    // Finalize any staged GDP snapshot via pinned DMA.
                     let finalized_snap = if let Some(st_slot) = single_stage_slot.take() {
                         let tc_opt = emitted_list.iter().find_map(|x| x.4);
                         let res = if let Some(tc) = tc_opt {
@@ -2346,7 +2465,7 @@ fn gpu_worker_loop(
                         None
                     };
                     let mut snap_slot = finalized_snap;
-                    for (mut seq, fin, cur_hid_off, mtp_start_pos, staged_tc) in emitted_list {
+                    for (mut seq, fin, cur_hid_off, mtp_start_pos, staged_tc, _) in emitted_list {
                         if staged_tc.is_some() {
                             seq.pending_gdp_snap = snap_slot.take();
                         }
@@ -2372,10 +2491,30 @@ fn gpu_worker_loop(
                     }
                     if can_mtp_pf && !survivors.is_empty() {
                         let base_req_state = active.len();
+                        let ext_toks_opt: Option<Vec<u32>> =
+                            if survivors.len() == 1 {
+                                fast_think_tok0.map(|t0| {
+                                    let mut v = Vec::with_capacity(
+                                        survivors[0].0.prompt_tokens_owned.len() + 1,
+                                    );
+                                    v.extend_from_slice(&survivors[0].0.prompt_tokens_owned);
+                                    v.push(t0);
+                                    v
+                                })
+                            } else {
+                                None
+                            };
                         let mtp_reqs: Vec<PagedMtpPrefillReq<'_>> = survivors
                             .iter()
-                            .map(|(seq, hoff, mstart)| PagedMtpPrefillReq {
-                                prompt_tokens: seq.prompt_tokens_owned.as_slice(),
+                            .enumerate()
+                            .map(|(si, (seq, hoff, mstart))| PagedMtpPrefillReq {
+                                prompt_tokens: if si == 0 {
+                                    ext_toks_opt
+                                        .as_deref()
+                                        .unwrap_or(seq.prompt_tokens_owned.as_slice())
+                                } else {
+                                    seq.prompt_tokens_owned.as_slice()
+                                },
                                 block_table: seq.block_table.as_slice(),
                                 first_tok: seq.last_tok,
                                 temperature: if seq.greedy {
@@ -2574,6 +2713,7 @@ fn gpu_worker_loop(
             use_block_verif,
             upload_bt: bt_dirty,
             use_dev_draft0: dev_draft0_ready && k >= 1,
+            skip_graph_capture: false,
         };
 
         telemetry
@@ -3971,8 +4111,20 @@ impl AikoNativeEngine {
             let q4_max_t = std::env::var("AIKO_Q4_MAX_T")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or_else(|| max_t.max(8192))
-                .clamp(256, 8192);
+                .unwrap_or_else(|| {
+                    let free_gb = drv
+                        .mem_get_info()
+                        .map(|(free, _)| free / (1024 * 1024 * 1024))
+                        .unwrap_or(0);
+                    if free_gb >= 32 {
+                        max_t.max(18432)
+                    } else if free_gb >= 16 {
+                        max_t.max(12288)
+                    } else {
+                        max_t.max(8192)
+                    }
+                })
+                .clamp(256, 24576);
             let model = Qwen4Model::new(
                 drv,
                 k,
@@ -4043,13 +4195,28 @@ impl AikoNativeEngine {
             None
         };
         let has_vision = vision.is_some();
+        let nc_max_t = std::env::var("AIKO_MAX_T")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| {
+                let free_gb = drv
+                    .mem_get_info()
+                    .map(|(free, _)| free / (1024 * 1024 * 1024))
+                    .unwrap_or(0);
+                if free_gb >= 16 {
+                    max_t.max(12288)
+                } else {
+                    max_t
+                }
+            })
+            .clamp(256, 16384);
         let model = NemoChonkModel::new_with_dflash(
             drv,
             k,
             stream,
             weights,
             max_seq_len,
-            max_t,
+            nc_max_t,
             gpu_mem_util,
             local_budget_bytes,
             dflash_dir,

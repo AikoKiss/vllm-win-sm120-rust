@@ -304,7 +304,14 @@ int32_t run_cutlass_typed(
       tls_sm_count = it_sm->second;
     }
   }
-  hw_info.sm_count = tls_sm_count;
+  static int sm_override = -1;
+  if (sm_override < 0) {
+    const char* env = std::getenv("AIKO_MOE_MXFP4_SM_COUNT");
+    sm_override = (env && env[0] != '\0') ? std::atoi(env) : 0;
+  }
+  hw_info.sm_count = (sm_override > 0 && sm_override < tls_sm_count && M > 256)
+                         ? sm_override
+                         : tls_sm_count;
 
   CachedRawGroupBuffers* bufs = (variant_id >= 0 && variant_id < 4) ? tls_bufs[variant_id] : nullptr;
   if (!bufs || num_groups > bufs->max_groups || sfa_qwords != bufs->layout_sfa_qwords ||

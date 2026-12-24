@@ -1181,6 +1181,9 @@ pub struct AikoKernels {
     ) -> i32,
     pub gdp_conv1d_state_write:
         unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32,
+    pub gdp_conv1d_state_write_snap: Option<
+        unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, i32, u64) -> i32,
+    >,
     pub gdp_gates_expand:
         unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, i32, i32, i32, u64) -> i32,
     pub gdp_decode: unsafe extern "C" fn(
@@ -1223,6 +1226,30 @@ pub struct AikoKernels {
         i32,
         u64,
     ) -> i32,
+    pub gdp_prefill_scan_snap: Option<
+        unsafe extern "C" fn(
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            u64,
+        ) -> i32,
+    >,
     pub rmsnorm_gated_silu: unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, f32, u64) -> i32,
     pub kv_pack_fp8_ds_mla: unsafe extern "C" fn(u64, u64, u64, u64, i32, u64) -> i32,
     pub sparse_mqa_fp8_decode: unsafe extern "C" fn(
@@ -1637,6 +1664,30 @@ pub struct AikoKernels {
             i32, i32, i32, i32, i32, i32, i32, i32, f32, i32, f32, f32, u64,
         ) -> i32,
     >,
+    pub dflash2_gqa_attn_split_bf16: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, i32, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, i32, i32, i32, i32, f32, i32, f32, f32, i32, u64,
+        ) -> i32,
+    >,
+    pub screened_lm_head_topk_f32: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, u64,
+        ) -> i32,
+    >,
+    pub screened_lm_head_minp_filter_f32: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, f32, f32, u64,
+        ) -> i32,
+    >,
+    pub screened_lm_head_dflash2_verify_f32: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, f32, f32, u64, i64, u64,
+        ) -> i32,
+    >,
     // Optional Qwen4-35B-A3B NVFP4 QAT kernels (`qwen4_kernels.cu`)
     pub q4_broadcast_embed_bf16:
         Option<unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32>,
@@ -1837,6 +1888,8 @@ pub struct AikoKernels {
     >,
     pub q4_mhc_down_inject_silu_c12_bf16:
         Option<unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32>,
+    pub q4_mhc_down_inject_silu_mma_bf16:
+        Option<unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32>,
     pub q4_mhc_up_pre_gated_c12_bf16:
         Option<unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32>,
     pub q4_gdn_forward_devslot_wy_strided: Option<
@@ -1859,6 +1912,24 @@ pub struct AikoKernels {
     pub q4_add_shared_mhc_inject_rms_norm_bf16: Option<
         unsafe extern "C" fn(
             u64, u64, u64, u64, u64, u64, u64, u64, i32, i32, i32, f32, u64,
+        ) -> i32,
+    >,
+    pub q4_ple_postops_devslot_snap: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, f32, i32, i32, u64,
+        ) -> i32,
+    >,
+    pub q4_gdn_forward_devslot_strided_snap: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, i32, i32, i32, f32, i32, i32, u64,
+        ) -> i32,
+    >,
+    pub q4_moe_nvfp4_silu_mul_quant_fused: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, u64,
         ) -> i32,
     >,
 }
@@ -1969,6 +2040,10 @@ impl AikoKernels {
                 gdp_conv1d_state_write: *lib
                     .get(b"aiko_gdp_conv1d_state_write\0")
                     .map_err(|e| e.to_string())?,
+                gdp_conv1d_state_write_snap: lib
+                    .get(b"aiko_gdp_conv1d_state_write_snap\0")
+                    .ok()
+                    .map(|s| *s),
                 gdp_gates_expand: *lib
                     .get(b"aiko_gdp_gates_expand\0")
                     .map_err(|e| e.to_string())?,
@@ -1976,6 +2051,10 @@ impl AikoKernels {
                 gdp_prefill_scan: *lib
                     .get(b"aiko_gdp_prefill_scan\0")
                     .map_err(|e| e.to_string())?,
+                gdp_prefill_scan_snap: lib
+                    .get(b"aiko_gdp_prefill_scan_snap\0")
+                    .ok()
+                    .map(|s| *s),
                 rmsnorm_gated_silu: *lib
                     .get(b"aiko_rmsnorm_gated_silu\0")
                     .map_err(|e| e.to_string())?,
@@ -2303,6 +2382,10 @@ impl AikoKernels {
                     .get(b"aiko_q4_mhc_down_inject_silu_c12_bf16\0")
                     .ok()
                     .map(|s| *s),
+                q4_mhc_down_inject_silu_mma_bf16: lib
+                    .get(b"aiko_q4_mhc_down_inject_silu_mma_bf16\0")
+                    .ok()
+                    .map(|s| *s),
                 q4_mhc_up_pre_gated_c12_bf16: lib
                     .get(b"aiko_q4_mhc_up_pre_gated_c12_bf16\0")
                     .ok()
@@ -2325,6 +2408,34 @@ impl AikoKernels {
                     .map(|s| *s),
                 q4_add_shared_mhc_inject_rms_norm_bf16: lib
                     .get(b"aiko_q4_add_shared_mhc_inject_rms_norm_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                dflash2_gqa_attn_split_bf16: lib
+                    .get(b"aiko_dflash2_gqa_attn_split_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                screened_lm_head_topk_f32: lib
+                    .get(b"aiko_screened_lm_head_topk_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                screened_lm_head_minp_filter_f32: lib
+                    .get(b"aiko_screened_lm_head_minp_filter_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                screened_lm_head_dflash2_verify_f32: lib
+                    .get(b"aiko_screened_lm_head_dflash2_verify_f32\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_ple_postops_devslot_snap: lib
+                    .get(b"aiko_q4_ple_postops_devslot_snap\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_gdn_forward_devslot_strided_snap: lib
+                    .get(b"aiko_q4_gdn_forward_devslot_strided_snap\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_moe_nvfp4_silu_mul_quant_fused: lib
+                    .get(b"aiko_q4_moe_nvfp4_silu_mul_quant_fused\0")
                     .ok()
                     .map(|s| *s),
                 _lib: lib,

@@ -326,6 +326,213 @@ __global__ void k_dflash2_gqa_attn_bf16(
 }
 
 // ---------------------------------------------------------------------------
+// 4b. High-Throughput Split-K + GQA Head-Shared DFlash-2 Attention (head_dim == 128)
+//     1 CTA per (q_row, kv_h, split) with `gqa` warps (`gqa <= 8`).
+//     Cooperatively stages TILE_KV=8 K & V rows in SMEM via coalesced loads so all
+//     `gqa` Q heads share every K/V read (8x fewer HBM/L2 loads on Qwen4, 188-SM saturation!).
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(256) k_dflash2_gqa_attn_split_bf16(
+    __nv_bfloat16* __restrict__ out,         // used when n_splits == 1
+    float* __restrict__ split_o,             // [total_q, n_q_heads, n_splits, 128] FP32
+    float* __restrict__ split_ml,            // [total_q, n_q_heads, n_splits, 2] FP32
+    const __nv_bfloat16* __restrict__ q_in,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ tok_seq,
+    const int32_t* __restrict__ ctx_lens,
+    const int32_t* __restrict__ block_tables,
+    int32_t max_blocks_per_seq,
+    int32_t n_q_heads,
+    int32_t n_kv_heads,
+    int32_t block_size,
+    int32_t sliding_window,
+    int32_t is_causal,
+    float rope_theta,
+    int32_t use_rope,
+    float eps,
+    float scale,
+    int32_t q_stride_elems,
+    int32_t n_splits) {
+  const int32_t q_row = blockIdx.x;
+  const int32_t kv_h = blockIdx.y;
+  const int32_t sp = blockIdx.z;
+  const int32_t tid = threadIdx.x;
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t gqa = n_q_heads / n_kv_heads;
+  const int32_t qh = kv_h * gqa + warp;
+  const int32_t seq_idx = tok_seq[q_row];
+  const int32_t q_pos = positions[q_row];
+  if (q_pos < 0 || seq_idx < 0) return;
+
+  const int32_t base_ctx = ctx_lens[seq_idx];
+  const int32_t k_end = is_causal ? (q_pos + 1) : (base_ctx + block_size);
+  int32_t k_start = 0;
+  if (sliding_window > 0 && k_end > sliding_window) {
+    int32_t sw_lo = (is_causal ? q_pos : (base_ctx + block_size - 1)) - sliding_window + 1;
+    if (sw_lo > k_start) k_start = sw_lo;
+  }
+  const int32_t total_kv = k_end - k_start;
+  const int32_t chunk = (total_kv + n_splits - 1) / n_splits;
+  const int32_t sp_start = k_start + sp * chunk;
+  const int32_t sp_end = (sp_start + chunk < k_end) ? (sp_start + chunk) : k_end;
+
+  const int64_t q_src = static_cast<int64_t>(q_row) * q_stride_elems + static_cast<int64_t>(qh) * 128;
+  const int64_t q_off = (static_cast<int64_t>(q_row) * n_q_heads + qh) * 128;
+  const int32_t d0 = lane << 2;
+
+  float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+  if (warp < gqa) {
+    const uint2 qr = __ldg(reinterpret_cast<const uint2*>(q_in + q_src) + lane);
+    const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qr);
+    const float2 qf0 = __bfloat1622float2(qp[0]);
+    const float2 qf1 = __bfloat1622float2(qp[1]);
+    q0 = qf0.x; q1 = qf0.y; q2 = qf1.x; q3 = qf1.y;
+    const float sq = df_warp_sum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+    const float inv_rms = rsqrtf(sq * (1.0f / 128.0f) + eps);
+    const uint2 wr = __ldg(reinterpret_cast<const uint2*>(q_norm_w) + lane);
+    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wr);
+    const float2 wf0 = __bfloat1622float2(wp[0]);
+    const float2 wf1 = __bfloat1622float2(wp[1]);
+    q0 = __bfloat162float(__float2bfloat16(q0 * inv_rms * wf0.x));
+    q1 = __bfloat162float(__float2bfloat16(q1 * inv_rms * wf0.y));
+    q2 = __bfloat162float(__float2bfloat16(q2 * inv_rms * wf1.x));
+    q3 = __bfloat162float(__float2bfloat16(q3 * inv_rms * wf1.y));
+    if (use_rope) {
+      const float p0 = __shfl_xor_sync(0xffffffffu, q0, 16);
+      const float p1 = __shfl_xor_sync(0xffffffffu, q1, 16);
+      const float p2 = __shfl_xor_sync(0xffffffffu, q2, 16);
+      const float p3 = __shfl_xor_sync(0xffffffffu, q3, 16);
+      const int32_t rc = (lane & 15) << 2;
+      const float sign = (lane < 16) ? -1.0f : 1.0f;
+      const float a0 = static_cast<float>(q_pos) * powf(rope_theta, -2.0f * static_cast<float>(rc + 0) * (1.0f / 128.0f));
+      const float a1 = static_cast<float>(q_pos) * powf(rope_theta, -2.0f * static_cast<float>(rc + 1) * (1.0f / 128.0f));
+      const float a2 = static_cast<float>(q_pos) * powf(rope_theta, -2.0f * static_cast<float>(rc + 2) * (1.0f / 128.0f));
+      const float a3 = static_cast<float>(q_pos) * powf(rope_theta, -2.0f * static_cast<float>(rc + 3) * (1.0f / 128.0f));
+      q0 = fmaf(sign * p0, sinf(a0), q0 * cosf(a0));
+      q1 = fmaf(sign * p1, sinf(a1), q1 * cosf(a1));
+      q2 = fmaf(sign * p2, sinf(a2), q2 * cosf(a2));
+      q3 = fmaf(sign * p3, sinf(a3), q3 * cosf(a3));
+    }
+  }
+
+  float m_i = -1e30f;
+  float l_i = 0.0f;
+  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+  constexpr int32_t TILE_KV = 8;
+  __shared__ __nv_bfloat16 sK[TILE_KV][128];
+  __shared__ __nv_bfloat16 sV[TILE_KV][128];
+  const int32_t* bt = block_tables + static_cast<int64_t>(seq_idx) * max_blocks_per_seq;
+  const int32_t n_thr = blockDim.x;
+
+  for (int32_t kp0 = sp_start; kp0 < sp_end; kp0 += TILE_KV) {
+    const int32_t t_cnt = (kp0 + TILE_KV <= sp_end) ? TILE_KV : (sp_end - kp0);
+    // Cooperative uint4 loads (8 BF16/thread -> 128 loads cover 8 * 128 BF16!).
+    for (int32_t idx = tid; idx < t_cnt * 16; idx += n_thr) {
+      const int32_t r = idx >> 4;
+      const int32_t c8 = idx & 15;
+      const int32_t kp = kp0 + r;
+      const int32_t pb = __ldg(bt + (kp >> 6));
+      const int32_t slot = (pb << 6) | (kp & 63);
+      const int64_t kv_off = (static_cast<int64_t>(slot) * n_kv_heads + kv_h) * 128;
+      *reinterpret_cast<uint4*>(&sK[r][c8 << 3]) = __ldg(reinterpret_cast<const uint4*>(k_cache + kv_off) + c8);
+      *reinterpret_cast<uint4*>(&sV[r][c8 << 3]) = __ldg(reinterpret_cast<const uint4*>(v_cache + kv_off) + c8);
+    }
+    __syncthreads();
+    if (warp < gqa) {
+#pragma unroll
+      for (int32_t r = 0; r < TILE_KV; ++r) {
+        if (r >= t_cnt) break;
+        const uint2 kr = *reinterpret_cast<const uint2*>(&sK[r][d0]);
+        const __nv_bfloat162* kp2 = reinterpret_cast<const __nv_bfloat162*>(&kr);
+        const float2 kf0 = __bfloat1622float2(kp2[0]);
+        const float2 kf1 = __bfloat1622float2(kp2[1]);
+        const float dot = df_warp_sum(fmaf(q0, kf0.x, fmaf(q1, kf0.y, fmaf(q2, kf1.x, q3 * kf1.y))));
+        const float score = dot * scale;
+        const float new_m = fmaxf(m_i, score);
+        const float p_old = expf(m_i - new_m);
+        const float p_new = expf(score - new_m);
+        const uint2 vr = *reinterpret_cast<const uint2*>(&sV[r][d0]);
+        const __nv_bfloat162* vp2 = reinterpret_cast<const __nv_bfloat162*>(&vr);
+        const float2 vf0 = __bfloat1622float2(vp2[0]);
+        const float2 vf1 = __bfloat1622float2(vp2[1]);
+        acc0 = fmaf(vf0.x, p_new, acc0 * p_old);
+        acc1 = fmaf(vf0.y, p_new, acc1 * p_old);
+        acc2 = fmaf(vf1.x, p_new, acc2 * p_old);
+        acc3 = fmaf(vf1.y, p_new, acc3 * p_old);
+        l_i = fmaf(l_i, p_old, p_new);
+        m_i = new_m;
+      }
+    }
+    __syncthreads();
+  }
+
+  if (warp >= gqa) return;
+  if (n_splits == 1) {
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    __nv_bfloat162 op[2];
+    op[0] = __floats2bfloat162_rn(acc0 * inv_l, acc1 * inv_l);
+    op[1] = __floats2bfloat162_rn(acc2 * inv_l, acc3 * inv_l);
+    *reinterpret_cast<uint2*>(out + q_off + d0) = *reinterpret_cast<const uint2*>(op);
+  } else {
+    const int64_t sp_base = ((static_cast<int64_t>(q_row) * n_q_heads + qh) * n_splits + sp);
+    float* dst_o = split_o + sp_base * 128 + d0;
+    *reinterpret_cast<float4*>(dst_o) = make_float4(acc0, acc1, acc2, acc3);
+    if (lane == 0) {
+      split_ml[sp_base * 2 + 0] = m_i;
+      split_ml[sp_base * 2 + 1] = l_i;
+    }
+  }
+}
+
+__global__ void k_dflash2_gqa_split_reduce_bf16(
+    __nv_bfloat16* __restrict__ out,
+    const float* __restrict__ split_o,
+    const float* __restrict__ split_ml,
+    const int32_t* __restrict__ positions,
+    int32_t n_q_heads,
+    int32_t n_splits) {
+  const int32_t q_row = blockIdx.x;
+  const int32_t qh = blockIdx.y;
+  const int32_t lane = threadIdx.x; // 32 threads -> 4 dims/lane = 128 dims
+  if (positions[q_row] < 0) return;
+
+  const int64_t head_base = (static_cast<int64_t>(q_row) * n_q_heads + qh) * n_splits;
+  float g_max = -1e30f;
+  for (int32_t sp = 0; sp < n_splits; ++sp) {
+    const float l = split_ml[(head_base + sp) * 2 + 1];
+    if (l > 0.0f) {
+      g_max = fmaxf(g_max, split_ml[(head_base + sp) * 2 + 0]);
+    }
+  }
+  float g_l = 0.0f;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  const int32_t d0 = lane << 2;
+  for (int32_t sp = 0; sp < n_splits; ++sp) {
+    const float m = split_ml[(head_base + sp) * 2 + 0];
+    const float l = split_ml[(head_base + sp) * 2 + 1];
+    if (l > 0.0f) {
+      const float w = expf(m - g_max);
+      const float4 v = *reinterpret_cast<const float4*>(split_o + (head_base + sp) * 128 + d0);
+      a0 = fmaf(v.x, w, a0);
+      a1 = fmaf(v.y, w, a1);
+      a2 = fmaf(v.z, w, a2);
+      a3 = fmaf(v.w, w, a3);
+      g_l = fmaf(l, w, g_l);
+    }
+  }
+  const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+  __nv_bfloat162 op[2];
+  op[0] = __floats2bfloat162_rn(a0 * inv_l, a1 * inv_l);
+  op[1] = __floats2bfloat162_rn(a2 * inv_l, a3 * inv_l);
+  const int64_t q_off = (static_cast<int64_t>(q_row) * n_q_heads + qh) * 128;
+  *reinterpret_cast<uint2*>(out + q_off + d0) = *reinterpret_cast<const uint2*>(op);
+}
+
+// ---------------------------------------------------------------------------
 // 5. DFlash-2 Bigram Candidate Edge Scoring (rank <= 256, top_k <= 32)
 //    edge_scores: [B * steps, top_k, top_k] FP32
 // ---------------------------------------------------------------------------
@@ -362,11 +569,27 @@ __global__ void k_dflash2_score_edges_f32(
   const int64_t h_off = static_cast<int64_t>(flat) * rank;
 
   float sum = 0.0f;
-  for (int32_t r = threadIdx.x; r < rank; r += 32) {
-    float pv = __bfloat162float(pred_cb[p_off + r]);
-    float hv = __bfloat162float(h_proj[h_off + r]);
-    float sv = __bfloat162float(succ_cb[c_off + r]);
-    sum = fmaf(pv * hv, sv, sum);
+  if (rank == 256) {
+    const uint4 pv = __ldg(reinterpret_cast<const uint4*>(pred_cb + p_off) + threadIdx.x);
+    const uint4 hv = __ldg(reinterpret_cast<const uint4*>(h_proj + h_off) + threadIdx.x);
+    const uint4 sv = __ldg(reinterpret_cast<const uint4*>(succ_cb + c_off) + threadIdx.x);
+    const __nv_bfloat162* pp = reinterpret_cast<const __nv_bfloat162*>(&pv);
+    const __nv_bfloat162* hp = reinterpret_cast<const __nv_bfloat162*>(&hv);
+    const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 fp = __bfloat1622float2(pp[j]);
+      const float2 fh = __bfloat1622float2(hp[j]);
+      const float2 fs = __bfloat1622float2(sp[j]);
+      sum = fmaf(fp.x * fh.x, fs.x, fmaf(fp.y * fh.y, fs.y, sum));
+    }
+  } else {
+    for (int32_t r = threadIdx.x; r < rank; r += 32) {
+      float pv = __bfloat162float(pred_cb[p_off + r]);
+      float hv = __bfloat162float(h_proj[h_off + r]);
+      float sv = __bfloat162float(succ_cb[c_off + r]);
+      sum = fmaf(pv * hv, sv, sum);
+    }
   }
   sum = df_warp_sum(sum);
   if (threadIdx.x == 0) {
@@ -554,6 +777,56 @@ DFLASH_API int32_t aiko_dflash2_gqa_attn_strided_q_bf16(
       max_blocks_per_seq, n_q_heads, n_kv_heads, head_dim,
       block_size, sliding_window, is_causal, rope_theta, use_rope, eps, scale,
       q_stride_elems);
+  return df_check(cudaGetLastError());
+}
+
+DFLASH_API int32_t aiko_dflash2_gqa_attn_split_bf16(
+    void* out, void* split_o, void* split_ml,
+    const void* q_in, int32_t q_stride_elems, const void* q_norm_w,
+    const void* k_cache, const void* v_cache,
+    const void* positions, const void* tok_seq, const void* ctx_lens,
+    const void* block_tables, int32_t max_blocks_per_seq,
+    int32_t total_q, int32_t n_q_heads, int32_t n_kv_heads, int32_t head_dim,
+    int32_t block_size, int32_t sliding_window, int32_t is_causal,
+    float rope_theta, int32_t use_rope, float eps, float scale,
+    int32_t n_splits, uint64_t stream) {
+  if (total_q <= 0) return 0;
+  if (head_dim != 128) return static_cast<int32_t>(cudaErrorInvalidValue);
+  const int32_t gqa = n_q_heads / n_kv_heads;
+  if (gqa < 1 || gqa > 8 || (n_q_heads % n_kv_heads) != 0) {
+    return aiko_dflash2_gqa_attn_strided_q_bf16(
+        out, q_in, q_stride_elems, q_norm_w, k_cache, v_cache,
+        positions, tok_seq, ctx_lens, block_tables, max_blocks_per_seq,
+        total_q, n_q_heads, n_kv_heads, head_dim, block_size, sliding_window,
+        is_causal, rope_theta, use_rope, eps, scale, stream);
+  }
+  const int32_t splits = (n_splits <= 1 || split_o == nullptr || split_ml == nullptr) ? 1 : n_splits;
+  cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+  dim3 grid(total_q, n_kv_heads, splits);
+  k_dflash2_gqa_attn_split_bf16<<<grid, gqa * 32, 0, st>>>(
+      static_cast<__nv_bfloat16*>(out),
+      static_cast<float*>(split_o),
+      static_cast<float*>(split_ml),
+      static_cast<const __nv_bfloat16*>(q_in),
+      static_cast<const __nv_bfloat16*>(q_norm_w),
+      static_cast<const __nv_bfloat16*>(k_cache),
+      static_cast<const __nv_bfloat16*>(v_cache),
+      static_cast<const int32_t*>(positions),
+      static_cast<const int32_t*>(tok_seq),
+      static_cast<const int32_t*>(ctx_lens),
+      static_cast<const int32_t*>(block_tables),
+      max_blocks_per_seq, n_q_heads, n_kv_heads,
+      block_size, sliding_window, is_causal, rope_theta, use_rope, eps, scale,
+      q_stride_elems, splits);
+  if (splits > 1) {
+    dim3 rgrid(total_q, n_q_heads);
+    k_dflash2_gqa_split_reduce_bf16<<<rgrid, 32, 0, st>>>(
+        static_cast<__nv_bfloat16*>(out),
+        static_cast<const float*>(split_o),
+        static_cast<const float*>(split_ml),
+        static_cast<const int32_t*>(positions),
+        n_q_heads, splits);
+  }
   return df_check(cudaGetLastError());
 }
 

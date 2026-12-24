@@ -335,6 +335,20 @@ impl DFlash2Weights {
     }
 }
 
+/// Pointers for 100% lossless INT6-g64 Cauchy-Schwarz Screened LM Head.
+#[derive(Clone, Copy)]
+pub struct DFlash2ScreenedLmHead {
+    pub w_q6_lo: u64,
+    pub w_q6_hi: u64,
+    pub w_scale_g64: u64,
+    pub w_res_norm_int6: u64,
+    pub ws_ub_f32: u64,
+    pub ws_lb_f32: u64,
+    pub ws_meta_u32: u64,
+    pub ws_cand_ids_i32: u64,
+    pub ws_cand_vals_f32: u64,
+}
+
 /// Runtime KV cache and scratch buffers for DFlash-2 parallel block drafting.
 pub struct DFlash2State {
     pub w: DFlash2Weights,
@@ -350,6 +364,8 @@ pub struct DFlash2State {
     pub q_buf: GpuBuf,           // [max_b * block_size, n_q * head_dim + 2*kv_dim] BF16 (fused QKV)
     pub k_buf: GpuBuf,           // [max_t, 2 * n_kv * head_dim] BF16 (fused KV)
     pub attn_out: GpuBuf,        // [max_b * block_size, n_q * head_dim] BF16
+    pub attn_split_o: GpuBuf,    // [max_b * block_size, n_q, 8, head_dim] FP32
+    pub attn_split_ml: GpuBuf,   // [max_b * block_size, n_q, 8, 2] FP32
     pub mlp_g: GpuBuf,           // [max_b * block_size, inter] BF16
     pub mlp_gu: GpuBuf,          // [max_b * block_size, 2 * inter] BF16 (fused gate+up)
     pub mlp_o: GpuBuf,           // [max_b * block_size, H] BF16
@@ -434,7 +450,8 @@ impl DFlash2State {
         let taps = cfg.dflash_config.conv_kernel_size;
         let n_groups = h / cfg.dflash_config.conv_group_size;
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let n_q_heads = cfg.num_attention_heads;
+        let q_dim = n_q_heads * cfg.head_dim;
         let max_q = max_b * blk;
         let max_k_rows = max_b * k_steps;
         let vocab_size = cfg.vocab_size;
@@ -483,6 +500,8 @@ impl DFlash2State {
             q_buf: drv.alloc(max_q * (q_dim + 2 * kv_dim) * 2)?,
             k_buf: drv.alloc(max_tok * (2 * kv_dim) * 2)?,
             attn_out: drv.alloc(max_q * q_dim * 2)?,
+            attn_split_o: drv.alloc(max_q * q_dim * 8 * 4)?,
+            attn_split_ml: drv.alloc(max_q * n_q_heads * 8 * 2 * 4)?,
             mlp_g: drv.alloc(max_q * inter * 2)?,
             mlp_gu: drv.alloc(max_q * 2 * inter * 2)?,
             mlp_o: drv.alloc(max_q * h * 2)?,
@@ -671,6 +690,146 @@ impl DFlash2State {
                 stream,
             )
         })
+    }
+
+    /// Run exact lossless DFlash-2 block rejection sampling using INT6-g64 screened LM head
+    /// directly from final target hidden states `target_hidden_bf16 [K+1, H]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_block_sample_screened_sync(
+        &mut self,
+        drv: &CudaDriver,
+        k: &AikoKernels,
+        target_hidden_bf16: u64,
+        target_lm_head_ptr: u64,
+        scr: DFlash2ScreenedLmHead,
+        k_steps: usize,
+        temp: f32,
+        min_p: f32,
+        top_k_filter: usize,
+        top_p: f32,
+        seed: u64,
+        base_pos: i64,
+        stream: u64,
+        out_emitted: &mut Vec<u32>,
+    ) -> Result<usize, String> {
+        let vocab_i = self.w.cfg.vocab_size as i32;
+        let h_i = self.w.cfg.hidden_size as i32;
+        let m = k_steps + 1;
+        let top_k_i = self.w.cfg.dflash_config.selector_top_k as i32;
+        let ver_acc_ptr = self.verify_out_dev.ptr;
+        let ver_tot_ptr = self.verify_out_dev.ptr + 4;
+        let ver_emit_ptr = self.verify_out_dev.ptr + 8;
+        let use_topk_filter = temp > 0.0 && (top_k_filter > 0 || (top_p > 0.0 && top_p < 1.0));
+        if use_topk_filter {
+            let eff_k = if top_k_filter > 0 {
+                top_k_filter.min(32) as i32
+            } else {
+                32
+            };
+            let scr_topk = self_fn(k.screened_lm_head_topk_f32, "screened_lm_head_topk_f32")?;
+            let ver_tk =
+                self_fn(k.dflash2_verify_topk_sample_f32, "dflash2_verify_topk_sample_f32")?;
+            k.check("df2_ver_scr_topk", unsafe {
+                scr_topk(
+                    self.ver_topk_ids_dev.ptr,
+                    self.ver_topk_vals_dev.ptr,
+                    target_hidden_bf16,
+                    target_lm_head_ptr,
+                    scr.w_q6_lo,
+                    scr.w_q6_hi,
+                    scr.w_scale_g64,
+                    scr.w_res_norm_int6,
+                    scr.ws_ub_f32,
+                    scr.ws_lb_f32,
+                    scr.ws_meta_u32,
+                    self.topk_part_ids_dev.ptr,
+                    self.topk_part_vals_dev.ptr,
+                    self.cand_ids.ptr,
+                    self.unary_logits.ptr,
+                    scr.ws_cand_ids_i32,
+                    scr.ws_cand_vals_f32,
+                    m as i32,
+                    vocab_i,
+                    h_i,
+                    eff_k,
+                    stream,
+                )
+            })?;
+            k.check("df2_ver_topk_sample", unsafe {
+                ver_tk(
+                    ver_emit_ptr,
+                    ver_acc_ptr,
+                    ver_tot_ptr,
+                    self.ver_topk_ids_dev.ptr,
+                    self.ver_topk_vals_dev.ptr,
+                    self.draft_tokens_dev.ptr,
+                    self.draft_cand_cnt_dev.ptr,
+                    self.draft_cand_ids_dev.ptr,
+                    self.draft_cand_probs_dev.ptr,
+                    k_steps as i32,
+                    eff_k,
+                    top_k_i,
+                    temp,
+                    min_p,
+                    top_p,
+                    seed,
+                    base_pos,
+                    stream,
+                )
+            })?;
+        } else {
+            let scr_ver = self_fn(
+                k.screened_lm_head_dflash2_verify_f32,
+                "screened_lm_head_dflash2_verify_f32",
+            )?;
+            k.check("df2_ver_scr_minp", unsafe {
+                scr_ver(
+                    ver_emit_ptr,
+                    ver_acc_ptr,
+                    ver_tot_ptr,
+                    target_hidden_bf16,
+                    target_lm_head_ptr,
+                    scr.w_q6_lo,
+                    scr.w_q6_hi,
+                    scr.w_scale_g64,
+                    scr.w_res_norm_int6,
+                    self.draft_tokens_dev.ptr,
+                    self.draft_cand_cnt_dev.ptr,
+                    self.draft_cand_ids_dev.ptr,
+                    self.draft_cand_probs_dev.ptr,
+                    scr.ws_ub_f32,
+                    scr.ws_meta_u32,
+                    scr.ws_cand_ids_i32,
+                    scr.ws_cand_vals_f32,
+                    k_steps as i32,
+                    top_k_i,
+                    vocab_i,
+                    h_i,
+                    temp,
+                    min_p,
+                    seed,
+                    base_pos,
+                    stream,
+                )
+            })?;
+        }
+        let out_bytes = (2 + m) * 4;
+        drv.dtoh(
+            &mut self.pin_verify_out.as_mut_slice()[..out_bytes],
+            self.verify_out_dev.ptr,
+            stream,
+        )?;
+        self.done_waiter.record_and_wait(stream, 2000)?;
+        let vb = &self.pin_verify_out.as_slice()[..out_bytes];
+        let n_acc = i32::from_le_bytes(vb[0..4].try_into().unwrap()).clamp(0, k_steps as i32) as usize;
+        let n_tot = i32::from_le_bytes(vb[4..8].try_into().unwrap()).clamp(1, m as i32) as usize;
+        out_emitted.clear();
+        for i in 0..n_tot {
+            let off = 8 + i * 4;
+            let tid = i32::from_le_bytes(vb[off..off + 4].try_into().unwrap()).max(0) as u32;
+            out_emitted.push(tid);
+        }
+        Ok(n_acc)
     }
 
     /// Run exact lossless DFlash-2 block rejection sampling directly over FP32
@@ -1025,11 +1184,13 @@ impl DFlash2State {
         target_embed_ptr: u64,
         target_lm_head_ptr: u64,
         target_lm_head_c12: Option<u64>,
+        screened_lm_head: Option<DFlash2ScreenedLmHead>,
         ws_ptr: u64,
         ws_bytes: u64,
         block_tables_dev: u64,
         max_blocks_per_seq: i32,
         b_cnt: usize,
+        attn_splits: i32,
         stream: u64,
     ) -> Result<(), String> {
         if b_cnt == 0 {
@@ -1192,34 +1353,67 @@ impl DFlash2State {
                     stream,
                 )
             })?;
-            // Parallel block GQA attention (reads Q directly from fused QKV buffer!)
-            k.check("df2_gqa_attn", unsafe {
-                gqa_attn_s(
-                    self.attn_out.ptr,
-                    self.q_buf.ptr,
-                    qkv_dim,
-                    layer.q_norm.ptr,
-                    self.k_caches[l_idx].ptr,
-                    self.v_caches[l_idx].ptr,
-                    q_pos_ptr,
-                    q_tok_seq_ptr,
-                    ctx_lens_ptr,
-                    block_tables_dev,
-                    max_blocks_per_seq,
-                    total_q,
-                    n_q,
-                    n_kv,
-                    hd,
-                    blk_i,
-                    swa,
-                    is_causal,
-                    theta,
-                    use_rope,
-                    eps,
-                    scale,
-                    stream,
-                )
-            })?;
+        // Parallel block GQA attention (GQA head-shared SMEM + Split-K for long ctx!)
+            if let Some(gqa_split) = k.dflash2_gqa_attn_split_bf16 {
+                k.check("df2_gqa_attn_split", unsafe {
+                    gqa_split(
+                        self.attn_out.ptr,
+                        self.attn_split_o.ptr,
+                        self.attn_split_ml.ptr,
+                        self.q_buf.ptr,
+                        qkv_dim,
+                        layer.q_norm.ptr,
+                        self.k_caches[l_idx].ptr,
+                        self.v_caches[l_idx].ptr,
+                        q_pos_ptr,
+                        q_tok_seq_ptr,
+                        ctx_lens_ptr,
+                        block_tables_dev,
+                        max_blocks_per_seq,
+                        total_q,
+                        n_q,
+                        n_kv,
+                        hd,
+                        blk_i,
+                        swa,
+                        is_causal,
+                        theta,
+                        use_rope,
+                        eps,
+                        scale,
+                        attn_splits,
+                        stream,
+                    )
+                })?;
+            } else {
+                k.check("df2_gqa_attn", unsafe {
+                    gqa_attn_s(
+                        self.attn_out.ptr,
+                        self.q_buf.ptr,
+                        qkv_dim,
+                        layer.q_norm.ptr,
+                        self.k_caches[l_idx].ptr,
+                        self.v_caches[l_idx].ptr,
+                        q_pos_ptr,
+                        q_tok_seq_ptr,
+                        ctx_lens_ptr,
+                        block_tables_dev,
+                        max_blocks_per_seq,
+                        total_q,
+                        n_q,
+                        n_kv,
+                        hd,
+                        blk_i,
+                        swa,
+                        is_causal,
+                        theta,
+                        use_rope,
+                        eps,
+                        scale,
+                        stream,
+                    )
+                })?;
+            }
             // O projection -> conv finish + residual add + post_attention_layernorm
             k.check("df2_o", unsafe {
                 (k.gemm_bf16_ws)(
@@ -1364,63 +1558,136 @@ impl DFlash2State {
             self.pred_h.ptr
         };
 
-        // Compute target LM head unary logits [B * K, vocab] directly in FP32 -> Top-K.
-        if let (Some(c12_ptr), true) = (target_lm_head_c12, total_k <= 2 && h_i % 256 == 0) {
-            k.check("df2_lm_head_c12", unsafe {
-                (k.bf16_c12_gemv)(
-                    self.logits_f32.ptr,
-                    pred_h_ptr,
-                    c12_ptr,
-                    total_k,
-                    vocab_i,
-                    h_i,
-                    1,
-                    0,
-                    stream,
-                )
-            })?;
+        // Compute target LM head unary logits [B * K, vocab] -> exact Top-K.
+        if let (Some(scr), Some(scr_topk)) = (screened_lm_head, k.screened_lm_head_topk_f32) {
+            if total_k <= 16 && (h_i & 63) == 0 {
+                k.check("df2_lm_head_screened_topk", unsafe {
+                    scr_topk(
+                        self.cand_ids.ptr,
+                        self.unary_logits.ptr,
+                        pred_h_ptr,
+                        target_lm_head_ptr,
+                        scr.w_q6_lo,
+                        scr.w_q6_hi,
+                        scr.w_scale_g64,
+                        scr.w_res_norm_int6,
+                        scr.ws_ub_f32,
+                        scr.ws_lb_f32,
+                        scr.ws_meta_u32,
+                        self.topk_part_ids_dev.ptr,
+                        self.topk_part_vals_dev.ptr,
+                        self.ver_topk_ids_dev.ptr,
+                        self.ver_topk_vals_dev.ptr,
+                        scr.ws_cand_ids_i32,
+                        scr.ws_cand_vals_f32,
+                        total_k,
+                        vocab_i,
+                        h_i,
+                        top_k_i,
+                        stream,
+                    )
+                })?;
+            } else {
+                k.check("df2_lm_head", unsafe {
+                    (k.gemm_bf16_ws)(
+                        self.logits_f32.ptr,
+                        pred_h_ptr,
+                        target_lm_head_ptr,
+                        total_k,
+                        vocab_i,
+                        h_i,
+                        1,
+                        ws_ptr,
+                        ws_bytes,
+                        stream,
+                    )
+                })?;
+                if let Some(topk_ws) = k.topk_f32_batched_ws {
+                    k.check("df2_topk_ws", unsafe {
+                        topk_ws(
+                            self.cand_ids.ptr,
+                            self.unary_logits.ptr,
+                            self.topk_part_ids_dev.ptr,
+                            self.topk_part_vals_dev.ptr,
+                            self.logits_f32.ptr,
+                            total_k,
+                            vocab_i,
+                            top_k_i,
+                            stream,
+                        )
+                    })?;
+                } else {
+                    k.check("df2_topk", unsafe {
+                        topk_fn(
+                            self.cand_ids.ptr,
+                            self.unary_logits.ptr,
+                            self.logits_f32.ptr,
+                            total_k,
+                            vocab_i,
+                            top_k_i,
+                            stream,
+                        )
+                    })?;
+                }
+            }
         } else {
-            k.check("df2_lm_head", unsafe {
-                (k.gemm_bf16_ws)(
-                    self.logits_f32.ptr,
-                    pred_h_ptr,
-                    target_lm_head_ptr,
-                    total_k,
-                    vocab_i,
-                    h_i,
-                    1,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )
-            })?;
-        }
-        if let Some(topk_ws) = k.topk_f32_batched_ws {
-            k.check("df2_topk_ws", unsafe {
-                topk_ws(
-                    self.cand_ids.ptr,
-                    self.unary_logits.ptr,
-                    self.topk_part_ids_dev.ptr,
-                    self.topk_part_vals_dev.ptr,
-                    self.logits_f32.ptr,
-                    total_k,
-                    vocab_i,
-                    top_k_i,
-                    stream,
-                )
-            })?;
-        } else {
-            k.check("df2_topk", unsafe {
-                topk_fn(
-                    self.cand_ids.ptr,
-                    self.unary_logits.ptr,
-                    self.logits_f32.ptr,
-                    total_k,
-                    vocab_i,
-                    top_k_i,
-                    stream,
-                )
-            })?;
+            if let (Some(c12_ptr), true) = (target_lm_head_c12, total_k <= 2 && h_i % 256 == 0) {
+                k.check("df2_lm_head_c12", unsafe {
+                    (k.bf16_c12_gemv)(
+                        self.logits_f32.ptr,
+                        pred_h_ptr,
+                        c12_ptr,
+                        total_k,
+                        vocab_i,
+                        h_i,
+                        1,
+                        0,
+                        stream,
+                    )
+                })?;
+            } else {
+                k.check("df2_lm_head", unsafe {
+                    (k.gemm_bf16_ws)(
+                        self.logits_f32.ptr,
+                        pred_h_ptr,
+                        target_lm_head_ptr,
+                        total_k,
+                        vocab_i,
+                        h_i,
+                        1,
+                        ws_ptr,
+                        ws_bytes,
+                        stream,
+                    )
+                })?;
+            }
+            if let Some(topk_ws) = k.topk_f32_batched_ws {
+                k.check("df2_topk_ws", unsafe {
+                    topk_ws(
+                        self.cand_ids.ptr,
+                        self.unary_logits.ptr,
+                        self.topk_part_ids_dev.ptr,
+                        self.topk_part_vals_dev.ptr,
+                        self.logits_f32.ptr,
+                        total_k,
+                        vocab_i,
+                        top_k_i,
+                        stream,
+                    )
+                })?;
+            } else {
+                k.check("df2_topk", unsafe {
+                    topk_fn(
+                        self.cand_ids.ptr,
+                        self.unary_logits.ptr,
+                        self.logits_f32.ptr,
+                        total_k,
+                        vocab_i,
+                        top_k_i,
+                        stream,
+                    )
+                })?;
+            }
         }
         // CandidateSelector hidden projection [B * K, rank]
         k.check("df2_sel_h_proj", unsafe {
@@ -1487,11 +1754,13 @@ impl DFlash2State {
         target_embed_ptr: u64,
         target_lm_head_ptr: u64,
         target_lm_head_c12: Option<u64>,
+        screened_lm_head: Option<DFlash2ScreenedLmHead>,
         ws_ptr: u64,
         ws_bytes: u64,
         ctx_len: usize,
         stream: u64,
     ) -> Result<(), String> {
+        let attn_splits: i32 = if ctx_len <= 256 { 1 } else { 8 };
         let use_graph = std::env::var("AIKO_DFLASH2_GRAPH")
             .ok()
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
@@ -1503,22 +1772,26 @@ impl DFlash2State {
                 target_embed_ptr,
                 target_lm_head_ptr,
                 target_lm_head_c12,
+                screened_lm_head,
                 ws_ptr,
                 ws_bytes,
                 self.linear_bt_dev.ptr,
                 self.linear_bt_len,
                 1,
+                attn_splits,
                 stream,
             );
         }
-        let ctx_bucket: u8 = if ctx_len <= 2048 {
+        let ctx_bucket: u8 = if ctx_len <= 256 {
             0
-        } else if ctx_len <= 8192 {
+        } else if ctx_len <= 2048 {
             1
-        } else if ctx_len <= 32768 {
+        } else if ctx_len <= 8192 {
             2
-        } else {
+        } else if ctx_len <= 32768 {
             3
+        } else {
+            4
         };
         if let Some(g) = self.draft_graphs_bs1.get(&ctx_bucket) {
             return g.launch(stream);
@@ -1530,11 +1803,13 @@ impl DFlash2State {
             target_embed_ptr,
             target_lm_head_ptr,
             target_lm_head_c12,
+            screened_lm_head,
             ws_ptr,
             ws_bytes,
             self.linear_bt_dev.ptr,
             self.linear_bt_len,
             1,
+            attn_splits,
             stream,
         )?;
         drv.sync_stream(stream)?;
@@ -1545,11 +1820,13 @@ impl DFlash2State {
             target_embed_ptr,
             target_lm_head_ptr,
             target_lm_head_c12,
+            screened_lm_head,
             ws_ptr,
             ws_bytes,
             self.linear_bt_dev.ptr,
             self.linear_bt_len,
             1,
+            attn_splits,
             stream,
         );
         let g = drv.end_capture_instantiate(stream)?;
