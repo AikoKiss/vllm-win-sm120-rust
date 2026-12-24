@@ -1624,6 +1624,19 @@ pub struct AikoKernels {
     >,
     pub dflash2_scatter_tap_bf16:
         Option<unsafe extern "C" fn(u64, u64, i32, i32, i32, i32, u64) -> i32>,
+    pub dflash2_store_kv_strided_bf16: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, i32, i32, i32, u64, u64, u64, i32, i32, i32, f32, i32, f32, u64,
+        ) -> i32,
+    >,
+    pub dflash2_silu_mul_fused_bf16:
+        Option<unsafe extern "C" fn(u64, u64, i32, i32, u64) -> i32>,
+    pub dflash2_gqa_attn_strided_q_bf16: Option<
+        unsafe extern "C" fn(
+            u64, u64, i32, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, i32, i32, i32, i32, f32, i32, f32, f32, u64,
+        ) -> i32,
+    >,
     // Optional Qwen4-35B-A3B NVFP4 QAT kernels (`qwen4_kernels.cu`)
     pub q4_broadcast_embed_bf16:
         Option<unsafe extern "C" fn(u64, u64, u64, i32, i32, i32, u64) -> i32>,
@@ -1784,6 +1797,34 @@ pub struct AikoKernels {
         unsafe extern "C" fn(
             u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
             i32, i32, i32, i32, i32, i32, i32, f32, u64,
+        ) -> i32,
+    >,
+    pub q4_ple_postops_varlen_devslot: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, f32, u64,
+        ) -> i32,
+    >,
+    pub q4_gdn_forward_varlen_strided: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, i32, f32, u64,
+        ) -> i32,
+    >,
+    pub q4_mhc_down_inject_silu_c12_bf16:
+        Option<unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32>,
+    pub q4_mhc_up_pre_gated_c12_bf16:
+        Option<unsafe extern "C" fn(u64, u64, u64, u64, i32, i32, i32, i32, u64) -> i32>,
+    pub q4_gdn_forward_devslot_wy_strided: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, i32, f32, u64,
+        ) -> i32,
+    >,
+    pub q4_qsa_attn_flash_gated_wmma_bf16: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, i32, i32, f32, u64,
         ) -> i32,
     >,
 }
@@ -2080,6 +2121,18 @@ impl AikoKernels {
                     .get(b"aiko_dflash2_scatter_tap_bf16\0")
                     .ok()
                     .map(|s| *s),
+                dflash2_store_kv_strided_bf16: lib
+                    .get(b"aiko_dflash2_store_kv_strided_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                dflash2_silu_mul_fused_bf16: lib
+                    .get(b"aiko_dflash2_silu_mul_fused_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                dflash2_gqa_attn_strided_q_bf16: lib
+                    .get(b"aiko_dflash2_gqa_attn_strided_q_bf16\0")
+                    .ok()
+                    .map(|s| *s),
                 q4_broadcast_embed_bf16: lib
                     .get(b"aiko_q4_broadcast_embed_bf16\0")
                     .ok()
@@ -2186,6 +2239,30 @@ impl AikoKernels {
                     .map(|s| *s),
                 q4_gdn_forward_devslot_strided: lib
                     .get(b"aiko_q4_gdn_forward_devslot_strided\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_ple_postops_varlen_devslot: lib
+                    .get(b"aiko_q4_ple_postops_varlen_devslot\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_gdn_forward_varlen_strided: lib
+                    .get(b"aiko_q4_gdn_forward_varlen_strided\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_mhc_down_inject_silu_c12_bf16: lib
+                    .get(b"aiko_q4_mhc_down_inject_silu_c12_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_mhc_up_pre_gated_c12_bf16: lib
+                    .get(b"aiko_q4_mhc_up_pre_gated_c12_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_gdn_forward_devslot_wy_strided: lib
+                    .get(b"aiko_q4_gdn_forward_devslot_wy_strided\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_qsa_attn_flash_gated_wmma_bf16: lib
+                    .get(b"aiko_q4_qsa_attn_flash_gated_wmma_bf16\0")
                     .ok()
                     .map(|s| *s),
                 _lib: lib,

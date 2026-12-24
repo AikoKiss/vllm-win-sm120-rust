@@ -126,16 +126,14 @@ pub struct DFlash2ConvWeights {
 pub struct DFlash2LayerWeights {
     pub input_layernorm: GpuBuf,
     pub post_attention_layernorm: GpuBuf,
-    pub q_proj: GpuBuf,
-    pub k_proj: GpuBuf,
-    pub v_proj: GpuBuf,
+    pub qkv_proj: GpuBuf,     // fused [q_dim + 2*kv_dim, H] BF16
+    pub kv_proj: GpuBuf,      // fused [2*kv_dim, H] BF16
     pub o_proj: GpuBuf,
     pub q_norm: GpuBuf,
     pub k_norm: GpuBuf,
     pub attention_conv: DFlash2ConvWeights,
     pub mlp_conv: DFlash2ConvWeights,
-    pub gate_proj: GpuBuf,
-    pub up_proj: GpuBuf,
+    pub gate_up_proj: GpuBuf, // fused [2*inter, H] BF16
     pub down_proj: GpuBuf,
 }
 
@@ -162,6 +160,30 @@ fn upload_tensor(
     let data = view.data();
     let buf = drv.alloc(data.len())?;
     drv.htod(buf.ptr, data, stream)?;
+    Ok(buf)
+}
+
+fn upload_fused(
+    drv: &CudaDriver,
+    stream: u64,
+    st: &SafeTensors<'_>,
+    names: &[&str],
+) -> Result<GpuBuf, String> {
+    let mut total = 0usize;
+    let mut views = Vec::with_capacity(names.len());
+    for &n in names {
+        let v = st
+            .tensor(n)
+            .map_err(|e| format!("DFlash-2 missing tensor '{n}': {e}"))?;
+        total += v.data().len();
+        views.push(v);
+    }
+    let mut host = Vec::with_capacity(total);
+    for v in views {
+        host.extend_from_slice(v.data());
+    }
+    let buf = drv.alloc(host.len())?;
+    drv.htod(buf.ptr, &host, stream)?;
     Ok(buf)
 }
 
@@ -199,9 +221,25 @@ impl DFlash2Weights {
                     &st,
                     &format!("{p}.post_attention_layernorm.weight"),
                 )?,
-                q_proj: upload_tensor(drv, stream, &st, &format!("{p}.self_attn.q_proj.weight"))?,
-                k_proj: upload_tensor(drv, stream, &st, &format!("{p}.self_attn.k_proj.weight"))?,
-                v_proj: upload_tensor(drv, stream, &st, &format!("{p}.self_attn.v_proj.weight"))?,
+                qkv_proj: upload_fused(
+                    drv,
+                    stream,
+                    &st,
+                    &[
+                        &format!("{p}.self_attn.q_proj.weight"),
+                        &format!("{p}.self_attn.k_proj.weight"),
+                        &format!("{p}.self_attn.v_proj.weight"),
+                    ],
+                )?,
+                kv_proj: upload_fused(
+                    drv,
+                    stream,
+                    &st,
+                    &[
+                        &format!("{p}.self_attn.k_proj.weight"),
+                        &format!("{p}.self_attn.v_proj.weight"),
+                    ],
+                )?,
                 o_proj: upload_tensor(drv, stream, &st, &format!("{p}.self_attn.o_proj.weight"))?,
                 q_norm: upload_tensor(drv, stream, &st, &format!("{p}.self_attn.q_norm.weight"))?,
                 k_norm: upload_tensor(drv, stream, &st, &format!("{p}.self_attn.k_norm.weight"))?,
@@ -233,8 +271,15 @@ impl DFlash2Weights {
                         &format!("{p}.mlp_conv.kernel_projection.weight"),
                     )?,
                 },
-                gate_proj: upload_tensor(drv, stream, &st, &format!("{p}.mlp.gate_proj.weight"))?,
-                up_proj: upload_tensor(drv, stream, &st, &format!("{p}.mlp.up_proj.weight"))?,
+                gate_up_proj: upload_fused(
+                    drv,
+                    stream,
+                    &st,
+                    &[
+                        &format!("{p}.mlp.gate_proj.weight"),
+                        &format!("{p}.mlp.up_proj.weight"),
+                    ],
+                )?,
                 down_proj: upload_tensor(drv, stream, &st, &format!("{p}.mlp.down_proj.weight"))?,
             });
         }
@@ -272,9 +317,8 @@ impl DFlash2Weights {
         for l in &self.layers {
             total += l.input_layernorm.bytes
                 + l.post_attention_layernorm.bytes
-                + l.q_proj.bytes
-                + l.k_proj.bytes
-                + l.v_proj.bytes
+                + l.qkv_proj.bytes
+                + l.kv_proj.bytes
                 + l.o_proj.bytes
                 + l.q_norm.bytes
                 + l.k_norm.bytes
@@ -282,8 +326,7 @@ impl DFlash2Weights {
                 + l.attention_conv.kernel_projection.bytes
                 + l.mlp_conv.base_kernel.bytes
                 + l.mlp_conv.kernel_projection.bytes
-                + l.gate_proj.bytes
-                + l.up_proj.bytes
+                + l.gate_up_proj.bytes
                 + l.down_proj.bytes;
         }
         total
@@ -302,12 +345,11 @@ pub struct DFlash2State {
     pub residual: GpuBuf,        // [max_b * block_size, H] BF16
     pub conv_tmp: GpuBuf,        // [max_b * block_size, H] BF16
     pub conv_delta: GpuBuf,      // [max_b * block_size, 2 * taps * num_groups] BF16
-    pub q_buf: GpuBuf,           // [max_b * block_size, n_q * head_dim] BF16
-    pub k_buf: GpuBuf,           // [max_t, n_kv * head_dim] BF16
-    pub v_buf: GpuBuf,           // [max_t, n_kv * head_dim] BF16
+    pub q_buf: GpuBuf,           // [max_b * block_size, n_q * head_dim + 2*kv_dim] BF16 (fused QKV)
+    pub k_buf: GpuBuf,           // [max_t, 2 * n_kv * head_dim] BF16 (fused KV)
     pub attn_out: GpuBuf,        // [max_b * block_size, n_q * head_dim] BF16
     pub mlp_g: GpuBuf,           // [max_b * block_size, inter] BF16
-    pub mlp_u: GpuBuf,           // [max_b * block_size, inter] BF16
+    pub mlp_gu: GpuBuf,          // [max_b * block_size, 2 * inter] BF16 (fused gate+up)
     pub mlp_o: GpuBuf,           // [max_b * block_size, H] BF16
     pub pred_h: GpuBuf,          // [max_b * K, H] BF16 (compact rows 1..block_size)
     pub sel_h_proj: GpuBuf,      // [max_b * K, rank] BF16
@@ -420,12 +462,11 @@ impl DFlash2State {
             residual: drv.alloc(max_q * h * 2)?,
             conv_tmp: drv.alloc(max_q * h * 2)?,
             conv_delta: drv.alloc(max_q * 2 * taps * n_groups * 2)?,
-            q_buf: drv.alloc(max_q * q_dim * 2)?,
-            k_buf: drv.alloc(max_tok * kv_dim * 2)?,
-            v_buf: drv.alloc(max_tok * kv_dim * 2)?,
+            q_buf: drv.alloc(max_q * (q_dim + 2 * kv_dim) * 2)?,
+            k_buf: drv.alloc(max_tok * (2 * kv_dim) * 2)?,
             attn_out: drv.alloc(max_q * q_dim * 2)?,
             mlp_g: drv.alloc(max_q * inter * 2)?,
-            mlp_u: drv.alloc(max_q * inter * 2)?,
+            mlp_gu: drv.alloc(max_q * 2 * inter * 2)?,
             mlp_o: drv.alloc(max_q * h * 2)?,
             pred_h: drv.alloc(max_k_rows * h * 2)?,
             sel_h_proj: drv.alloc(max_k_rows * rank * 2)?,
@@ -767,7 +808,10 @@ impl DFlash2State {
         let m = n_ctx as i32;
         let eps = cfg.rms_norm_eps;
         let theta = cfg.rope_theta;
-        let store_kv = self_fn(k.dflash2_store_kv_bf16, "dflash2_store_kv_bf16")?;
+        let store_kv_s = self_fn(
+            k.dflash2_store_kv_strided_bf16,
+            "dflash2_store_kv_strided_bf16",
+        )?;
 
         k.check("df2_fc", unsafe {
             (k.gemm_bf16_ws)(
@@ -795,27 +839,13 @@ impl DFlash2State {
             )
         })?;
         for (l_idx, layer) in self.w.layers.iter().enumerate() {
-            k.check("df2_ctx_k", unsafe {
+            k.check("df2_ctx_kv", unsafe {
                 (k.gemm_bf16_ws)(
                     self.k_buf.ptr,
                     self.ctx_norm.ptr,
-                    layer.k_proj.ptr,
+                    layer.kv_proj.ptr,
                     m,
-                    kv_dim,
-                    h,
-                    0,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )
-            })?;
-            k.check("df2_ctx_v", unsafe {
-                (k.gemm_bf16_ws)(
-                    self.v_buf.ptr,
-                    self.ctx_norm.ptr,
-                    layer.v_proj.ptr,
-                    m,
-                    kv_dim,
+                    2 * kv_dim,
                     h,
                     0,
                     ws_ptr,
@@ -825,11 +855,13 @@ impl DFlash2State {
             })?;
             let use_rope = i32::from(cfg.layer_uses_rope(l_idx));
             k.check("df2_ctx_store_kv", unsafe {
-                store_kv(
+                store_kv_s(
                     self.k_caches[l_idx].ptr,
                     self.v_caches[l_idx].ptr,
                     self.k_buf.ptr,
-                    self.v_buf.ptr,
+                    2 * kv_dim,
+                    0,
+                    kv_dim,
                     layer.k_norm.ptr,
                     positions_dev,
                     slots_dev,
@@ -940,8 +972,18 @@ impl DFlash2State {
             k.dflash2_conv_residual_norm_bf16,
             "dflash2_conv_residual_norm_bf16",
         )?;
-        let store_kv = self_fn(k.dflash2_store_kv_bf16, "dflash2_store_kv_bf16")?;
-        let gqa_attn = self_fn(k.dflash2_gqa_attn_bf16, "dflash2_gqa_attn_bf16")?;
+        let store_kv_s = self_fn(
+            k.dflash2_store_kv_strided_bf16,
+            "dflash2_store_kv_strided_bf16",
+        )?;
+        let silu_mul_f = self_fn(
+            k.dflash2_silu_mul_fused_bf16,
+            "dflash2_silu_mul_fused_bf16",
+        )?;
+        let gqa_attn_s = self_fn(
+            k.dflash2_gqa_attn_strided_q_bf16,
+            "dflash2_gqa_attn_strided_q_bf16",
+        )?;
         let score_edges = self_fn(k.dflash2_score_edges_f32, "dflash2_score_edges_f32")?;
         let sel_walk = self_fn(k.dflash2_selector_walk, "dflash2_selector_walk")?;
         let topk_fn = self_fn(k.topk_f32_batched, "topk_f32_batched")?;
@@ -1005,14 +1047,15 @@ impl DFlash2State {
                     stream,
                 )
             })?;
-            // QKV projections on convolved hidden
-            k.check("df2_q", unsafe {
+            // Fused QKV projection on convolved hidden
+            let qkv_dim = q_dim + 2 * kv_dim;
+            k.check("df2_qkv", unsafe {
                 (k.gemm_bf16_ws)(
                     self.q_buf.ptr,
                     self.conv_tmp.ptr,
-                    layer.q_proj.ptr,
+                    layer.qkv_proj.ptr,
                     total_q,
-                    q_dim,
+                    qkv_dim,
                     h_i,
                     0,
                     ws_ptr,
@@ -1020,41 +1063,15 @@ impl DFlash2State {
                     stream,
                 )
             })?;
-            k.check("df2_k", unsafe {
-                (k.gemm_bf16_ws)(
-                    self.k_buf.ptr,
-                    self.conv_tmp.ptr,
-                    layer.k_proj.ptr,
-                    total_q,
-                    kv_dim,
-                    h_i,
-                    0,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )
-            })?;
-            k.check("df2_v", unsafe {
-                (k.gemm_bf16_ws)(
-                    self.v_buf.ptr,
-                    self.conv_tmp.ptr,
-                    layer.v_proj.ptr,
-                    total_q,
-                    kv_dim,
-                    h_i,
-                    0,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )
-            })?;
-            // Write query K/V into paged DFlash-2 cache
+            // Write query K/V into paged DFlash-2 cache directly from fused QKV buffer
             k.check("df2_q_store_kv", unsafe {
-                store_kv(
+                store_kv_s(
                     self.k_caches[l_idx].ptr,
                     self.v_caches[l_idx].ptr,
-                    self.k_buf.ptr,
-                    self.v_buf.ptr,
+                    self.q_buf.ptr,
+                    qkv_dim,
+                    q_dim,
+                    q_dim + kv_dim,
                     layer.k_norm.ptr,
                     self.q_pos_dev.ptr,
                     self.q_slots_dev.ptr,
@@ -1067,11 +1084,12 @@ impl DFlash2State {
                     stream,
                 )
             })?;
-            // Parallel block GQA attention (1-warp/head, zero __syncthreads)
+            // Parallel block GQA attention (reads Q directly from fused QKV buffer!)
             k.check("df2_gqa_attn", unsafe {
-                gqa_attn(
+                gqa_attn_s(
                     self.attn_out.ptr,
                     self.q_buf.ptr,
+                    qkv_dim,
                     layer.q_norm.ptr,
                     self.k_caches[l_idx].ptr,
                     self.v_caches[l_idx].ptr,
@@ -1158,28 +1176,14 @@ impl DFlash2State {
                     stream,
                 )
             })?;
-            // SwiGLU MLP
-            k.check("df2_gate", unsafe {
+            // Fused SwiGLU MLP (1 GEMM instead of 2!)
+            k.check("df2_gate_up", unsafe {
                 (k.gemm_bf16_ws)(
-                    self.mlp_g.ptr,
+                    self.mlp_gu.ptr,
                     self.conv_tmp.ptr,
-                    layer.gate_proj.ptr,
+                    layer.gate_up_proj.ptr,
                     total_q,
-                    inter_i,
-                    h_i,
-                    0,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )
-            })?;
-            k.check("df2_up", unsafe {
-                (k.gemm_bf16_ws)(
-                    self.mlp_u.ptr,
-                    self.conv_tmp.ptr,
-                    layer.up_proj.ptr,
-                    total_q,
-                    inter_i,
+                    2 * inter_i,
                     h_i,
                     0,
                     ws_ptr,
@@ -1188,11 +1192,11 @@ impl DFlash2State {
                 )
             })?;
             k.check("df2_silu_mul", unsafe {
-                (k.pixtral_silu_mul_bf16)(
+                silu_mul_f(
                     self.mlp_g.ptr,
-                    self.mlp_g.ptr,
-                    self.mlp_u.ptr,
-                    (total_q as i64) * (inter_i as i64),
+                    self.mlp_gu.ptr,
+                    total_q,
+                    inter_i,
                     stream,
                 )
             })?;

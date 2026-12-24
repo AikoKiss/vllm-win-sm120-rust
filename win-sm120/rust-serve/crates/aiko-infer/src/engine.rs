@@ -3117,7 +3117,7 @@ fn run_qwen4_solo_dflash2_bs1(
             && free_blks.len() >= sb / Q4_KV_BLOCK_SIZE + 64
     });
     let snap_slot = save_boundary.and_then(|_| prefix_cache.reserve_slot(free_blks, block_refs));
-    let pf_res = model.forward_prefill_paged_prefix(
+    let deferred_c_len = match model.forward_prefill_paged_prefix_ex(
         &sub.prompt_tokens,
         &bt,
         commit_slot,
@@ -3125,19 +3125,20 @@ fn run_qwen4_solo_dflash2_bs1(
         save_boundary,
         snap_slot,
         true,
-    );
-    if let Err(e) = pf_res {
-        model.last_df_tokens.clear();
-        if let Some(ss) = snap_slot {
-            prefix_cache.free_snaps.push(ss);
+        true,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            model.last_df_tokens.clear();
+            if let Some(ss) = snap_slot {
+                prefix_cache.free_snaps.push(ss);
+            }
+            q4_release_blocks(free_blks, block_refs, bt);
+            free_slots.push(commit_slot);
+            free_slots.extend(scratch_slots);
+            return Err(e);
         }
-        q4_release_blocks(free_blks, block_refs, bt);
-        free_slots.push(commit_slot);
-        free_slots.extend(scratch_slots);
-        return Err(e);
-    }
-    model.last_df_tokens.clear();
-    model.last_df_tokens.extend_from_slice(&sub.prompt_tokens);
+    };
     if let (Some(sb), Some(ss)) = (save_boundary, snap_slot) {
         let nb = sb / Q4_KV_BLOCK_SIZE;
         prefix_cache.commit(
@@ -3165,6 +3166,7 @@ fn run_qwen4_solo_dflash2_bs1(
     let first_tok = match model.sample_last_full(temp, min_p, top_k, top_p, req_seed, prompt_len as i64) {
         Ok(t) => t,
         Err(e) => {
+            model.last_df_tokens.truncate(prompt_len.saturating_sub(deferred_c_len));
             q4_release_blocks(free_blks, block_refs, bt);
             free_slots.push(commit_slot);
             free_slots.extend(scratch_slots);
@@ -3189,6 +3191,7 @@ fn run_qwen4_solo_dflash2_bs1(
         &sub.chunk_tx,
     );
     if done0 {
+        model.last_df_tokens.clear();
         q4_release_blocks(free_blks, block_refs, bt);
         free_slots.push(commit_slot);
         free_slots.extend(scratch_slots);
@@ -3209,6 +3212,7 @@ fn run_qwen4_solo_dflash2_bs1(
         pending.push_back(s);
     }
     if !pending.is_empty() || target_pos + blk > df_max_ctx || target_pos + blk > model.max_seq_len {
+        model.last_df_tokens.clear();
         free_slots.extend(scratch_slots);
         if target_pos < model.max_seq_len {
             active.push(Q4ActiveSeq {
@@ -3232,6 +3236,16 @@ fn run_qwen4_solo_dflash2_bs1(
         }
         return Ok(());
     }
+    // Commit deferred final-chunk DFlash-2 KV ingest AFTER first token is already on the wire!
+    if let Err(e) = model.finish_deferred_dflash_ingest(deferred_c_len) {
+        model.last_df_tokens.clear();
+        q4_release_blocks(free_blks, block_refs, bt);
+        free_slots.push(commit_slot);
+        free_slots.extend(scratch_slots);
+        return Err(e);
+    }
+    model.last_df_tokens.clear();
+    model.last_df_tokens.extend_from_slice(&sub.prompt_tokens);
 
     let mut stopped_req = false;
     let mut preempted = false;
@@ -3436,8 +3450,10 @@ fn qwen4_gpu_worker_loop(
             continue;
         }
 
-        // Admit pending requests into state slots + paged QSA KV blocks (with prefix cache!).
-        while active.len() < max_concurrent && !pending.is_empty() {
+        // Admit pending requests into state slots + paged QSA KV blocks (batched prefill!).
+        let mut pf_batch: Vec<(WorkerSubmit, i32, usize, Vec<i32>, u64)> = Vec::new();
+        let mut pf_batch_toks = 0usize;
+        while active.len() + pf_batch.len() < max_concurrent && !pending.is_empty() {
             let Some(slot) = free_slots.pop() else {
                 break;
             };
@@ -3451,7 +3467,6 @@ fn qwen4_gpu_worker_loop(
                 )));
                 continue;
             }
-            let max_new = sub.params.max_tokens.max(1).min(model.max_seq_len - p_len);
             telemetry
                 .prefix_cache_queries
                 .fetch_add(1, Ordering::Relaxed);
@@ -3490,6 +3505,18 @@ fn qwen4_gpu_worker_loop(
                     && !prefix_cache.contains_exact(&sub.prompt_tokens[..sb])
                     && free_blks.len() >= sb / Q4_KV_BLOCK_SIZE + 64
             });
+            let tail_len = p_len - start_pos;
+            if save_boundary.is_none()
+                && sub.prompt_lp_tx.is_none()
+                && pf_batch_toks + tail_len <= model.max_t
+            {
+                let req_seed = sub.params.seed.unwrap_or_else(fresh_request_seed);
+                pf_batch_toks += tail_len;
+                pf_batch.push((sub, slot, start_pos, bt, req_seed));
+                continue;
+            }
+
+            let max_new = sub.params.max_tokens.max(1).min(model.max_seq_len - p_len);
             let snap_slot = save_boundary.and_then(|_| prefix_cache.reserve_slot(&mut free_blks, &mut block_refs));
             if let Err(e) = model.forward_prefill_paged_prefix(
                 &sub.prompt_tokens,
@@ -3570,6 +3597,152 @@ fn qwen4_gpu_worker_loop(
                 chunk_tx: sub.chunk_tx,
                 dead: false,
             });
+        }
+
+        if pf_batch.len() >= 2 {
+            let mut first_toks = Vec::with_capacity(pf_batch.len());
+            let pf_res = {
+                let reqs: Vec<crate::qwen4_model::Q4PrefillBatchReq<'_>> = pf_batch
+                    .iter()
+                    .map(|(sub, slot, start_pos, bt, seed)| {
+                        let temp = if sub.params.temperature <= 0.0 { 0.0 } else { sub.params.temperature };
+                        let min_p = if temp <= 0.0 { 0.0 } else { sub.params.min_p };
+                        let top_k = if temp <= 0.0 { 0 } else { sub.params.top_k.max(0) as usize };
+                        let top_p = if temp <= 0.0 { 1.0 } else { sub.params.top_p };
+                        crate::qwen4_model::Q4PrefillBatchReq {
+                            tokens: &sub.prompt_tokens,
+                            start_pos: *start_pos,
+                            block_table: bt,
+                            state_slot: *slot,
+                            temp,
+                            min_p,
+                            top_k,
+                            top_p,
+                            seed: *seed,
+                        }
+                    })
+                    .collect();
+                model.forward_prefill_paged_batch(&reqs, &mut first_toks)
+            };
+            match pf_res {
+                Ok(()) => {
+                    for ((sub, slot, start_pos, bt, req_seed), tok0) in
+                        pf_batch.into_iter().zip(first_toks)
+                    {
+                        let p_len = sub.prompt_tokens.len();
+                        let max_new = sub.params.max_tokens.max(1).min(model.max_seq_len - p_len);
+                        let mut stop_filter = StopFilter::new(&sub.params.stop);
+                        let mut generated = 0usize;
+                        let (done, _) = q4_emit_tok(
+                            &tok,
+                            &mut stop_filter,
+                            p_len,
+                            start_pos,
+                            max_new,
+                            &mut generated,
+                            tok0,
+                            &sub.chunk_tx,
+                        );
+                        if done {
+                            q4_release_blocks(&mut free_blks, &mut block_refs, bt);
+                            free_slots.push(slot);
+                            continue;
+                        }
+                        let prev_tokens = [
+                            if p_len >= 2 { sub.prompt_tokens[p_len - 2] as i64 } else { -1 },
+                            if p_len >= 1 { sub.prompt_tokens[p_len - 1] as i64 } else { -1 },
+                        ];
+                        active.push(Q4ActiveSeq {
+                            prompt_len: p_len,
+                            params: sub.params,
+                            stop_filter,
+                            req_seed,
+                            block_table: bt,
+                            state_slot: slot,
+                            prev_tokens,
+                            last_tok: tok0,
+                            target_pos: p_len,
+                            generated,
+                            cached_tokens: start_pos,
+                            chunk_tx: sub.chunk_tx,
+                            dead: false,
+                        });
+                    }
+                }
+                Err(e) => {
+                    for (sub, slot, _, bt, _) in pf_batch {
+                        q4_release_blocks(&mut free_blks, &mut block_refs, bt);
+                        free_slots.push(slot);
+                        let _ = sub.chunk_tx.send(Err(e.clone()));
+                    }
+                }
+            }
+        } else if let Some((sub, slot, start_pos, bt, req_seed)) = pf_batch.pop() {
+            let p_len = sub.prompt_tokens.len();
+            let max_new = sub.params.max_tokens.max(1).min(model.max_seq_len - p_len);
+            if let Err(e) = model.forward_prefill_paged_prefix(
+                &sub.prompt_tokens,
+                &bt,
+                slot,
+                start_pos,
+                None,
+                None,
+                false,
+            ) {
+                q4_release_blocks(&mut free_blks, &mut block_refs, bt);
+                free_slots.push(slot);
+                let _ = sub.chunk_tx.send(Err(e));
+            } else {
+                let temp = if sub.params.temperature <= 0.0 { 0.0 } else { sub.params.temperature };
+                let min_p = if temp <= 0.0 { 0.0 } else { sub.params.min_p };
+                let top_k = if temp <= 0.0 { 0 } else { sub.params.top_k.max(0) as usize };
+                let top_p = if temp <= 0.0 { 1.0 } else { sub.params.top_p };
+                match model.sample_last_full(temp, min_p, top_k, top_p, req_seed, p_len as i64) {
+                    Ok(tok0) => {
+                        let mut stop_filter = StopFilter::new(&sub.params.stop);
+                        let mut generated = 0usize;
+                        let (done, _) = q4_emit_tok(
+                            &tok,
+                            &mut stop_filter,
+                            p_len,
+                            start_pos,
+                            max_new,
+                            &mut generated,
+                            tok0,
+                            &sub.chunk_tx,
+                        );
+                        if done {
+                            q4_release_blocks(&mut free_blks, &mut block_refs, bt);
+                            free_slots.push(slot);
+                        } else {
+                            let prev_tokens = [
+                                if p_len >= 2 { sub.prompt_tokens[p_len - 2] as i64 } else { -1 },
+                                if p_len >= 1 { sub.prompt_tokens[p_len - 1] as i64 } else { -1 },
+                            ];
+                            active.push(Q4ActiveSeq {
+                                prompt_len: p_len,
+                                params: sub.params,
+                                stop_filter,
+                                req_seed,
+                                block_table: bt,
+                                state_slot: slot,
+                                prev_tokens,
+                                last_tok: tok0,
+                                target_pos: p_len,
+                                generated,
+                                cached_tokens: start_pos,
+                                chunk_tx: sub.chunk_tx,
+                                dead: false,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        q4_release_blocks(&mut free_blks, &mut block_refs, bt);
+                        free_slots.push(slot);
+                        let _ = sub.chunk_tx.send(Err(e));
+                    }
+                }
+            }
         }
 
         if active.is_empty() {

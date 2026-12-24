@@ -229,7 +229,8 @@ __global__ void k_dflash2_gqa_attn_bf16(
     float rope_theta,
     int32_t use_rope,
     float eps,
-    float scale) {
+    float scale,
+    int32_t q_stride_elems) {
   (void)head_dim;
   const int32_t q_row = blockIdx.x;
   const int32_t qh = blockIdx.y;
@@ -239,42 +240,44 @@ __global__ void k_dflash2_gqa_attn_bf16(
   if (q_pos < 0 || seq_idx < 0) return;
 
   const int32_t kv_h = qh / (n_q_heads / n_kv_heads);
+  const int64_t q_src = static_cast<int64_t>(q_row) * q_stride_elems + static_cast<int64_t>(qh) * 128;
   const int64_t q_off = (static_cast<int64_t>(q_row) * n_q_heads + qh) * 128;
 
-  const int32_t d0 = lane;
-  const int32_t d1 = lane + 32;
-  const int32_t d2 = lane + 64;
-  const int32_t d3 = lane + 96;
-
-  float q0 = __bfloat162float(q_in[q_off + d0]);
-  float q1 = __bfloat162float(q_in[q_off + d1]);
-  float q2 = __bfloat162float(q_in[q_off + d2]);
-  float q3 = __bfloat162float(q_in[q_off + d3]);
+  const int32_t d0 = lane << 2;
+  const uint2 qr = __ldg(reinterpret_cast<const uint2*>(q_in + q_src) + lane);
+  const __nv_bfloat162* qp = reinterpret_cast<const __nv_bfloat162*>(&qr);
+  const float2 qf0 = __bfloat1622float2(qp[0]);
+  const float2 qf1 = __bfloat1622float2(qp[1]);
+  float q0 = qf0.x, q1 = qf0.y, q2 = qf1.x, q3 = qf1.y;
 
   // Warp-only RMSNorm (zero shared mem, zero __syncthreads)
   float sq = df_warp_sum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
   const float inv_rms = rsqrtf(sq * (1.0f / 128.0f) + eps);
-  q0 = __bfloat162float(__float2bfloat16(q0 * inv_rms * __bfloat162float(q_norm_w[d0])));
-  q1 = __bfloat162float(__float2bfloat16(q1 * inv_rms * __bfloat162float(q_norm_w[d1])));
-  q2 = __bfloat162float(__float2bfloat16(q2 * inv_rms * __bfloat162float(q_norm_w[d2])));
-  q3 = __bfloat162float(__float2bfloat16(q3 * inv_rms * __bfloat162float(q_norm_w[d3])));
+  const uint2 wr = __ldg(reinterpret_cast<const uint2*>(q_norm_w) + lane);
+  const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wr);
+  const float2 wf0 = __bfloat1622float2(wp[0]);
+  const float2 wf1 = __bfloat1622float2(wp[1]);
+  q0 = __bfloat162float(__float2bfloat16(q0 * inv_rms * wf0.x));
+  q1 = __bfloat162float(__float2bfloat16(q1 * inv_rms * wf0.y));
+  q2 = __bfloat162float(__float2bfloat16(q2 * inv_rms * wf1.x));
+  q3 = __bfloat162float(__float2bfloat16(q3 * inv_rms * wf1.y));
 
-  // In-register NeoX RoPE (both halves of each pair live in the same lane!)
+  // In-register NeoX RoPE via warp shuffle (lane ^ 16 holds d ^ 64!).
   if (use_rope) {
-    const float f0 = powf(rope_theta, -2.0f * static_cast<float>(d0) * (1.0f / 128.0f));
-    const float f1 = powf(rope_theta, -2.0f * static_cast<float>(d1) * (1.0f / 128.0f));
-    const float a0 = static_cast<float>(q_pos) * f0;
-    const float a1 = static_cast<float>(q_pos) * f1;
-    const float c0 = cosf(a0), s0 = sinf(a0);
-    const float c1 = cosf(a1), s1 = sinf(a1);
-    const float nq0 = q0 * c0 - q2 * s0;
-    const float nq2 = q0 * s0 + q2 * c0;
-    const float nq1 = q1 * c1 - q3 * s1;
-    const float nq3 = q1 * s1 + q3 * c1;
-    q0 = nq0;
-    q1 = nq1;
-    q2 = nq2;
-    q3 = nq3;
+    const float p0 = __shfl_xor_sync(0xffffffffu, q0, 16);
+    const float p1 = __shfl_xor_sync(0xffffffffu, q1, 16);
+    const float p2 = __shfl_xor_sync(0xffffffffu, q2, 16);
+    const float p3 = __shfl_xor_sync(0xffffffffu, q3, 16);
+    const int32_t rc = (lane & 15) << 2;
+    const float sign = (lane < 16) ? -1.0f : 1.0f;
+    const float a0 = static_cast<float>(q_pos) * powf(rope_theta, -2.0f * static_cast<float>(rc + 0) * (1.0f / 128.0f));
+    const float a1 = static_cast<float>(q_pos) * powf(rope_theta, -2.0f * static_cast<float>(rc + 1) * (1.0f / 128.0f));
+    const float a2 = static_cast<float>(q_pos) * powf(rope_theta, -2.0f * static_cast<float>(rc + 2) * (1.0f / 128.0f));
+    const float a3 = static_cast<float>(q_pos) * powf(rope_theta, -2.0f * static_cast<float>(rc + 3) * (1.0f / 128.0f));
+    q0 = fmaf(sign * p0, sinf(a0), q0 * cosf(a0));
+    q1 = fmaf(sign * p1, sinf(a1), q1 * cosf(a1));
+    q2 = fmaf(sign * p2, sinf(a2), q2 * cosf(a2));
+    q3 = fmaf(sign * p3, sinf(a3), q3 * cosf(a3));
   }
 
   const int32_t base_ctx = ctx_lens[seq_idx];
@@ -290,32 +293,36 @@ __global__ void k_dflash2_gqa_attn_bf16(
   float l_i = 0.0f;
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
-  // Coalesced warp-stride loop with zero __syncthreads()!
+  // Fully coalesced uint2 warp-stride loop (256 B/row = 2 cache lines, zero __syncthreads)!
   for (int32_t kp = k_start; kp < k_end; ++kp) {
     const int32_t pb = __ldg(bt + (kp >> 6));
     const int32_t slot = (pb << 6) | (kp & 63);
     const int64_t kv_off = (static_cast<int64_t>(slot) * n_kv_heads + kv_h) * 128;
-    const float k0 = __bfloat162float(__ldg(k_cache + kv_off + d0));
-    const float k1 = __bfloat162float(__ldg(k_cache + kv_off + d1));
-    const float k2 = __bfloat162float(__ldg(k_cache + kv_off + d2));
-    const float k3 = __bfloat162float(__ldg(k_cache + kv_off + d3));
-    const float dot = df_warp_sum(fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3))));
+    const uint2 kr = __ldg(reinterpret_cast<const uint2*>(k_cache + kv_off) + lane);
+    const __nv_bfloat162* kp2 = reinterpret_cast<const __nv_bfloat162*>(&kr);
+    const float2 kf0 = __bfloat1622float2(kp2[0]);
+    const float2 kf1 = __bfloat1622float2(kp2[1]);
+    const float dot = df_warp_sum(fmaf(q0, kf0.x, fmaf(q1, kf0.y, fmaf(q2, kf1.x, q3 * kf1.y))));
     const float score = dot * scale;
     const float new_m = fmaxf(m_i, score);
     const float p_old = expf(m_i - new_m);
     const float p_new = expf(score - new_m);
-    acc0 = fmaf(__bfloat162float(__ldg(v_cache + kv_off + d0)), p_new, acc0 * p_old);
-    acc1 = fmaf(__bfloat162float(__ldg(v_cache + kv_off + d1)), p_new, acc1 * p_old);
-    acc2 = fmaf(__bfloat162float(__ldg(v_cache + kv_off + d2)), p_new, acc2 * p_old);
-    acc3 = fmaf(__bfloat162float(__ldg(v_cache + kv_off + d3)), p_new, acc3 * p_old);
+    const uint2 vr = __ldg(reinterpret_cast<const uint2*>(v_cache + kv_off) + lane);
+    const __nv_bfloat162* vp2 = reinterpret_cast<const __nv_bfloat162*>(&vr);
+    const float2 vf0 = __bfloat1622float2(vp2[0]);
+    const float2 vf1 = __bfloat1622float2(vp2[1]);
+    acc0 = fmaf(vf0.x, p_new, acc0 * p_old);
+    acc1 = fmaf(vf0.y, p_new, acc1 * p_old);
+    acc2 = fmaf(vf1.x, p_new, acc2 * p_old);
+    acc3 = fmaf(vf1.y, p_new, acc3 * p_old);
     l_i = fmaf(l_i, p_old, p_new);
     m_i = new_m;
   }
   const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-  out[q_off + d0] = __float2bfloat16(acc0 * inv_l);
-  out[q_off + d1] = __float2bfloat16(acc1 * inv_l);
-  out[q_off + d2] = __float2bfloat16(acc2 * inv_l);
-  out[q_off + d3] = __float2bfloat16(acc3 * inv_l);
+  __nv_bfloat162 op[2];
+  op[0] = __floats2bfloat162_rn(acc0 * inv_l, acc1 * inv_l);
+  op[1] = __floats2bfloat162_rn(acc2 * inv_l, acc3 * inv_l);
+  *reinterpret_cast<uint2*>(out + q_off + d0) = *reinterpret_cast<const uint2*>(op);
 }
 
 // ---------------------------------------------------------------------------
@@ -518,7 +525,35 @@ DFLASH_API int32_t aiko_dflash2_gqa_attn_bf16(
       static_cast<const int32_t*>(ctx_lens),
       static_cast<const int32_t*>(block_tables),
       max_blocks_per_seq, n_q_heads, n_kv_heads, head_dim,
-      block_size, sliding_window, is_causal, rope_theta, use_rope, eps, scale);
+      block_size, sliding_window, is_causal, rope_theta, use_rope, eps, scale,
+      n_q_heads * head_dim);
+  return df_check(cudaGetLastError());
+}
+
+DFLASH_API int32_t aiko_dflash2_gqa_attn_strided_q_bf16(
+    void* out, const void* q_in, int32_t q_stride_elems, const void* q_norm_w,
+    const void* k_cache, const void* v_cache,
+    const void* positions, const void* tok_seq, const void* ctx_lens,
+    const void* block_tables, int32_t max_blocks_per_seq,
+    int32_t total_q, int32_t n_q_heads, int32_t n_kv_heads, int32_t head_dim,
+    int32_t block_size, int32_t sliding_window, int32_t is_causal,
+    float rope_theta, int32_t use_rope, float eps, float scale, uint64_t stream) {
+  if (total_q <= 0) return 0;
+  if (head_dim != 128) return static_cast<int32_t>(cudaErrorInvalidValue);
+  dim3 grid(total_q, n_q_heads);
+  k_dflash2_gqa_attn_bf16<<<grid, 32, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<__nv_bfloat16*>(out),
+      static_cast<const __nv_bfloat16*>(q_in),
+      static_cast<const __nv_bfloat16*>(q_norm_w),
+      static_cast<const __nv_bfloat16*>(k_cache),
+      static_cast<const __nv_bfloat16*>(v_cache),
+      static_cast<const int32_t*>(positions),
+      static_cast<const int32_t*>(tok_seq),
+      static_cast<const int32_t*>(ctx_lens),
+      static_cast<const int32_t*>(block_tables),
+      max_blocks_per_seq, n_q_heads, n_kv_heads, head_dim,
+      block_size, sliding_window, is_causal, rope_theta, use_rope, eps, scale,
+      q_stride_elems);
   return df_check(cudaGetLastError());
 }
 
@@ -1531,23 +1566,158 @@ __global__ void k_dflash2_scatter_tap_bf16(
     int32_t n_taps,
     int32_t tap_idx) {
   const int32_t r = blockIdx.y;
+  if (r >= rows) return;
+  if ((H & 7) == 0) {
+    const int32_t vi = blockIdx.x * blockDim.x + threadIdx.x;
+    const int32_t n_vec = H >> 3;
+    if (vi >= n_vec) return;
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(src + static_cast<int64_t>(r) * H) + vi);
+    reinterpret_cast<uint4*>(dst + (static_cast<int64_t>(r) * n_taps + tap_idx) * H)[vi] = v;
+    return;
+  }
   const int32_t c = blockIdx.x * blockDim.x + threadIdx.x;
-  if (r >= rows || c >= H) return;
+  if (c >= H) return;
   const int64_t src_off = static_cast<int64_t>(r) * H + c;
   const int64_t dst_off = (static_cast<int64_t>(r) * n_taps + tap_idx) * H + c;
   dst[dst_off] = src[src_off];
+}
+
+__global__ void k_dflash2_store_kv_strided_bf16(
+    __nv_bfloat16* __restrict__ k_cache,
+    __nv_bfloat16* __restrict__ v_cache,
+    const __nv_bfloat16* __restrict__ fused,
+    int32_t stride,
+    int32_t k_off,
+    int32_t v_off,
+    const __nv_bfloat16* __restrict__ k_norm_w,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ slots,
+    int32_t rows,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    float rope_theta,
+    int32_t use_rope,
+    float eps) {
+  const int32_t row = blockIdx.x;
+  const int32_t h = blockIdx.y;
+  if (row >= rows || h >= n_kv_heads) return;
+  const int32_t slot = slots[row];
+  if (slot < 0) return;
+  const int32_t d = threadIdx.x;
+  const int64_t row_base = static_cast<int64_t>(row) * stride;
+  const int64_t k_src = row_base + k_off + static_cast<int64_t>(h) * head_dim;
+  const int64_t v_src = row_base + v_off + static_cast<int64_t>(h) * head_dim;
+  const int64_t dst_off = (static_cast<int64_t>(slot) * n_kv_heads + h) * head_dim;
+
+  v_cache[dst_off + d] = fused[v_src + d];
+
+  float kv = __bfloat162float(fused[k_src + d]);
+  __shared__ float smem[4];
+  float sq = df_warp_sum(kv * kv);
+  if ((d & 31) == 0) smem[d >> 5] = sq;
+  __syncthreads();
+  float tot = (d < (head_dim >> 5)) ? smem[d] : 0.0f;
+  if (d < 32) {
+    tot = df_warp_sum(tot);
+    if (d == 0) smem[0] = rsqrtf(tot / static_cast<float>(head_dim) + eps);
+  }
+  __syncthreads();
+  float normed = __bfloat162float(__float2bfloat16(kv * smem[0] * __bfloat162float(k_norm_w[d])));
+
+  __shared__ float kbuf[128];
+  kbuf[d] = normed;
+  __syncthreads();
+  if (use_rope) {
+    const int32_t half = head_dim >> 1;
+    const int32_t pair = (d < half) ? (d + half) : (d - half);
+    const int32_t rc = (d < half) ? d : (d - half);
+    const float freq = powf(rope_theta, -2.0f * static_cast<float>(rc) / static_cast<float>(head_dim));
+    const float ang = static_cast<float>(positions[row]) * freq;
+    const float cs = cosf(ang);
+    const float sn = sinf(ang);
+    normed = (d < half) ? (normed * cs - kbuf[pair] * sn) : (normed * cs + kbuf[pair] * sn);
+  }
+  k_cache[dst_off + d] = __float2bfloat16(normed);
+}
+
+__global__ void k_dflash2_silu_mul_fused_bf16(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ gate_up,
+    int32_t rows,
+    int32_t inter) {
+  const int32_t r = blockIdx.y;
+  if (r >= rows) return;
+  const int64_t g_base = static_cast<int64_t>(r) * (inter * 2);
+  const int64_t u_base = g_base + inter;
+  const int64_t o_base = static_cast<int64_t>(r) * inter;
+  if ((inter & 7) == 0) {
+    const int32_t vi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (vi >= (inter >> 3)) return;
+    const uint4 gr = __ldg(reinterpret_cast<const uint4*>(gate_up + g_base) + vi);
+    const uint4 ur = __ldg(reinterpret_cast<const uint4*>(gate_up + u_base) + vi);
+    const __nv_bfloat162* gp = reinterpret_cast<const __nv_bfloat162*>(&gr);
+    const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(&ur);
+    __nv_bfloat162 op[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 gf = __bfloat1622float2(gp[j]);
+      const float2 uf = __bfloat1622float2(up[j]);
+      const float s0 = gf.x / (1.0f + expf(-gf.x)) * uf.x;
+      const float s1 = gf.y / (1.0f + expf(-gf.y)) * uf.y;
+      op[j] = __floats2bfloat162_rn(s0, s1);
+    }
+    reinterpret_cast<uint4*>(out + o_base)[vi] = *reinterpret_cast<const uint4*>(op);
+    return;
+  }
+  const int32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= inter) return;
+  const float gv = __bfloat162float(gate_up[g_base + c]);
+  const float uv = __bfloat162float(gate_up[u_base + c]);
+  out[o_base + c] = __float2bfloat16((gv / (1.0f + expf(-gv))) * uv);
 }
 
 DFLASH_API int32_t aiko_dflash2_scatter_tap_bf16(
     void* dst, const void* src, int32_t rows, int32_t H, int32_t n_taps, int32_t tap_idx,
     uint64_t stream) {
   if (rows <= 0 || H <= 0) return 0;
-  dim3 block(256);
-  dim3 grid((H + 255) / 256, rows);
-  k_dflash2_scatter_tap_bf16<<<grid, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+  const int32_t bx = ((H & 7) == 0) ? (((H >> 3) + 255) / 256) : ((H + 255) / 256);
+  dim3 grid(bx, rows);
+  k_dflash2_scatter_tap_bf16<<<grid, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
       static_cast<__nv_bfloat16*>(dst),
       static_cast<const __nv_bfloat16*>(src),
       rows, H, n_taps, tap_idx);
+  return df_check(cudaGetLastError());
+}
+
+DFLASH_API int32_t aiko_dflash2_store_kv_strided_bf16(
+    void* k_cache, void* v_cache, const void* fused,
+    int32_t stride, int32_t k_off, int32_t v_off,
+    const void* k_norm_w, const void* positions, const void* slots,
+    int32_t rows, int32_t n_kv_heads, int32_t head_dim,
+    float rope_theta, int32_t use_rope, float eps, uint64_t stream) {
+  if (rows <= 0) return 0;
+  dim3 grid(rows, n_kv_heads);
+  k_dflash2_store_kv_strided_bf16<<<grid, head_dim, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<__nv_bfloat16*>(k_cache),
+      static_cast<__nv_bfloat16*>(v_cache),
+      static_cast<const __nv_bfloat16*>(fused),
+      stride, k_off, v_off,
+      static_cast<const __nv_bfloat16*>(k_norm_w),
+      static_cast<const int32_t*>(positions),
+      static_cast<const int32_t*>(slots),
+      rows, n_kv_heads, head_dim, rope_theta, use_rope, eps);
+  return df_check(cudaGetLastError());
+}
+
+DFLASH_API int32_t aiko_dflash2_silu_mul_fused_bf16(
+    void* out, const void* gate_up, int32_t rows, int32_t inter, uint64_t stream) {
+  if (rows <= 0 || inter <= 0) return 0;
+  const int32_t bx = ((inter & 7) == 0) ? (((inter >> 3) + 255) / 256) : ((inter + 255) / 256);
+  dim3 grid(bx, rows);
+  k_dflash2_silu_mul_fused_bf16<<<grid, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      static_cast<__nv_bfloat16*>(out),
+      static_cast<const __nv_bfloat16*>(gate_up),
+      rows, inter);
   return df_check(cudaGetLastError());
 }
 
