@@ -3973,7 +3973,7 @@ impl AikoNativeEngine {
                 stream,
                 weights,
                 max_seq_len,
-                max_t.min(4096),
+                max_t.min(8192),
                 gpu_mem_util,
                 local_budget_bytes,
                 opts.dflash_dir.as_deref(),

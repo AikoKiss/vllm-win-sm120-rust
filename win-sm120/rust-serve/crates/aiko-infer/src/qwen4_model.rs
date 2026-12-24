@@ -59,6 +59,22 @@ struct Q4Kernels {
         u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
         i32, i32, i32, i32, i32, u64,
     ) -> i32,
+    cutlass_nvfp4_group_mm: unsafe extern "C" fn(
+        u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+        i32, i32, i32, i32, u64, u64, u64,
+    ) -> i32,
+    moe_nvfp4_meta_scatter_quant: unsafe extern "C" fn(
+        u64, u64, u64, u64, u64, u64,
+        i32, i32, i32, i32, i32, u64,
+    ) -> i32,
+    moe_nvfp4_silu_mul_quant: unsafe extern "C" fn(
+        u64, u64, u64, u64, u64, u64,
+        i32, i32, i32, i32, u64,
+    ) -> i32,
+    moe_nvfp4_weighted_reduce: unsafe extern "C" fn(
+        u64, u64, u64, u64,
+        i32, i32, i32, i32, u64,
+    ) -> i32,
     add_shared_mhc_inject:
         unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, i32, i32, i32, u64) -> i32,
     qsa_idx_store_k: unsafe extern "C" fn(
@@ -119,6 +135,22 @@ impl Q4Kernels {
             nvfp4_moe_grouped: req(
                 k.q4_nvfp4_moe_grouped_bf16,
                 "aiko_q4_nvfp4_moe_grouped_bf16",
+            )?,
+            cutlass_nvfp4_group_mm: req(
+                k.cutlass_nvfp4_group_mm_sm120,
+                "aiko_cutlass_nvfp4_group_mm_sm120",
+            )?,
+            moe_nvfp4_meta_scatter_quant: req(
+                k.q4_moe_nvfp4_meta_and_scatter_quant,
+                "aiko_q4_moe_nvfp4_meta_and_scatter_quant",
+            )?,
+            moe_nvfp4_silu_mul_quant: req(
+                k.q4_moe_nvfp4_silu_mul_quant,
+                "aiko_q4_moe_nvfp4_silu_mul_quant",
+            )?,
+            moe_nvfp4_weighted_reduce: req(
+                k.q4_moe_nvfp4_weighted_reduce_bf16,
+                "aiko_q4_moe_nvfp4_weighted_reduce_bf16",
             )?,
             add_shared_mhc_inject: req(
                 k.q4_add_shared_mhc_inject_bf16,
@@ -447,6 +479,8 @@ pub struct Qwen4Model {
     c12: Q4C12Weights,
     max_gemv_m: i32,
     moe_grouped_min_m: i32,
+    use_moe_cutlass: bool,
+    moe_cutlass_min_m: i32,
     use_mhc_fused: bool,
     use_gdn_wy: bool,
     use_qsa_wmma: bool,
@@ -509,8 +543,15 @@ pub struct Qwen4Model {
     topk_ids: GpuBuf,
     topk_w: GpuBuf,
     moe_inter: GpuBuf,
+    moe_u_bf16: GpuBuf,
     moe_down_sorted: GpuBuf,
     moe_sort_meta: GpuBuf,
+    moe_cutlass_meta: GpuBuf,
+    moe_a_fp4: GpuBuf,
+    moe_a_sf: GpuBuf,
+    moe_h_fp4: GpuBuf,
+    moe_h_sf: GpuBuf,
+    moe_cutlass_ws: GpuBuf,
     sh_g: GpuBuf,
     sh_o: GpuBuf,
     sh_gate_logit: GpuBuf,
@@ -583,7 +624,7 @@ impl Qwen4Model {
         let hc = tc.hc_count;
         let hc_lr = tc.hc_lowrank;
         let h_d = h * hc;
-        let max_t = max_t.clamp(256, 4096);
+        let max_t = max_t.clamp(256, 8192);
         let max_df_m = 16usize;
         let gdn_qkv_dim = tc.gdn_qkv_dim();
         let gdn_v_dim = tc.gdn_value_dim();
@@ -641,11 +682,16 @@ impl Qwen4Model {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(16);
+        let moe_cutlass_min_m: i32 = std::env::var("AIKO_Q4_MOE_CUTLASS_MIN_M")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(128);
         let env_on = |name: &str| -> bool {
             std::env::var(name)
                 .ok()
                 .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         };
+        let use_moe_cutlass = env_on("AIKO_Q4_MOE_CUTLASS_NVFP4");
         let env_opt_in = |name: &str| -> bool {
             std::env::var(name)
                 .ok()
@@ -662,7 +708,7 @@ impl Qwen4Model {
             .map(|b| (b as usize).min(cu_total))
             .unwrap_or(cu_total);
         let util = gpu_mem_util.clamp(0.50, 0.96);
-        let min_headroom = 2_952_790_016usize; // 2.75 GiB headroom for graphs + scratch
+        let min_headroom = 3_758_096_384usize; // 3.50 GiB headroom for max_t=8192 + CUTLASS + graphs
         let safe_cap = ((phys_budget as f64) * util) as usize;
         let kv_budget = safe_cap
             .min(phys_budget.saturating_sub(min_headroom))
@@ -761,11 +807,18 @@ impl Qwen4Model {
         let topk_ids = drv.alloc(max_t * topk * 4)?;
         let topk_w = drv.alloc(max_t * topk * 4)?;
         let moe_inter = drv.alloc(max_t * topk * inter * 2)?;
+        let moe_u_bf16 = drv.alloc(max_t * topk * inter * 2)?;
         let moe_down_sorted = drv.alloc(max_t * topk * h * 2)?;
         let moe_total = max_t * topk;
         let moe_max_tiles = moe_total.div_ceil(16) + n_experts;
         let moe_sort_meta =
             drv.alloc(((256 + 257 + 256 + 1) + moe_max_tiles * 3 + moe_total * 3) * 4)?;
+        let moe_cutlass_meta = drv.alloc((16 * n_experts + 4 * moe_total) * 4)?;
+        let moe_a_fp4 = drv.alloc(moe_total * (h / 2))?;
+        let moe_a_sf = drv.alloc((moe_total + n_experts * 128) * (h / 16))?;
+        let moe_h_fp4 = drv.alloc(moe_total * (inter / 2))?;
+        let moe_h_sf = drv.alloc((moe_total + n_experts * 128) * (inter / 16))?;
+        let moe_cutlass_ws = drv.alloc(32 * 1024 * 1024)?;
         let sh_g = drv.alloc(max_t * inter * 2)?;
         let sh_o = drv.alloc(max_t * h * 2)?;
         let sh_gate_logit = drv.alloc(max_t * 2)?;
@@ -804,6 +857,8 @@ impl Qwen4Model {
             c12,
             max_gemv_m,
             moe_grouped_min_m,
+            use_moe_cutlass,
+            moe_cutlass_min_m,
             use_mhc_fused,
             use_gdn_wy,
             use_qsa_wmma,
@@ -863,8 +918,15 @@ impl Qwen4Model {
             topk_ids,
             topk_w,
             moe_inter,
+            moe_u_bf16,
             moe_down_sorted,
             moe_sort_meta,
+            moe_cutlass_meta,
+            moe_a_fp4,
+            moe_a_sf,
+            moe_h_fp4,
+            moe_h_sf,
+            moe_cutlass_ws,
             sh_g,
             sh_o,
             sh_gate_logit,
@@ -1555,7 +1617,122 @@ impl Qwen4Model {
                 })
             })?;
             pspan(9, &mut || {
-                if m_i >= self.moe_grouped_min_m {
+                if self.use_moe_cutlass && m_i >= self.moe_cutlass_min_m {
+                    let s_tot = m_i * topk;
+                    let mb = self.moe_cutlass_meta.ptr;
+                    let exp_off_p = mb + (n_exp as u64) * 4;
+                    let sf_off_p = mb + ((2 * n_exp + 1) as u64) * 4;
+                    let act_ids_p = mb + ((4 * n_exp + 2) as u64) * 4;
+                    let prob_gu_p = mb + ((5 * n_exp + 2) as u64) * 4;
+                    let prob_dn_p = mb + ((8 * n_exp + 2) as u64) * 4;
+                    self.k.check("q4_moe_nvfp4_meta_sq", unsafe {
+                        (self.q4k.moe_nvfp4_meta_scatter_quant)(
+                            self.moe_a_fp4.ptr,
+                            self.moe_a_sf.ptr,
+                            mb,
+                            self.mixed.ptr,
+                            self.topk_ids.ptr,
+                            mw.inv_in_gu.ptr,
+                            m_i,
+                            n_exp,
+                            topk,
+                            h,
+                            inter,
+                            self.stream,
+                        )
+                    })?;
+                    self.k.check("q4_cutlass_nvfp4_gate", unsafe {
+                        (self.q4k.cutlass_nvfp4_group_mm)(
+                            self.moe_inter.ptr,
+                            self.moe_a_fp4.ptr,
+                            mw.w_gate.ptr,
+                            self.moe_a_sf.ptr,
+                            mw.s_gate_swz.ptr,
+                            mw.alpha_gate.ptr,
+                            prob_gu_p,
+                            exp_off_p,
+                            sf_off_p,
+                            act_ids_p,
+                            n_exp,
+                            s_tot,
+                            inter,
+                            h,
+                            self.moe_cutlass_ws.ptr,
+                            self.moe_cutlass_ws.bytes as u64,
+                            self.stream,
+                        )
+                    })?;
+                    self.k.check("q4_cutlass_nvfp4_up", unsafe {
+                        (self.q4k.cutlass_nvfp4_group_mm)(
+                            self.moe_u_bf16.ptr,
+                            self.moe_a_fp4.ptr,
+                            mw.w_up.ptr,
+                            self.moe_a_sf.ptr,
+                            mw.s_up_swz.ptr,
+                            mw.alpha_up.ptr,
+                            prob_gu_p,
+                            exp_off_p,
+                            sf_off_p,
+                            act_ids_p,
+                            n_exp,
+                            s_tot,
+                            inter,
+                            h,
+                            self.moe_cutlass_ws.ptr,
+                            self.moe_cutlass_ws.bytes as u64,
+                            self.stream,
+                        )
+                    })?;
+                    self.k.check("q4_moe_nvfp4_silu_mul_q", unsafe {
+                        (self.q4k.moe_nvfp4_silu_mul_quant)(
+                            self.moe_h_fp4.ptr,
+                            self.moe_h_sf.ptr,
+                            self.moe_inter.ptr,
+                            self.moe_u_bf16.ptr,
+                            mw.inv_in_down.ptr,
+                            mb,
+                            m_i,
+                            n_exp,
+                            topk,
+                            inter,
+                            self.stream,
+                        )
+                    })?;
+                    self.k.check("q4_cutlass_nvfp4_down", unsafe {
+                        (self.q4k.cutlass_nvfp4_group_mm)(
+                            self.moe_down_sorted.ptr,
+                            self.moe_h_fp4.ptr,
+                            mw.w_down.ptr,
+                            self.moe_h_sf.ptr,
+                            mw.s_down_swz.ptr,
+                            mw.alpha_down.ptr,
+                            prob_dn_p,
+                            exp_off_p,
+                            sf_off_p,
+                            act_ids_p,
+                            n_exp,
+                            s_tot,
+                            h,
+                            inter,
+                            self.moe_cutlass_ws.ptr,
+                            self.moe_cutlass_ws.bytes as u64,
+                            self.stream,
+                        )
+                    })?;
+                    self.k.check("q4_moe_nvfp4_reduce", unsafe {
+                        (self.q4k.moe_nvfp4_weighted_reduce)(
+                            self.block_out.ptr,
+                            self.moe_down_sorted.ptr,
+                            self.topk_w.ptr,
+                            mb,
+                            m_i,
+                            n_exp,
+                            topk,
+                            h,
+                            self.stream,
+                        )
+                    })
+                } else if m_i >= self.moe_grouped_min_m {
                     self.k.check("q4_nvfp4_moe_grouped", unsafe {
                         (self.q4k.nvfp4_moe_grouped)(
                             self.block_out.ptr,

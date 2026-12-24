@@ -56,14 +56,22 @@ pub struct Qwen4Nvfp4MoeWeights {
     pub in_proj_all: GpuBuf,       // [1288, 2048] = [router(256); sh_g(512); sh_u(512); sh_gate(1); pad(7)] BF16
     pub shared_down: GpuBuf,       // [2048, 512] BF16
     pub w_gate: GpuBuf,            // [256, inter, H/2] U8
-    pub s_gate: GpuBuf,            // [256, inter, H/16] E4M3
+    pub s_gate: GpuBuf,            // [256, inter, H/16] E4M3 (row-major, decode)
+    pub s_gate_swz: GpuBuf,        // [256, inter, H/16] UE4M3 (F8_128x4 swizzled, CUTLASS)
     pub s2_gate: GpuBuf,           // [256] F32
+    pub alpha_gate: GpuBuf,        // [256] F32 (= input_scale_g * s2_gate)
     pub w_up: GpuBuf,              // [256, inter, H/2] U8
     pub s_up: GpuBuf,              // [256, inter, H/16] E4M3
+    pub s_up_swz: GpuBuf,          // [256, inter, H/16] UE4M3 (F8_128x4 swizzled, CUTLASS)
     pub s2_up: GpuBuf,             // [256] F32
+    pub alpha_up: GpuBuf,          // [256] F32 (= input_scale_u * s2_up)
+    pub inv_in_gu: GpuBuf,         // [256] F32 (= 1.0 / input_scale_g)
     pub w_down: GpuBuf,            // [256, H, inter/2] U8
     pub s_down: GpuBuf,            // [256, H, inter/16] E4M3
+    pub s_down_swz: GpuBuf,        // [256, H, inter/16] UE4M3 (F8_128x4 swizzled, CUTLASS)
     pub s2_down: GpuBuf,           // [256] F32
+    pub alpha_down: GpuBuf,        // [256] F32 (= input_scale_d * s2_down)
+    pub inv_in_down: GpuBuf,       // [256] F32 (= 1.0 / input_scale_d)
 }
 
 pub enum Qwen4MixerWeights {
@@ -163,39 +171,89 @@ fn read_i64_vec(
         .collect())
 }
 
-#[allow(clippy::type_complexity)]
+fn swizzle_sf_128x4(dst: &mut [u8], src: &[u8], n: usize, k_sf: usize) {
+    let n_pad = n.div_ceil(128) * 128;
+    let k_pad = k_sf.div_ceil(4) * 4;
+    let num_k_tiles = k_pad / 4;
+    debug_assert_eq!(dst.len(), n_pad * k_pad);
+    for m_idx in 0..n {
+        let m_tile = m_idx >> 7;
+        let outer_m = m_idx & 31;
+        let inner_m = (m_idx >> 5) & 3;
+        let row_src = &src[m_idx * k_sf..(m_idx + 1) * k_sf];
+        let m_base = (m_tile * num_k_tiles) << 9;
+        let m_off = (outer_m << 4) | (inner_m << 2);
+        for (k_idx, &val) in row_src.iter().enumerate() {
+            let k_tile = k_idx >> 2;
+            let inner_k = k_idx & 3;
+            dst[m_base + (k_tile << 9) + m_off + inner_k] = val;
+        }
+    }
+}
+
+struct PackedLayerExperts {
+    w_gate: Vec<u8>,
+    s_gate: Vec<u8>,
+    s_gate_swz: Vec<u8>,
+    s2_gate: Vec<u8>,
+    alpha_gate: Vec<u8>,
+    w_up: Vec<u8>,
+    s_up: Vec<u8>,
+    s_up_swz: Vec<u8>,
+    s2_up: Vec<u8>,
+    alpha_up: Vec<u8>,
+    inv_in_gu: Vec<u8>,
+    w_down: Vec<u8>,
+    s_down: Vec<u8>,
+    s_down_swz: Vec<u8>,
+    s2_down: Vec<u8>,
+    alpha_down: Vec<u8>,
+    inv_in_down: Vec<u8>,
+}
+
 fn pack_layer_experts_host(
     path: &Path,
     layer_idx: usize,
     n_experts: usize,
     h: usize,
     inter: usize,
-) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>), String>
-{
+) -> Result<PackedLayerExperts, String> {
     let m = open_mmap(path)?;
     let st = SafeTensors::deserialize(&m.mmap)
         .map_err(|e| format!("deserialize {:?}: {e}", path))?;
     let gate_w_sz = inter * (h / 2);
-    let gate_s_sz = inter * (h / 16);
+    let gate_k_sf = h / 16;
+    let gate_s_sz = inter * gate_k_sf;
+    let gate_s_swz_sz = (inter.div_ceil(128) * 128) * (gate_k_sf.div_ceil(4) * 4);
     let down_w_sz = h * (inter / 2);
-    let down_s_sz = h * (inter / 16);
+    let down_k_sf = inter / 16;
+    let down_s_sz = h * down_k_sf;
+    let down_s_swz_sz = (h.div_ceil(128) * 128) * (down_k_sf.div_ceil(4) * 4);
 
     let mut w_gate = vec![0u8; n_experts * gate_w_sz];
     let mut s_gate = vec![0u8; n_experts * gate_s_sz];
+    let mut s_gate_swz = vec![0u8; n_experts * gate_s_swz_sz];
     let mut s2_gate = vec![0u8; n_experts * 4];
+    let mut alpha_gate = vec![0u8; n_experts * 4];
     let mut w_up = vec![0u8; n_experts * gate_w_sz];
     let mut s_up = vec![0u8; n_experts * gate_s_sz];
+    let mut s_up_swz = vec![0u8; n_experts * gate_s_swz_sz];
     let mut s2_up = vec![0u8; n_experts * 4];
+    let mut alpha_up = vec![0u8; n_experts * 4];
+    let mut inv_in_gu = vec![0u8; n_experts * 4];
     let mut w_down = vec![0u8; n_experts * down_w_sz];
     let mut s_down = vec![0u8; n_experts * down_s_sz];
+    let mut s_down_swz = vec![0u8; n_experts * down_s_swz_sz];
     let mut s2_down = vec![0u8; n_experts * 4];
+    let mut alpha_down = vec![0u8; n_experts * 4];
+    let mut inv_in_down = vec![0u8; n_experts * 4];
 
     for e in 0..n_experts {
         let pfx = format!("model.language_model.layers.{layer_idx}.mlp.experts.{e}");
-        for (proj, wd, sd, s2d, wsz, ssz) in [
-            ("gate_proj", &mut w_gate, &mut s_gate, &mut s2_gate, gate_w_sz, gate_s_sz),
-            ("up_proj", &mut w_up, &mut s_up, &mut s2_up, gate_w_sz, gate_s_sz),
-            ("down_proj", &mut w_down, &mut s_down, &mut s2_down, down_w_sz, down_s_sz),
+        for (proj, wd, sd, swzd, s2d, ad, invd, wsz, ssz, swz_sz, n_dim, k_sf) in [
+            ("gate_proj", &mut w_gate, &mut s_gate, &mut s_gate_swz, &mut s2_gate, &mut alpha_gate, Some(&mut inv_in_gu), gate_w_sz, gate_s_sz, gate_s_swz_sz, inter, gate_k_sf),
+            ("up_proj", &mut w_up, &mut s_up, &mut s_up_swz, &mut s2_up, &mut alpha_up, None, gate_w_sz, gate_s_sz, gate_s_swz_sz, inter, gate_k_sf),
+            ("down_proj", &mut w_down, &mut s_down, &mut s_down_swz, &mut s2_down, &mut alpha_down, Some(&mut inv_in_down), down_w_sz, down_s_sz, down_s_swz_sz, h, down_k_sf),
         ] {
             let w = st
                 .tensor(&format!("{pfx}.{proj}.weight"))
@@ -209,20 +267,51 @@ fn pack_layer_experts_host(
                 .tensor(&format!("{pfx}.{proj}.weight_scale_2"))
                 .map_err(|er| format!("missing {pfx}.{proj}.weight_scale_2: {er}"))?
                 .data();
-            if w.len() != wsz || s.len() != ssz || s2.len() != 4 {
+            let ins = st
+                .tensor(&format!("{pfx}.{proj}.input_scale"))
+                .map_err(|er| format!("missing {pfx}.{proj}.input_scale: {er}"))?
+                .data();
+            if w.len() != wsz || s.len() != ssz || s2.len() != 4 || ins.len() != 4 {
                 return Err(format!(
-                    "expert shape mismatch L{layer_idx} E{e} {proj}: w={} s={} s2={}",
+                    "expert shape mismatch L{layer_idx} E{e} {proj}: w={} s={} s2={} in={}",
                     w.len(),
                     s.len(),
-                    s2.len()
+                    s2.len(),
+                    ins.len()
                 ));
             }
             wd[e * wsz..(e + 1) * wsz].copy_from_slice(w);
             sd[e * ssz..(e + 1) * ssz].copy_from_slice(s);
+            swizzle_sf_128x4(&mut swzd[e * swz_sz..(e + 1) * swz_sz], s, n_dim, k_sf);
             s2d[e * 4..(e + 1) * 4].copy_from_slice(s2);
+            let s2_f = f32::from_le_bytes(s2.try_into().unwrap());
+            let in_f = f32::from_le_bytes(ins.try_into().unwrap());
+            ad[e * 4..(e + 1) * 4].copy_from_slice(&(in_f * s2_f).to_le_bytes());
+            if let Some(id_buf) = invd {
+                let inv_f = if in_f > 0.0 { 1.0 / in_f } else { 1.0 };
+                id_buf[e * 4..(e + 1) * 4].copy_from_slice(&inv_f.to_le_bytes());
+            }
         }
     }
-    Ok((w_gate, s_gate, s2_gate, w_up, s_up, s2_up, w_down, s_down, s2_down))
+    Ok(PackedLayerExperts {
+        w_gate,
+        s_gate,
+        s_gate_swz,
+        s2_gate,
+        alpha_gate,
+        w_up,
+        s_up,
+        s_up_swz,
+        s2_up,
+        alpha_up,
+        inv_in_gu,
+        w_down,
+        s_down,
+        s_down_swz,
+        s2_down,
+        alpha_down,
+        inv_in_down,
+    })
 }
 
 pub fn default_ple_slab_dir(model_dir: &Path) -> PathBuf {
@@ -412,7 +501,6 @@ pub fn load_qwen4_weights(
                 )?,
             })
         };
-        let (wg, sg, s2g, wu, su, s2u, wd, sd, s2d) = pe;
         let r_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.mlp.gate.weight"))?;
         let sg_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.mlp.shared_expert.gate_proj.weight"))?;
         let su_b = get_tensor_bytes(&ne_sts, &loc, &format!("{lp}.mlp.shared_expert.up_proj.weight"))?;
@@ -421,15 +509,23 @@ pub fn load_qwen4_weights(
             // Pad 7 rows so output stride (256 + 512 + 512 + 1 + 7 = 1288) is 8-row Tensor-Core aligned!
             in_proj_all: upload_concat_padded(drv, stream, &[r_b, sg_b, su_b, sgl_b], 7 * h * 2)?,
             shared_down: upload_named(drv, stream, &ne_sts, &loc, &format!("{lp}.mlp.shared_expert.down_proj.weight"))?,
-            w_gate: upload_bytes(drv, stream, &wg)?,
-            s_gate: upload_bytes(drv, stream, &sg)?,
-            s2_gate: upload_bytes(drv, stream, &s2g)?,
-            w_up: upload_bytes(drv, stream, &wu)?,
-            s_up: upload_bytes(drv, stream, &su)?,
-            s2_up: upload_bytes(drv, stream, &s2u)?,
-            w_down: upload_bytes(drv, stream, &wd)?,
-            s_down: upload_bytes(drv, stream, &sd)?,
-            s2_down: upload_bytes(drv, stream, &s2d)?,
+            w_gate: upload_bytes(drv, stream, &pe.w_gate)?,
+            s_gate: upload_bytes(drv, stream, &pe.s_gate)?,
+            s_gate_swz: upload_bytes(drv, stream, &pe.s_gate_swz)?,
+            s2_gate: upload_bytes(drv, stream, &pe.s2_gate)?,
+            alpha_gate: upload_bytes(drv, stream, &pe.alpha_gate)?,
+            w_up: upload_bytes(drv, stream, &pe.w_up)?,
+            s_up: upload_bytes(drv, stream, &pe.s_up)?,
+            s_up_swz: upload_bytes(drv, stream, &pe.s_up_swz)?,
+            s2_up: upload_bytes(drv, stream, &pe.s2_up)?,
+            alpha_up: upload_bytes(drv, stream, &pe.alpha_up)?,
+            inv_in_gu: upload_bytes(drv, stream, &pe.inv_in_gu)?,
+            w_down: upload_bytes(drv, stream, &pe.w_down)?,
+            s_down: upload_bytes(drv, stream, &pe.s_down)?,
+            s_down_swz: upload_bytes(drv, stream, &pe.s_down_swz)?,
+            s2_down: upload_bytes(drv, stream, &pe.s2_down)?,
+            alpha_down: upload_bytes(drv, stream, &pe.alpha_down)?,
+            inv_in_down: upload_bytes(drv, stream, &pe.inv_in_down)?,
         };
         layers.push(Qwen4LayerWeights {
             attn_hc,

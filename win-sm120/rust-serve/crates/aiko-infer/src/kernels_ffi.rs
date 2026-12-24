@@ -1787,6 +1787,30 @@ pub struct AikoKernels {
             i32, i32, i32, i32, i32, u64,
         ) -> i32,
     >,
+    pub cutlass_nvfp4_group_mm_sm120: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, u64, u64, u64,
+        ) -> i32,
+    >,
+    pub q4_moe_nvfp4_meta_and_scatter_quant: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, i32, u64,
+        ) -> i32,
+    >,
+    pub q4_moe_nvfp4_silu_mul_quant: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64,
+            i32, i32, i32, i32, u64,
+        ) -> i32,
+    >,
+    pub q4_moe_nvfp4_weighted_reduce_bf16: Option<
+        unsafe extern "C" fn(
+            u64, u64, u64, u64,
+            i32, i32, i32, i32, u64,
+        ) -> i32,
+    >,
     pub q4_moe_prep_fused_bf16: Option<
         unsafe extern "C" fn(u64, u64, u64, u64, u64, i32, i32, i32, i32, i32, u64) -> i32,
     >,
@@ -2227,6 +2251,22 @@ impl AikoKernels {
                     .map(|s| *s),
                 q4_nvfp4_moe_grouped_bf16: lib
                     .get(b"aiko_q4_nvfp4_moe_grouped_bf16\0")
+                    .ok()
+                    .map(|s| *s),
+                cutlass_nvfp4_group_mm_sm120: lib
+                    .get(b"aiko_cutlass_nvfp4_group_mm_sm120\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_moe_nvfp4_meta_and_scatter_quant: lib
+                    .get(b"aiko_q4_moe_nvfp4_meta_and_scatter_quant\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_moe_nvfp4_silu_mul_quant: lib
+                    .get(b"aiko_q4_moe_nvfp4_silu_mul_quant\0")
+                    .ok()
+                    .map(|s| *s),
+                q4_moe_nvfp4_weighted_reduce_bf16: lib
+                    .get(b"aiko_q4_moe_nvfp4_weighted_reduce_bf16\0")
                     .ok()
                     .map(|s| *s),
                 q4_moe_prep_fused_bf16: lib
