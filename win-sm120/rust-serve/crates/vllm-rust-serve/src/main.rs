@@ -1041,10 +1041,13 @@ async fn handle_request_inner(
         }
         match path.as_str() {
             "/status" => {
+                state
+                    .dash
+                    .reconcile_http_active(state.metrics.active_requests.load(Ordering::Relaxed));
                 return Ok(full_json(
                     StatusCode::OK,
                     state.dash.snapshot_json().to_string(),
-                ))
+                ));
             }
             "/props" => {
                 return Ok(full_json(
@@ -1055,8 +1058,10 @@ async fn handle_request_inner(
             "/api/state/stream" => {
                 let (tx, rx) = mpsc::channel(16);
                 let dash = Arc::clone(&state.dash);
+                let metrics_st = Arc::clone(&state.metrics);
                 let mut b_rx = dash.state_tx.subscribe();
                 tokio::spawn(async move {
+                    dash.reconcile_http_active(metrics_st.active_requests.load(Ordering::Relaxed));
                     let init = format!("event: state\ndata: {}\n\n", dash.snapshot_json());
                     if tx.send(Ok(Frame::data(Bytes::from(init)))).await.is_err() {
                         return;
@@ -2281,7 +2286,7 @@ vllm:dynamic_mtp_k {}\n",
                                     chunk.cached_tokens,
                                 );
                             }
-                            let mut alive = true;
+                            let mut alive = !tx.is_closed();
                             let mut has_tools = false;
                             let mut has_incomplete_tools = false;
                             let mut events = Vec::with_capacity(4);
@@ -2569,6 +2574,56 @@ vllm:dynamic_mtp_k {}\n",
                 return Ok(sse_unbounded_stream_resp(rx));
             }
             let _active_guard = ActiveGuard(&state.metrics.active_requests);
+            struct NonStreamDashGuard {
+                dash: Arc<AikoDashboard>,
+                eng: Arc<AikoNativeEngine>,
+                rid: String,
+                dev_rec: Option<Arc<dev_telemetry::DevReqRecorder>>,
+                disarmed: bool,
+            }
+            impl NonStreamDashGuard {
+                fn disarm(&mut self) {
+                    self.disarmed = true;
+                }
+            }
+            impl Drop for NonStreamDashGuard {
+                fn drop(&mut self) {
+                    if self.disarmed {
+                        return;
+                    }
+                    let end_snap = self.eng.telemetry_snapshot();
+                    self.dash.update_engine_telemetry(end_snap.clone());
+                    if let Some(ref rec) = self.dev_rec {
+                        rec.mark_client_disconnected();
+                        for w in self.dash.dev_telemetry.finish_trace(
+                            rec,
+                            499,
+                            "abort",
+                            Some("client disconnected"),
+                            None,
+                            None,
+                            false,
+                            &end_snap,
+                        ) {
+                            self.dash.log("warn", "dev", &w);
+                        }
+                    }
+                    self.dash.finish_request_full(
+                        &self.rid,
+                        499,
+                        Some("client disconnected".to_string()),
+                        Some("abort"),
+                        None,
+                    );
+                }
+            }
+            let mut ns_dash_guard = NonStreamDashGuard {
+                dash: Arc::clone(&state.dash),
+                eng: Arc::clone(&eng_c),
+                rid: rid.clone(),
+                dev_rec: dev_rec.clone(),
+                disarmed: false,
+            };
             if is_chat {
                 let tok_ns = Arc::clone(&eng_c.tokenizer);
                 let dash_ns = Arc::clone(&state.dash);
@@ -2814,6 +2869,7 @@ vllm:dynamic_mtp_k {}\n",
                                 state.dash.log("warn", "dev", &w);
                             }
                         }
+                        ns_dash_guard.disarm();
                         state.dash.finish_request_full(
                             &rid,
                             200,
@@ -2840,6 +2896,7 @@ vllm:dynamic_mtp_k {}\n",
                                 state.dash.log("warn", "dev", &w);
                             }
                         }
+                        ns_dash_guard.disarm();
                         state.dash.finish_request(&rid, 500, Some(e.clone()));
                         Ok(full_json(
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2849,6 +2906,7 @@ vllm:dynamic_mtp_k {}\n",
                     Err(e) => {
                         let msg = e.to_string();
                         state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                        ns_dash_guard.disarm();
                         state.dash.finish_request(&rid, 500, Some(msg.clone()));
                         Ok(full_json(
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3021,6 +3079,7 @@ vllm:dynamic_mtp_k {}\n",
                             state.dash.log("warn", "dev", &w);
                         }
                     }
+                    ns_dash_guard.disarm();
                     state
                         .dash
                         .finish_request_full(&rid, 200, None, first_fr, Some(&resp_str));
@@ -3043,6 +3102,7 @@ vllm:dynamic_mtp_k {}\n",
                             state.dash.log("warn", "dev", &w);
                         }
                     }
+                    ns_dash_guard.disarm();
                     state.dash.finish_request(&rid, 500, Some(e.clone()));
                     Ok(full_json(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -3052,6 +3112,7 @@ vllm:dynamic_mtp_k {}\n",
                 Err(e) => {
                     let msg = e.to_string();
                     state.metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                    ns_dash_guard.disarm();
                     state.dash.finish_request(&rid, 500, Some(msg.clone()));
                     Ok(full_json(
                         StatusCode::INTERNAL_SERVER_ERROR,

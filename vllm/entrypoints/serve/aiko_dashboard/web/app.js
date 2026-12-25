@@ -611,8 +611,8 @@ function saver(on) {
 }
 new ResizeObserver(() => { if (SS.on) { saverLayout(); saverFrame(true); } }).observe($(".hero"));
 
-/* ---- Left-gutter Vertical Context Pool Indicator ---- */
-let ctxRailScaleKey = "", lastIdleParkedTok = 0;
+/* ---- Left-gutter Vertical Context Indicator (dynamically scaled to loaded model's max_context) ---- */
+let ctxRailScaleKey = "";
 function fmtPoolTok(n, exactBin = false) {
   if (!num(n) || n <= 0) return "0";
   if (exactBin && n >= 1024 && n < 1048576 && n % 1024 === 0) return `${Math.round(n / 1024)}k`;
@@ -622,41 +622,33 @@ function fmtPoolTok(n, exactBin = false) {
   if (n >= 1e3) return `${(n / 1e3).toFixed(1).replace(/\.0$/, "")}k`;
   return String(Math.round(n));
 }
-function fmtPoolBytes(b) {
-  if (!num(b) || b <= 0) return "0";
-  const g = b / 1024 ** 3;
-  if (g >= 0.1) return `${g.toFixed(g >= 10 ? 1 : 2)}G`;
-  return `${Math.max(1, Math.round(b / 1024 ** 2))}M`;
-}
-function ctxLogPos(tok, cap) {
+function ctxLinearPos(tok, cap) {
   if (!num(tok) || !num(cap) || tok <= 0 || cap <= 0) return 0;
-  const knee = clamp(cap / 1024, 128, 1024);
-  return clamp(Math.log1p(Math.min(tok, cap) / knee) / Math.log1p(cap / knee) * 100, 0, 100);
+  const pct = (Math.min(tok, cap) / cap) * 100;
+  return clamp(pct > 0 && pct < 1.2 ? 1.2 : pct, 0, 100);
 }
-function buildCtxTicks(cap, maxCtx) {
-  if (cap <= 0) return [];
-  const list = [{ tok: 0, p: 0, ctx: false }, { tok: cap, p: 100, ctx: false }];
-  if (maxCtx > 0 && maxCtx < cap * 0.92) {
-    const p = ctxLogPos(maxCtx, cap);
-    if (p >= 10 && p <= 90) list.push({ tok: maxCtx, p, ctx: true });
-  }
-  const cands = [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576];
-  for (const c of cands) {
-    if (c >= cap * 0.93) continue;
-    const p = ctxLogPos(c, cap);
-    if (p < 8.5 || p > 91.5) continue;
-    if (list.every(x => Math.abs(x.p - p) >= (x.tok === 0 ? 8.5 : 14))) {
-      list.push({ tok: c, p, ctx: false });
+function buildCtxTicks(scaleCap, maxCtx) {
+  if (scaleCap <= 0) return [];
+  const fracs = [0, 0.25, 0.5, 0.75, 1];
+  const list = fracs.map(f => {
+    const tok = Math.round(scaleCap * f);
+    const isMaxHorizon = maxCtx > 0 && scaleCap > maxCtx && Math.abs(tok - maxCtx) <= Math.max(2, maxCtx * 0.005);
+    return { tok, p: f * 100, ctx: isMaxHorizon };
+  });
+  if (maxCtx > 0 && scaleCap > maxCtx) {
+    const p = (maxCtx / scaleCap) * 100;
+    if (p >= 8 && p <= 92 && list.every(x => Math.abs(x.p - p) >= 9)) {
+      list.push({ tok: maxCtx, p, ctx: true });
     }
   }
   return list.sort((a, b) => a.p - b.p);
 }
-function ensureCtxRail(el, cap, maxCtx) {
-  const key = `${BTI18N.lang}|${cap}|${maxCtx}`;
+function ensureCtxRail(el, modelId, scaleCap, maxCtx) {
+  const key = `${BTI18N.lang}|${modelId}|${scaleCap}|${maxCtx}`;
   if (ctxRailScaleKey === key && el.querySelector(".cxr-track")) return;
   ctxRailScaleKey = key;
-  const ticks = buildCtxTicks(cap, maxCtx);
-  const ctxPct = maxCtx > 0 && maxCtx < cap ? ctxLogPos(maxCtx, cap) : -1;
+  const ticks = buildCtxTicks(scaleCap, maxCtx);
+  const ctxPct = maxCtx > 0 && scaleCap > maxCtx ? (maxCtx / scaleCap) * 100 : -1;
   el.innerHTML =
     `<div class="cxr-hd"><span class="cxr-dot"></span><span class="cxr-k">${esc(BTI18N.t('ctxPool.title'))}</span></div>`
     + `<div class="cxr-val">0</div>`
@@ -672,21 +664,42 @@ function ensureCtxRail(el, cap, maxCtx) {
     +   `<div class="cxr-ticks">${ticks.map(t => `<span class="cxr-tk${t.ctx ? " ctx" : ""}" data-tok="${t.tok}" style="bottom:${t.p.toFixed(2)}%">${esc(fmtPoolTok(t.tok, true))}</span>`).join("")}</div>`
     + `</div>`
     + `<div class="cxr-ft">`
-    +   `<div class="cxr-row"><span>${esc(BTI18N.t('ctxPool.vram'))}</span><b id="cxr-vram">-</b></div>`
     +   `<div class="cxr-row"><span class="cxr-tag"><i style="background:var(--ember)"></i>${esc(BTI18N.t('ctxPool.live'))}</span><b id="cxr-live">0</b></div>`
     +   `<div class="cxr-row"><span class="cxr-tag"><i style="background:var(--glass)"></i>${esc(BTI18N.t('ctxPool.cache'))}</span><b id="cxr-cache">0</b></div>`
+    +   `<div class="cxr-row"><span>${esc(BTI18N.t('ctxPool.vram'))}</span><b id="cxr-vram">-</b></div>`
     + `</div>`;
 }
 function drawCtxPool(live, eng, slots, conv, none) {
   const el = $("#ctx-rail");
   if (!el) return;
   const kvObj = live.kv || {};
-  const maxCtx = num(eng.max_context) && eng.max_context > 0 ? eng.max_context : 0;
-  const cap = !none && num(kvObj.capacity_tokens) && kvObj.capacity_tokens > 0 ? kvObj.capacity_tokens : maxCtx;
-  ensureCtxRail(el, cap, maxCtx);
-  if (none || cap <= 0) {
+  const loadedModel = (M && Array.isArray(M.models))
+    ? M.models.find(m => m && m.status && m.status.value === "loaded" && !m.asleep)
+    : null;
+  const modelId = (eng && eng.model) || (loadedModel && loadedModel.id) || "";
+  const maxCtx = (num(eng.max_context) && eng.max_context > 0)
+    ? eng.max_context
+    : (loadedModel && num(loadedModel.context_length) && loadedModel.context_length > 0 ? loadedModel.context_length : 0);
+  const poolCap = (!none && num(kvObj.capacity_tokens) && kvObj.capacity_tokens > 0) ? kvObj.capacity_tokens : maxCtx;
+  const baseCap = maxCtx > 0 ? maxCtx : poolCap;
+
+  const poolBlockTok = num(kvObj.used_tokens) && kvObj.used_tokens > 0 ? kvObj.used_tokens : 0;
+  const busySlots = (slots || []).filter(s => s && s.is_processing);
+  const busy = busySlots.length > 0 || live.state === "reading" || live.state === "generating";
+  const activeTotal = busySlots.reduce((t, s) => t + (num(s.ctx_used) ? s.ctx_used : (s.prompt_tokens || 0) + (s.generated || 0)), 0);
+  const activeReused = busySlots.reduce((t, s) => t + clamp(s.reused || 0, 0, s.prompt_tokens || 0), 0);
+  const activeFresh = Math.max(0, activeTotal - activeReused);
+  const parkedCnt = conv && num(conv.parked) && conv.parked > 0 ? conv.parked : 0;
+
+  // Scale dynamically to the loaded model's `max_context` (stepping up in clean multiples of `max_context`
+  // only while concurrent batched requests simultaneously exceed 1× `max_context`).
+  const scaleCap = (baseCap > 0 && busy && activeTotal > baseCap)
+    ? Math.min(Math.max(baseCap, poolCap), baseCap * Math.ceil(activeTotal / baseCap))
+    : baseCap;
+
+  ensureCtxRail(el, modelId, scaleCap, maxCtx);
+  if (none || scaleCap <= 0) {
     el.dataset.s = "off";
-    lastIdleParkedTok = 0;
     text(el.querySelector(".cxr-val"), "-");
     text($("#cxr-cap"), "/ -");
     text($("#cxr-pct"), "0%");
@@ -700,41 +713,32 @@ function drawCtxPool(live, eng, slots, conv, none) {
     return;
   }
 
-  const poolBlockTok = num(kvObj.used_tokens) && kvObj.used_tokens > 0 ? kvObj.used_tokens : 0;
-  const busySlots = (slots || []).filter(s => s.is_processing);
-  const busy = busySlots.length > 0 || live.state === "reading" || live.state === "generating";
-  const activeTotal = busySlots.reduce((t, s) => t + (num(s.ctx_used) ? s.ctx_used : (s.prompt_tokens || 0) + (s.generated || 0)), 0);
-  const activeReused = busySlots.reduce((t, s) => t + clamp(s.reused || 0, 0, s.prompt_tokens || 0), 0);
-  const activeFresh = Math.max(0, activeTotal - activeReused);
-  const parkedCnt = conv && num(conv.parked) && conv.parked > 0 ? conv.parked : 0;
+  const cachedTok = busy ? Math.min(scaleCap, activeReused) : Math.min(scaleCap, poolBlockTok);
+  const liveTok = busy ? Math.min(Math.max(0, scaleCap - cachedTok), activeFresh) : 0;
+  const populatedTok = Math.min(scaleCap, cachedTok + liveTok);
+  const reservedTok = (!busy || poolBlockTok <= populatedTok) ? 0 : Math.min(scaleCap - populatedTok, Math.min(poolBlockTok, baseCap) - populatedTok);
 
-  if (!busy) lastIdleParkedTok = poolBlockTok;
-  const cachedTok = !busy ? poolBlockTok : Math.min(Math.max(poolBlockTok, activeTotal), Math.max(activeReused, parkedCnt > 0 ? lastIdleParkedTok : 0));
-  const liveTok = busy ? activeFresh : 0;
-  const populatedTok = Math.min(cap, cachedTok + liveTok);
-  const reservedTok = busy && poolBlockTok > populatedTok ? Math.min(cap - populatedTok, poolBlockTok - populatedTok) : 0;
-
-  const hCache = ctxLogPos(cachedTok, cap);
-  const hUsed = ctxLogPos(populatedTok, cap);
+  const hCache = cachedTok > 0 ? ctxLinearPos(cachedTok, scaleCap) : 0;
+  const hUsed = populatedTok > 0 ? ctxLinearPos(populatedTok, scaleCap) : 0;
   const hLive = Math.max(0, hUsed - hCache);
-  const hTotal = ctxLogPos(populatedTok + reservedTok, cap);
+  const hTotal = (populatedTok + Math.max(0, reservedTok)) > 0 ? ctxLinearPos(populatedTok + Math.max(0, reservedTok), scaleCap) : 0;
   const hRes = Math.max(0, hTotal - hUsed);
 
-  const rawPct = populatedTok / cap * 100;
-  const pctStr = populatedTok <= 0 ? "0%" : rawPct < 0.1 ? `${rawPct.toFixed(2)}%` : rawPct < 10 ? `${rawPct.toFixed(1)}%` : `${Math.round(rawPct)}%`;
+  const rawPct = (populatedTok / scaleCap) * 100;
+  const pctStr = populatedTok <= 0 ? "0%" : rawPct < 0.1 ? `${rawPct.toFixed(2)}%` : rawPct < 99.95 ? `${rawPct.toFixed(1)}%` : "100%";
 
   el.dataset.s = busy ? "live" : cachedTok > 0 ? "cached" : "idle";
   text(el.querySelector(".cxr-val"), fmtPoolTok(populatedTok));
-  text($("#cxr-cap"), `/ ${fmtPoolTok(cap)}`);
+  text($("#cxr-cap"), `/ ${fmtPoolTok(scaleCap, true)}`);
   text($("#cxr-pct"), pctStr);
 
   const fc = $("#cxr-f-cache"), fl = $("#cxr-f-live"), fr = $("#cxr-f-res"), men = $("#cxr-men");
   fc.style.height = `${hCache.toFixed(2)}%`;
-  fc.style.setProperty("--w", `${(cachedTok / cap * 100).toFixed(2)}%`);
+  fc.style.setProperty("--w", `${(cachedTok / scaleCap * 100).toFixed(2)}%`);
   fl.style.bottom = `${hCache.toFixed(2)}%`;
   fl.style.height = `${hLive.toFixed(2)}%`;
-  fl.style.setProperty("--l", `${(cachedTok / cap * 100).toFixed(2)}%`);
-  fl.style.setProperty("--w", `${(liveTok / cap * 100).toFixed(2)}%`);
+  fl.style.setProperty("--l", `${(cachedTok / scaleCap * 100).toFixed(2)}%`);
+  fl.style.setProperty("--w", `${(liveTok / scaleCap * 100).toFixed(2)}%`);
   fr.style.bottom = `${hUsed.toFixed(2)}%`;
   fr.style.height = `${hRes.toFixed(2)}%`;
   men.style.bottom = `${hUsed.toFixed(2)}%`;
@@ -747,22 +751,24 @@ function drawCtxPool(live, eng, slots, conv, none) {
 
   const totKvBytes = num(eng.kv_cache_bytes) && eng.kv_cache_bytes > 0 ? eng.kv_cache_bytes : 0;
   const convBytes = conv && num(conv.bytes) && conv.bytes > 0 ? conv.bytes : 0;
-  const usedKvBytes = totKvBytes > 0 ? Math.min(totKvBytes, Math.max((populatedTok / cap) * totKvBytes, convBytes + (liveTok / cap) * totKvBytes)) : 0;
-  text($("#cxr-vram"), totKvBytes > 0 ? `${fmtPoolBytes(usedKvBytes)}/${(totKvBytes / 1024 ** 3).toFixed(0)}G` : "-");
+  const denomPool = Math.max(poolCap, scaleCap, 1);
+  const usedKvBytes = totKvBytes > 0 ? Math.min(totKvBytes, Math.max((Math.max(poolBlockTok, populatedTok) / denomPool) * totKvBytes, convBytes)) : 0;
   text($("#cxr-live"), busy ? fmtPoolTok(activeTotal) : "0");
-  text($("#cxr-cache"), parkedCnt > 0 ? `${fmtPoolTok(cachedTok)}·${parkedCnt}p` : fmtPoolTok(cachedTok));
+  text($("#cxr-cache"), parkedCnt > 0 ? `${fmtPoolTok(busy ? activeReused : poolBlockTok)}·${parkedCnt}p` : fmtPoolTok(busy ? activeReused : poolBlockTok));
+  text($("#cxr-vram"), poolCap > 0 ? fmtPoolTok(poolCap, true) : "-");
 
   el.title = BTI18N.t('ctxPool.tooltip', {
     used: fmt(populatedTok),
-    cap: fmt(cap),
+    cap: fmt(scaleCap),
     pct: rawPct < 0.1 && populatedTok > 0 ? rawPct.toFixed(2) : rawPct.toFixed(1),
     active: fmt(activeTotal),
     slots: busySlots.length,
-    cached: fmt(cachedTok),
+    cached: fmt(busy ? activeReused : poolBlockTok),
     parked: parkedCnt,
     usedGib: (usedKvBytes / 1024 ** 3).toFixed(2),
     totGib: (totKvBytes / 1024 ** 3).toFixed(1),
-    maxCtx: fmt(maxCtx || cap),
+    maxCtx: fmt(maxCtx || scaleCap),
+    poolCap: fmt(poolCap || scaleCap),
   });
 }
 

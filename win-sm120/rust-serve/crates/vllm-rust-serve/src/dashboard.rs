@@ -652,12 +652,28 @@ impl AikoDashboard {
         }
         self.has_vision.store(vision, Ordering::Relaxed);
         self.model_loaded.store(true, Ordering::Relaxed);
-        if let Ok(mut g) = self.inner.lock() {
+        let stale_ids: Vec<String> = if let Ok(mut g) = self.inner.lock() {
             g.eng_mem = mem;
             g.eng_snap = snap.clone();
             g.act_state.prev_at = Instant::now();
             g.act_state.prev_snap = snap;
             g.act_state.last_routed = vec![0.0; MAP_CELLS];
+            g.live_reqs
+                .values()
+                .filter(|r| r.model != name)
+                .map(|r| r.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for id in stale_ids {
+            self.finish_request_full(
+                &id,
+                499,
+                Some("superseded by model load".to_string()),
+                Some("abort"),
+                None,
+            );
         }
         self.trigger_state_push();
     }
@@ -665,13 +681,58 @@ impl AikoDashboard {
     pub fn set_model_unloaded(&self) {
         self.model_loaded.store(false, Ordering::Relaxed);
         self.has_vision.store(false, Ordering::Relaxed);
-        if let Ok(mut g) = self.inner.lock() {
+        let stale_ids: Vec<String> = if let Ok(mut g) = self.inner.lock() {
             g.eng_mem = EngineMemoryBreakdown::default();
             g.eng_snap = EngineTelemetrySnapshot::default();
             g.act_state.last_active_at = None;
             g.act_state.last_routed.fill(0.0);
+            g.live_reqs.keys().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        for id in stale_ids {
+            self.finish_request_full(
+                &id,
+                499,
+                Some("model unloaded".to_string()),
+                Some("abort"),
+                None,
+            );
         }
         self.trigger_state_push();
+    }
+
+    /// Reaps any orphaned UI slot entries from unloaded models or dropped HTTP sockets
+    /// when both HTTP `active_requests` and engine `num_requests_running` are zero.
+    pub fn reconcile_http_active(&self, http_active: u64) {
+        let (cur_model, _, is_loaded, _) = self.active_model_info();
+        let stale: Vec<(String, &'static str)> = if let Ok(g) = self.inner.lock() {
+            if g.live_reqs.is_empty() {
+                return;
+            }
+            g.live_reqs
+                .values()
+                .filter_map(|r| {
+                    if !is_loaded {
+                        Some((r.id.clone(), "model unloaded"))
+                    } else if !cur_model.is_empty() && r.model != cur_model {
+                        Some((r.id.clone(), "superseded by model load"))
+                    } else if http_active == 0
+                        && g.eng_snap.num_requests_running == 0
+                        && r.started.elapsed() > Duration::from_millis(500)
+                    {
+                        Some((r.id.clone(), "client disconnected"))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (id, reason) in stale {
+            self.finish_request_full(&id, 499, Some(reason.to_string()), Some("abort"), None);
+        }
     }
 
     pub fn active_model_info(&self) -> (String, u64, bool, bool) {

@@ -361,10 +361,90 @@ const BTBar = (function () {
   function setPage(which) { if (which === page) return; page = which; render(); }
   // a language switch: the bar redraws from its state (an open menu in place, the focused item keeping focus)
   BTI18N.onChange(() => { last = ""; render(); });
+  // Scrub orphaned/zombie UI slots (e.g. from unloaded checkpoints after hot-reload or dropped non-stream sockets)
+  // before any view or sparkline history consumes the snapshot.
+  const slotWatch = new Map();
+  function sanitizeState(d) {
+    if (!d || typeof d !== "object") return d;
+    const curModel = (d.engine && d.engine.model) ? String(d.engine.model) : "";
+    const now = Date.now();
+    let scrubbed = 0, scrubbedRate = 0;
+    if (Array.isArray(d.slots)) {
+      for (const s of d.slots) {
+        if (!s || !s.is_processing) {
+          if (s) slotWatch.delete(s.id);
+          continue;
+        }
+        const wrongModel = !!(curModel && s.model && String(s.model) !== curModel);
+        let stalledDecode = false;
+        const prev = slotWatch.get(s.id);
+        if (!prev || prev.started !== s.started || prev.gen !== s.generated || prev.model !== s.model) {
+          slotWatch.set(s.id, { started: s.started, gen: s.generated, model: s.model, at: now });
+        } else if (s.state === "decoding" && (now - prev.at) > 20000) {
+          stalledDecode = true;
+        }
+        if (wrongModel || stalledDecode) {
+          scrubbed++;
+          scrubbedRate += (typeof s.tok_s === "number" && Number.isFinite(s.tok_s)) ? s.tok_s : 0;
+          slotWatch.delete(s.id);
+          Object.assign(s, {
+            is_processing: false,
+            state: "idle",
+            api: null,
+            model: null,
+            tok_s: 0,
+            generated: 0,
+            max_tokens: null,
+            prompt_tokens: 0,
+            prefill_done: 0,
+            reused: null,
+            ttft_s: null,
+            ctx_used: 0,
+            drafts_offered: null,
+            drafts_accepted: null,
+            started: null,
+            path: null,
+            prompt_ms: null,
+          });
+          if (d.history && Array.isArray(d.history.slot_tok_s) && Array.isArray(d.history.slot_tok_s[s.id])) {
+            const arr = d.history.slot_tok_s[s.id];
+            if (arr.length) arr[arr.length - 1] = 0;
+          }
+        }
+      }
+    }
+    if (scrubbed > 0 && Array.isArray(d.slots)) {
+      const realActive = d.slots.filter(s => s && s.is_processing).length;
+      if (d.live && typeof d.live === "object") {
+        if (d.live.slots && typeof d.live.slots === "object") {
+          d.live.slots.active = realActive;
+        }
+        if (realActive === 0) {
+          d.live.state = curModel ? "idle" : "unloaded";
+          d.live.tok_s = null;
+          d.live.prefill_tok_s_mean = null;
+        } else if (typeof d.live.tok_s === "number" && Number.isFinite(d.live.tok_s)) {
+          d.live.tok_s = Math.max(0, +(d.live.tok_s - scrubbedRate).toFixed(1));
+        }
+      }
+      if (Array.isArray(d.models)) {
+        for (const m of d.models) {
+          if (!m) continue;
+          if (curModel && m.id === curModel) m.running = realActive;
+          else if (!m.status || m.status.value !== "loaded") m.running = 0;
+        }
+      }
+    }
+    if (curModel && Array.isArray(d.requests)) {
+      d.requests = d.requests.filter(r => !(r && r.http_status == null && r.model && String(r.model) !== curModel));
+    }
+    return d;
+  }
+
   // the one state stream for every view: the bar takes each state, then onState(data) hands it to the view on screen (null when
   // the server is locked or offline). Opens it; the returned function opens it again, e.g. once a key is accepted.
   function follow(onState) {
-    const connect = stream(() => "api/state/stream", data => { BTLock.hide(); update(data); if (onState) onState(data); },
+    const connect = stream(() => "api/state/stream", data => { sanitizeState(data); BTLock.hide(); update(data); if (onState) onState(data); },
       s => { if (s === "locked" || s === "offline") { if (s === "locked") BTLock.show(!!key()); else BTLock.hide(); update(null, s === "locked"); if (onState) onState(null); } }, key);
     connect();
     return connect;
