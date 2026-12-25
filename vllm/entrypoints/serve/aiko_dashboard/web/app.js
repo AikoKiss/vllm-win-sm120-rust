@@ -704,7 +704,8 @@ function ctxPoolPos(tok, cap) {
 }
 function buildCtxTicks(cap, maxCtx) {
   if (cap <= 0) return [];
-  const list = [{ tok: 0, p: 0, ctx: false }, { tok: cap, p: 100, ctx: false }];
+  // Omit the 100% ceiling tick because `/ {cap}` is already displayed directly above the gauge in `.cxr-sub`.
+  const list = [{ tok: 0, p: 0, ctx: false }];
   // Pick a clean linear step interval that yields 3-5 interior ticks for the loaded model's KV-pool size.
   const steps = [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 250000, 262144, 500000, 524288, 1000000, 2000000, 5000000];
   let step = steps.find(s => cap / s <= 5.8) || Math.ceil(cap / 4);
@@ -712,13 +713,13 @@ function buildCtxTicks(cap, maxCtx) {
     const binSteps = [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
     step = binSteps.find(s => cap / s <= 5.2) || step;
   }
-  for (let v = step; v < cap * .91; v += step) {
+  for (let v = step; v <= cap * .94; v += step) {
     const p = (v / cap) * 100;
-    if (p >= 9 && p <= 91) list.push({ tok: v, p, ctx: false });
+    if (p >= 9 && p <= 94) list.push({ tok: v, p, ctx: false });
   }
-  if (maxCtx > 0 && maxCtx < cap * .92) {
+  if (maxCtx > 0 && maxCtx < cap * .94) {
     const p = (maxCtx / cap) * 100;
-    if (p >= 9 && p <= 91 && list.every(x => Math.abs(x.p - p) >= 10)) {
+    if (p >= 9 && p <= 94 && list.every(x => Math.abs(x.p - p) >= 10)) {
       list.push({ tok: maxCtx, p, ctx: true });
     }
   }

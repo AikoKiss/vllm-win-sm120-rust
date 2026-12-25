@@ -1062,20 +1062,20 @@ body {
 /* ---------- Vertical Context Pool Indicator (docked flush-left of screen on Console) ---------- */
 @media (min-width: 1181px) {
   #view-console {
-    padding-left: clamp(var(--gut), calc(126px - (100 * var(--vw) - 1920px) / 2), 126px);
+    padding-left: clamp(var(--gut), calc(152px - (100 * var(--vw) - 1920px) / 2), 152px);
   }
   #view-console > .ctx-rail {
     position: fixed;
     z-index: 12;
-    left: 8px;
+    left: 10px;
     right: auto;
-    top: 68px;
-    bottom: calc(var(--foot) + 8px);
-    width: 96px;
+    top: 70px;
+    bottom: calc(var(--foot) + 10px);
+    width: 118px;
     margin: 0;
   }
   html[dir="rtl"] #view-console > .ctx-rail {
-    left: 8px;
+    left: 10px;
     right: auto;
   }
 }
@@ -1085,10 +1085,10 @@ body {
   flex-direction: column;
   min-height: 0;
   margin: 14px 0 0;
-  padding: 12px 10px 11px;
+  padding: 14px 13px 13px;
   background: linear-gradient(180deg, #0B1222 0%, #070B15 100%);
   border: 1px solid rgba(138, 180, 255, .16);
-  border-radius: 11px;
+  border-radius: 12px;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .04), 0 14px 32px -14px rgba(2, 5, 12, .85);
   contain: layout paint;
   font-family: var(--font-mono);
@@ -1106,8 +1106,8 @@ body {
 .cxr-hd {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-bottom: 7px;
+  gap: 7px;
+  margin-bottom: 10px;
 }
 .cxr-dot {
   width: 7px;
@@ -1131,14 +1131,14 @@ body {
   50% { transform: scale(1.28); opacity: .72; }
 }
 .cxr-k {
-  font: 600 9.5px/1 var(--font-mono);
-  letter-spacing: .11em;
+  font: 600 10px/1 var(--font-mono);
+  letter-spacing: .12em;
   text-transform: uppercase;
   color: var(--fg-2);
   white-space: nowrap;
 }
 .cxr-val {
-  font: 600 19px/1.05 var(--font-mono);
+  font: 600 21px/1.05 var(--font-mono);
   letter-spacing: -.03em;
   color: var(--fg);
   white-space: nowrap;
@@ -1149,9 +1149,9 @@ body {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 4px;
-  margin-top: 3px;
-  font: 400 10px/1.2 var(--font-mono);
+  gap: 8px;
+  margin-top: 5px;
+  font: 400 10.5px/1.2 var(--font-mono);
   color: var(--fg-3);
   white-space: nowrap;
 }
@@ -1166,23 +1166,23 @@ body {
   min-height: 180px;
   display: flex;
   align-items: stretch;
-  gap: 8px;
-  margin: 12px 0;
+  gap: 10px;
+  margin: 15px 0 14px;
 }
 .cxr-well {
   position: relative;
-  width: 26px;
+  width: 30px;
   flex: none;
   background: #050913;
   border: 1px solid #192746;
-  border-radius: 7px;
+  border-radius: 8px;
   overflow: hidden;
   box-shadow: inset 0 2px 8px rgba(0, 0, 0, .75);
 }
 .cxr-track {
   position: absolute;
   inset: 3px;
-  border-radius: 4px;
+  border-radius: 5px;
   overflow: hidden;
   background: rgba(17, 26, 46, .5);
 }
@@ -1273,7 +1273,7 @@ body {
   position: relative;
   flex: 1;
   min-width: 0;
-  margin: 3px 0;
+  margin: 4px 0;
 }
 .cxr-tk {
   position: absolute;
@@ -1282,18 +1282,21 @@ body {
   transform: translateY(50%);
   display: flex;
   align-items: center;
-  gap: 4px;
-  font: 400 9.5px/1 var(--font-mono);
-  color: rgba(125, 147, 186, .72);
+  gap: 6px;
+  font: 400 10px/1 var(--font-mono);
+  color: rgba(125, 147, 186, .74);
   white-space: nowrap;
   transition: color .25s ease;
 }
+.cxr-tk[data-tok="0"] {
+  transform: translateY(15%);
+}
 .cxr-tk::before {
   content: "";
-  width: 5px;
+  width: 6px;
   height: 1px;
   flex: none;
-  background: rgba(125, 147, 186, .4);
+  background: rgba(125, 147, 186, .42);
   transition: background .25s ease, width .25s ease;
 }
 .cxr-tk.lit {
@@ -1301,29 +1304,29 @@ body {
 }
 .cxr-tk.lit::before {
   background: var(--glass);
-  width: 7px;
+  width: 8px;
 }
 .cxr-tk.ctx {
   color: rgba(255, 211, 132, .88);
 }
 .cxr-tk.ctx::before {
   background: var(--sulfur);
-  width: 7px;
+  width: 8px;
 }
 
 .cxr-ft {
   display: grid;
-  gap: 4px;
-  padding-top: 8px;
+  gap: 6px;
+  padding-top: 10px;
   border-top: 1px solid rgba(138, 180, 255, .11);
-  font: 400 9.5px/1.2 var(--font-mono);
+  font: 400 10px/1.25 var(--font-mono);
   color: var(--fg-3);
 }
 .cxr-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
+  gap: 8px;
   white-space: nowrap;
 }
 .cxr-row b {
