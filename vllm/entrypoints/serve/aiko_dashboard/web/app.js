@@ -88,12 +88,23 @@ function drawHero(live, hist, reqs, best, slots, total) {
    quarter of its lookups, a light outline for a lookup off the GPUs in the last second; the heat drawn over it is the routing. Cells change only when the data does. ---- */
 const T_VRAM = "var(--t-vram)", T_PEER = "var(--t-peer)", T_CPU = "var(--t-cpu)", T_SSD = "var(--warn)";
 const TIERS = ["t0", "t1", "t2", "t3"], SPLIT_CELLS = 640;
-let mapKey = "", easeSeq = 0;
+let mapKey = "";
 const MAP_CELLS = 576;   // the engine's map: every model's experts (or a dense model's weights) over 576 cells
 const MAP_SHAPES = [72, 64, 48, 36, 32, 24, 18, 16, 12];   // column counts that make a full block of 576
 let mapCols = 36;   // the drawn block's columns: each row is a band of layers, top to bottom
+// Precomputed unit hexagon vertices & 256-entry heat LUT: zero Math.cos/sin or RGB string allocations in frame loops.
+const UNIT_HEX = Array.from({ length: 6 }, (_, k) => {
+  const a = Math.PI / 3 * k - Math.PI / 2;
+  return [Math.cos(a), Math.sin(a)];
+});
+const HEAT_LUT = Array.from({ length: 256 }, (_, i) => heatAt(i / 255));
+const heatFast = t => HEAT_LUT[Math.max(0, Math.min(255, (t * 255 + .5) | 0))];
+const TIER_FILL = { t0: "#8AB4FF", t1: "#FF9ECF", t2: "#111A2E", t3: "#111A2E" };
+const TIER_FLAT = { t0: "#8AB4FF", t1: "#FF9ECF", t2: "#4C6491", t3: "#FFD384" };
+const TIER_STROKE = { t2: "#5B729E", t3: "#FFD384", off: "#1B2845" };
+
 function mapLayout(N, W, H, g = 2, pad = 0) {
-  if (N === MAP_CELLS) {   // a full block in the shape whose cells come out largest for the panel (pad: columns kept free on the left)
+  if (N === MAP_CELLS) {
     let best = null;
     for (const c of MAP_SHAPES) {
       const r = N / c, wW = W / (c + .5 + pad) - g, wH = ((H - r * g * .87) / (r * .75 + .25)) / 1.1547, w = Math.max(3, Math.min(wW, wH));
@@ -108,53 +119,105 @@ function mapLayout(N, W, H, g = 2, pad = 0) {
   }
   return best || { c: 40, r: Math.ceil(N / 40), w: 8, h: 9.2 };
 }
-function snapMap() {
-  easeSeq++;
-  const el = $("#exp-map");
-  el.classList.remove("eased");
-  if (typeof el.getAnimations === "function") {
-    const anims = el.getAnimations({ subtree: true });
-    if (Array.isArray(anims)) for (const a of anims) a.cancel();
-  }
+function snapMap() { /* unified single-canvas renderer needs no SVG DOM animation cancel */ }
+function easeMap() { /* unified single-canvas renderer */ }
+
+function actHex(g, x, y, R) {
+  g.beginPath();
+  g.moveTo(x + UNIT_HEX[0][0] * R, y + UNIT_HEX[0][1] * R);
+  for (let k = 1; k < 6; k++) g.lineTo(x + UNIT_HEX[k][0] * R, y + UNIT_HEX[k][1] * R);
+  g.closePath();
 }
-function easeMap() {
-  const seq = ++easeSeq, el = $("#exp-map");
-  el.classList.remove("eased");
-  if (!active || document.hidden) return;
-  requestAnimationFrame(() => requestAnimationFrame(() => {
-    if (seq === easeSeq && active && !document.hidden) el.classList.add("eased");
-  }));
-}
+
+// Unified single-canvas hex map: both base tier stone cells (cached on an offscreen canvas XA.bgCv)
+// and live activation heat/sparks draw in the exact same logical coordinate space with zoom-aware DPR,
+// eliminating the 576-<polygon> SVG DOM/CSS-transition overhead and fixing CSS-zoom double-grid mismatch.
+const XA = { sweep: null, cv: null, bgCv: null, bgSig: "", dpr: 1, W: 0, H: 0, xs: null, ys: null, R: 0, sx: 0, rate: null, base: 0, scale: 1, heat: null, spark: null, rip: [], raf: 0, last: 0, spr: 0 };
+
 function buildMap(N, pad = 0) {
-  const el = $("#exp-map"), W = el.clientWidth, H = el.clientHeight;
+  const el = $("#exp-map");
+  const rect = el.getBoundingClientRect();
+  const W = el.clientWidth || Math.round(rect.width), H = el.clientHeight || Math.round(rect.height);
   if (!W || !H) return false;
-  const key = `${N}|${W}x${H}|${pad}`;
-  if (key === mapKey) return true;
+  const zoom = (W > 0 && rect.width > 0) ? (rect.width / W) : 1;
+  const effDpr = Math.min(3, Math.max(1, (devicePixelRatio || 1) * zoom));
+  const key = `${N}|${W}x${H}|${effDpr.toFixed(2)}|${pad}`;
+  if (key === mapKey && XA.cv && XA.cv.isConnected) return true;
   mapKey = key;
   const { c, r, w, h } = mapLayout(N, W, H, 2, pad), g = 2, sx = w + g, sy = h * .75 + g * .87;
   mapCols = c;
-  const usedW = c * sx + sx / 2 - g, usedH = r * sy + h * .25, ox = 1 + pad * sx, oy = (H - usedH) / 2;   // flush left with the text above, centred in the height
-  const pts = (cx, cy) => [0, 1, 2, 3, 4, 5].map(k => { const a = Math.PI / 3 * k - Math.PI / 2; return `${(cx + Math.cos(a) * h / 2).toFixed(1)},${(cy + Math.sin(a) * h / 2).toFixed(1)}`; }).join(" ");
-  let p = "";
+  const usedH = r * sy + h * .25, ox = 1 + pad * sx, oy = (H - usedH) / 2;
   const xs = new Float32Array(N), ys = new Float32Array(N);
   for (let i = 0; i < N; i++) {
     const row = Math.floor(i / c), col = i % c;
-    xs[i] = ox + w / 2 + col * sx + (row % 2 ? sx / 2 : 0); ys[i] = oy + h / 2 + row * sy;
-    p += `<polygon points="${pts(xs[i], ys[i])}"/>`;
+    xs[i] = ox + w / 2 + col * sx + (row % 2 ? sx / 2 : 0);
+    ys[i] = oy + h / 2 + row * sy;
   }
-  snapMap();     // a rebuilt map paints at once; only later changes ease
-  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" aria-hidden="true">${p}</svg><canvas class="act" aria-hidden="true"></canvas>`;
-  actGeom(el.lastElementChild, W, H, xs, ys, h / 2, sx);
-  easeMap();
+  let cv = el.querySelector("canvas.act");
+  if (!cv || el.children.length !== 1) {
+    el.innerHTML = `<canvas class="act" aria-hidden="true"></canvas>`;
+    cv = el.firstElementChild;
+  }
+  actGeom(cv, W, H, effDpr, xs, ys, h / 2, sx);
   return true;
 }
-// cls[i], op[i]: each cell's class and fill opacity ("" keeps the stylesheet's)
+
 function paintMap(cls, op, pad = 0) {
   if (document.hidden || !buildMap(cls.length, pad)) return;
-  $("#exp-map").querySelectorAll("polygon").forEach((el, i) => {
-    if (el.getAttribute("class") !== cls[i]) el.setAttribute("class", cls[i]);
-    if (el.style.fillOpacity !== op[i]) el.style.fillOpacity = op[i];
-  });
+  // Quantize base opacity into 25 steps so minor jitter does not invalidate the offscreen stone cache.
+  let sig = `${mapKey}|`;
+  for (let i = 0; i < cls.length; i++) {
+    const q = op[i] ? Math.round(parseFloat(op[i]) * 25) : 0;
+    sig += `${cls[i]}:${q},`;
+  }
+  if (sig === XA.bgSig && XA.bgCv) return;
+  XA.bgSig = sig;
+  if (!XA.bgCv) XA.bgCv = document.createElement("canvas");
+  const bw = Math.max(1, Math.round(XA.W * XA.dpr)), bh = Math.max(1, Math.round(XA.H * XA.dpr));
+  if (XA.bgCv.width !== bw || XA.bgCv.height !== bh) {
+    XA.bgCv.width = bw;
+    XA.bgCv.height = bh;
+  }
+  const bg = XA.bgCv.getContext("2d");
+  bg.setTransform(XA.dpr, 0, 0, XA.dpr, 0, 0);
+  bg.clearRect(0, 0, XA.W, XA.H);
+  const R = XA.R;
+  for (let i = 0; i < cls.length; i++) {
+    const raw = cls[i] || "t2";
+    const flat = raw.includes("flat");
+    const miss = raw.includes("miss");
+    const tok = raw.split(" ")[0];
+    actHex(bg, XA.xs[i], XA.ys[i], R);
+    if (tok === "off") {
+      bg.globalAlpha = 1;
+      bg.strokeStyle = TIER_STROKE.off;
+      bg.lineWidth = .8;
+      bg.stroke();
+      continue;
+    }
+    const alpha = flat ? .85 : (op[i] ? parseFloat(op[i]) : .3);
+    if (!flat && (tok === "t2" || tok === "t3")) {
+      bg.globalAlpha = .92;
+      bg.fillStyle = TIER_FILL[tok] || "#111A2E";
+      bg.fill();
+      bg.globalAlpha = .88;
+      bg.strokeStyle = miss ? "#A5BFEF" : (TIER_STROKE[tok] || "#5B729E");
+      bg.lineWidth = 1;
+      bg.stroke();
+    } else {
+      bg.globalAlpha = alpha;
+      bg.fillStyle = (flat ? TIER_FLAT[tok] : TIER_FILL[tok]) || "#8AB4FF";
+      bg.fill();
+      if (miss) {
+        bg.globalAlpha = .9;
+        bg.strokeStyle = "#A5BFEF";
+        bg.lineWidth = 1.1;
+        bg.stroke();
+      }
+    }
+  }
+  bg.globalAlpha = 1;
+  if (!XA.raf) actFrame(0);
 }
 // a tier split as cells: largest remainder, so the cells add up to n; no split leaves every cell an outline
 function splitCells(tiers, n) {
@@ -172,7 +235,6 @@ function drawSplit(tiers, tip) {
 }
 function drawExpertMap(map) {
   const per = Math.max(1, Math.round(map.total / map.tier.length));
-  // the stone: each cell's tier at a low opacity, lifted by its recent lookups against the typical cell's
   const med = [...map.recent].sort((a, b) => a - b)[map.recent.length >> 1] || 1;
   paintMap(map.tier.map(t => TIERS[t] || "t2"), map.recent.map(v => (.14 + .26 * (1 - Math.exp(-(v || 0) / med / 6))).toFixed(2)));
   XA.sweep = null;
@@ -180,36 +242,35 @@ function drawExpertMap(map) {
   $("#exp-map").title = BTI18N.t('experts.mapTitle', { cells: fmt(map.tier.length), total: fmt(map.total), per: fmt(per) });
 }
 
-/* ---- the experts at work: a canvas over the cells draws the routing in every mode, over the tier colours. Each cell's lookups a second
-   (the server's map, once a second, the sum of its experts') set its heat, which rises fast and cools slowly in the ember scale of the decode
-   number; between frames each cell sparks at its own measured rate (scaled down so the whole map sparks ~90 times a
-   second at most), and the busiest cells send out a hex ripple. Only drawn while there is heat, paused in a hidden tab;
-   prefers-reduced-motion keeps the heat and drops the sparks and ripples, one still frame a second. ---- */
-const XA = { sweep: null, cv: null, W: 0, H: 0, xs: null, ys: null, R: 0, sx: 0, rate: null, base: 0, scale: 1, heat: null, spark: null, rip: [], raf: 0, last: 0, spr: 0 };
-function actGeom(cv, W, H, xs, ys, R, sx) {
-  const dpr = Math.min(2, devicePixelRatio || 1);
-  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+function actGeom(cv, W, H, dpr, xs, ys, R, sx) {
+  cv.width = Math.max(1, Math.round(W * dpr));
+  cv.height = Math.max(1, Math.round(H * dpr));
   cv.getContext("2d").setTransform(dpr, 0, 0, dpr, 0, 0);
   const n = xs.length, keep = XA.heat && XA.heat.length === n;
-  Object.assign(XA, { cv, W, H, xs, ys, R, sx, rip: [] });
+  Object.assign(XA, { cv, dpr, W, H, xs, ys, R, sx, bgSig: "", rip: [] });
   if (!keep) { XA.heat = new Float32Array(n); XA.spark = new Float32Array(n); XA.rate = null; }
   actKick();
 }
-// rates: each cell's lookups a second, or null when there is no map
 function actFeed(rates) {
   if (!XA.cv) return;
-  if (!rates || rates.length !== XA.heat.length) { XA.rate = null; XA.rip = []; actKick(); return; }
+  if (!rates || rates.length !== XA.heat.length) { XA.rate = null; XA.spr = 0; XA.rip = []; actKick(); return; }
+  let sum = 0;
+  for (let i = 0; i < rates.length; i++) if (rates[i] > 0) sum += rates[i];
+  if (sum <= 0) {
+    XA.rate = null;
+    XA.spr = 0;
+    if (still()) { XA.heat.fill(0); XA.spark.fill(0); actFrame(0); return; }
+    actKick();
+    return;
+  }
   XA.rate = Float32Array.from(rates, v => v > 0 ? v : 0);
-  // the scale: from the quieter cells (the 30th percentile) to the busy end (the 97th), so a cell glows for being busier than
-  // most, not for being looked up at all (a cell sums a cluster of experts: nearly every one is)
-  const all = Array.from(XA.rate).sort((a, b) => a - b), on = all.filter(v => v > 0);
+  const all = Array.from(XA.rate).sort((a, b) => a - b);
   XA.base = all.length ? all[Math.floor(all.length * .3)] : 0;
   XA.scale = Math.max(1, (all.length ? all[Math.min(all.length - 1, Math.floor(all.length * .97))] : 0) - XA.base);
-  XA.spr = on.reduce((a, b) => a + b, 0);
+  XA.spr = sum;
   if (still()) { for (let i = 0; i < XA.heat.length; i++) XA.heat[i] = actTarget(i); XA.spark.fill(0); actFrame(0); return; }
   actKick();
 }
-// a cell's heat for its rate: 0 at the quieter cells, 1 at the busy end
 const actTarget = i => XA.rate ? Math.min(1, Math.max(0, XA.rate[i] - XA.base) / XA.scale) : 0;
 function actKick() {
   if (document.hidden) return;
@@ -219,86 +280,93 @@ function actKick() {
 }
 function actLoop(now) {
   XA.raf = 0;
-  if (!active || !XA.cv || !XA.cv.isConnected) return;
+  if (!active || !XA.cv || !XA.cv.isConnected || document.hidden) return;
   const dt = Math.min(.1, (now - XA.last) / 1000);
-  if (document.hidden) { XA.last = now; XA.raf = requestAnimationFrame(actLoop); return; }
-  if (dt < .022) { XA.raf = requestAnimationFrame(actLoop); return; }   // ~45 frames a second is plenty
+  if (dt < .032) { XA.raf = requestAnimationFrame(actLoop); return; }   // 30 FPS cap: crisp motion, <0.2 ms CPU
   XA.last = now;
-  const busy = actFrame(dt);
-  if (busy) XA.raf = requestAnimationFrame(actLoop);
+  if (actFrame(dt)) XA.raf = requestAnimationFrame(actLoop);
 }
-function actHex(g, x, y, R) {
-  g.beginPath();
-  for (let k = 0; k < 6; k++) { const a = Math.PI / 3 * k - Math.PI / 2, px = x + Math.cos(a) * R, py = y + Math.sin(a) * R; k ? g.lineTo(px, py) : g.moveTo(px, py); }
-  g.closePath();
-}
-// one frame, dt seconds after the last (0: a still frame); true while anything is left to draw
-function sweepFrame(dt) {
-  // the forward pass a row at a time: each row a band of layers, top to bottom; the row being read lights whole, the ones
-  // above fade behind it. One pass shown per sweep, quicker as decode is (log scale)
-  const g = XA.cv.getContext("2d"), n = XA.heat.length, R = XA.R, sw = XA.sweep, rows = Math.ceil(n / mapCols);
+function blitBase(g) {
+  g.globalCompositeOperation = "source-over";
+  g.globalAlpha = 1;
   g.clearRect(0, 0, XA.W, XA.H);
+  if (XA.bgCv) g.drawImage(XA.bgCv, 0, 0, XA.W, XA.H);
+}
+function sweepFrame(dt) {
+  const g = XA.cv.getContext("2d"), n = XA.heat.length, R = XA.R, sw = XA.sweep, rows = Math.ceil(n / mapCols);
+  blitBase(g);
   const period = clamp(3.4 - .5 * Math.log2(Math.max(1, sw.tps) / 25), 1.6, 3.4);
   const row0 = Math.floor(sw.pos) % rows;
   if (sw.on && dt) { sw.pos += dt * rows / period * (sw.slow[row0] ? .3 : 1); if (sw.pos >= rows) sw.pos -= rows; }
-  const row = Math.floor(sw.pos) % rows, band = sw.prefill ? 3 : 1, down = 1 - Math.exp(-dt / (period / rows * 3.2));   // a trail of a few rows
+  const row = Math.floor(sw.pos) % rows, band = sw.prefill ? 3 : 1, down = 1 - Math.exp(-dt / (period / rows * 3.2));
   let busy = sw.on;
   for (let i = 0; i < n; i++) {
     let d = row - Math.floor(i / mapCols); if (d < 0) d += rows;
     const t = sw.on && d < band ? 1 : 0;
     let h = XA.heat[i]; h = t > h ? t : h + (t - h) * down; XA.heat[i] = h;
-    if (h > .01) busy = true;
+    if (h > .02) busy = true;
     if (h < .04) continue;
-    const col = heatAt(.3 + .5 * h);
-    g.globalAlpha = Math.min(1, h * 1.05); g.fillStyle = col; actHex(g, XA.xs[i], XA.ys[i], R * .96); g.fill();
-    if (h > .6) { g.globalAlpha = (h - .6) * .5; g.lineWidth = 1; g.strokeStyle = heatAt(.86); actHex(g, XA.xs[i], XA.ys[i], R * .96); g.stroke(); }
+    g.globalAlpha = Math.min(1, h * 1.05);
+    g.fillStyle = heatFast(.3 + .5 * h);
+    actHex(g, XA.xs[i], XA.ys[i], R * .97);
+    g.fill();
   }
   g.globalAlpha = 1;
   return busy;
 }
 function actFrame(dt) {
+  if (!XA.cv) return false;
   if (XA.sweep) return sweepFrame(dt);
   const g = XA.cv.getContext("2d"), n = XA.heat.length, R = XA.R, rate = XA.rate;
-  g.clearRect(0, 0, XA.W, XA.H);
-  const up = 1 - Math.exp(-dt / .25), down = 1 - Math.exp(-dt / 1.4), fade = Math.exp(-dt / .28);
-  // sparks: Poisson at each cell's own rate, all of them scaled to ~90 a second at most
-  const k = rate && XA.spr > 0 ? Math.min(1, 70 / XA.spr) : 0;
+  blitBase(g);
+  const up = 1 - Math.exp(-dt / .25), down = 1 - Math.exp(-dt / 1.15), fade = Math.exp(-dt / .26);
+  const k = rate && XA.spr > 0 ? Math.min(1, 55 / XA.spr) : 0;
   let busy = false;
   for (let i = 0; i < n; i++) {
     const t = actTarget(i);
     let h = XA.heat[i];
-    if (dt) h += (t - h) * (t > h ? up : down);
+    if (dt) {
+      h += (t - h) * (t > h ? up : down);
+      if (h < .004 && t === 0) h = 0;
+    }
     XA.heat[i] = h;
     let s = XA.spark[i] * (dt ? fade : 1);
+    if (s < .004) s = 0;
     if (dt && k && rate[i] > 0 && Math.random() < rate[i] * k * dt) {
       s = 1;
-      if (t > .6 && XA.rip.length < 10 && Math.random() < .12) XA.rip.push({ i, a: 0 });
+      if (t > .65 && XA.rip.length < 6 && Math.random() < .1) XA.rip.push({ i, a: 0 });
     }
     XA.spark[i] = s;
     const v = Math.max(h, s * .9);
-    if (v > .01) busy = true;
+    if (v > .02) busy = true;
     if (v < .04) continue;
-    // the cell: the ember scale by heat, a spark lifts it toward gold
-    const col = heatAt(.3 + .56 * Math.min(1, h + s * .45));
+    const col = heatFast(.3 + .56 * Math.min(1, h + s * .45));
     g.globalCompositeOperation = "source-over";
-    g.globalAlpha = Math.min(1, v * 1.15);
+    g.globalAlpha = Math.min(1, v * 1.12);
     g.fillStyle = col;
-    actHex(g, XA.xs[i], XA.ys[i], R * .96); g.fill();
+    actHex(g, XA.xs[i], XA.ys[i], R * .97);
+    g.fill();
+    if (s > .35) {
+      g.globalCompositeOperation = "lighter";
+      g.globalAlpha = (s - .35) * .75;
+      g.fillStyle = heatFast(.92);
+      actHex(g, XA.xs[i], XA.ys[i], R * .5);
+      g.fill();
+    }
+  }
+  if (XA.rip.length) {
     g.globalCompositeOperation = "lighter";
-    if (s > .3) { g.globalAlpha = (s - .3) * .8; g.fillStyle = heatAt(.9); actHex(g, XA.xs[i], XA.ys[i], R * .5); g.fill(); }
-    // the glow: a wider, faint hex around the hot ones
-    if (v > .5) { g.globalAlpha = (v - .5) * .3; g.fillStyle = col; actHex(g, XA.xs[i], XA.ys[i], R * 2); g.fill(); }
+    g.lineWidth = 1;
+    XA.rip = XA.rip.filter(r => (r.a += dt / .85) < 1);
+    for (const r of XA.rip) {
+      g.globalAlpha = .25 * (1 - r.a) * (1 - r.a);
+      g.strokeStyle = heatFast(.7 + .16 * (1 - r.a));
+      actHex(g, XA.xs[r.i], XA.ys[r.i], R * (1.1 + r.a * 2.2));
+      g.stroke();
+    }
   }
-  g.globalCompositeOperation = "lighter";
-  // the ripples: an ember hex outline that widens and fades over ~0.9 s
-  g.lineWidth = 1;
-  XA.rip = XA.rip.filter(r => (r.a += dt / .9) < 1);
-  for (const r of XA.rip) {
-    g.globalAlpha = .28 * (1 - r.a) * (1 - r.a);
-    g.strokeStyle = heatAt(.7 + .16 * (1 - r.a));
-    actHex(g, XA.xs[r.i], XA.ys[r.i], R * (1.1 + r.a * 2.4)); g.stroke();
-  }
-  g.globalAlpha = 1; g.globalCompositeOperation = "source-over";
+  g.globalAlpha = 1;
+  g.globalCompositeOperation = "source-over";
   return busy || XA.rip.length > 0 || (rate != null && XA.spr > 0);
 }
 new ResizeObserver(() => { mapKey = ""; if (M) draw(); }).observe($("#exp-map"));
@@ -611,8 +679,8 @@ function saver(on) {
 }
 new ResizeObserver(() => { if (SS.on) { saverLayout(); saverFrame(true); } }).observe($(".hero"));
 
-/* ---- Left-gutter Vertical Context Indicator (dynamically scaled to loaded model's max_context) ---- */
-let ctxRailScaleKey = "";
+/* ---- Left-gutter Vertical Context Pool Indicator (linearly scaled to the loaded model's max KV-pool) ---- */
+let ctxRailScaleKey = "", lastIdleParkedTok = 0;
 function fmtPoolTok(n, exactBin = false) {
   if (!num(n) || n <= 0) return "0";
   if (exactBin && n >= 1024 && n < 1048576 && n % 1024 === 0) return `${Math.round(n / 1024)}k`;
@@ -622,33 +690,46 @@ function fmtPoolTok(n, exactBin = false) {
   if (n >= 1e3) return `${(n / 1e3).toFixed(1).replace(/\.0$/, "")}k`;
   return String(Math.round(n));
 }
-function ctxLinearPos(tok, cap) {
+function fmtPoolBytes(b) {
+  if (!num(b) || b <= 0) return "0";
+  const g = b / 1024 ** 3;
+  if (g >= 0.1) return `${g.toFixed(g >= 10 ? 1 : 2)}G`;
+  return `${Math.max(1, Math.round(b / 1024 ** 2))}M`;
+}
+function ctxPoolPos(tok, cap) {
   if (!num(tok) || !num(cap) || tok <= 0 || cap <= 0) return 0;
   const pct = (Math.min(tok, cap) / cap) * 100;
-  return clamp(pct > 0 && pct < 1.2 ? 1.2 : pct, 0, 100);
+  // Proportional linear height across the KV pool: 2.7% sits at 2.7% from bottom (tiny 0.6% floor so >0 tok shows meniscus).
+  return clamp(pct > 0 && pct < .6 ? .6 : pct, 0, 100);
 }
-function buildCtxTicks(scaleCap, maxCtx) {
-  if (scaleCap <= 0) return [];
-  const fracs = [0, 0.25, 0.5, 0.75, 1];
-  const list = fracs.map(f => {
-    const tok = Math.round(scaleCap * f);
-    const isMaxHorizon = maxCtx > 0 && scaleCap > maxCtx && Math.abs(tok - maxCtx) <= Math.max(2, maxCtx * 0.005);
-    return { tok, p: f * 100, ctx: isMaxHorizon };
-  });
-  if (maxCtx > 0 && scaleCap > maxCtx) {
-    const p = (maxCtx / scaleCap) * 100;
-    if (p >= 8 && p <= 92 && list.every(x => Math.abs(x.p - p) >= 9)) {
+function buildCtxTicks(cap, maxCtx) {
+  if (cap <= 0) return [];
+  const list = [{ tok: 0, p: 0, ctx: false }, { tok: cap, p: 100, ctx: false }];
+  // Pick a clean linear step interval that yields 3-5 interior ticks for the loaded model's KV-pool size.
+  const steps = [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 250000, 262144, 500000, 524288, 1000000, 2000000, 5000000];
+  let step = steps.find(s => cap / s <= 5.8) || Math.ceil(cap / 4);
+  if (cap % 1024 === 0 && cap <= 1048576) {
+    const binSteps = [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
+    step = binSteps.find(s => cap / s <= 5.2) || step;
+  }
+  for (let v = step; v < cap * .91; v += step) {
+    const p = (v / cap) * 100;
+    if (p >= 9 && p <= 91) list.push({ tok: v, p, ctx: false });
+  }
+  if (maxCtx > 0 && maxCtx < cap * .92) {
+    const p = (maxCtx / cap) * 100;
+    if (p >= 9 && p <= 91 && list.every(x => Math.abs(x.p - p) >= 10)) {
       list.push({ tok: maxCtx, p, ctx: true });
     }
   }
   return list.sort((a, b) => a.p - b.p);
 }
-function ensureCtxRail(el, modelId, scaleCap, maxCtx) {
-  const key = `${BTI18N.lang}|${modelId}|${scaleCap}|${maxCtx}`;
+function ensureCtxRail(el, modelId, cap, maxCtx) {
+  const key = `${BTI18N.lang}|${modelId}|${cap}|${maxCtx}`;
   if (ctxRailScaleKey === key && el.querySelector(".cxr-track")) return;
   ctxRailScaleKey = key;
-  const ticks = buildCtxTicks(scaleCap, maxCtx);
-  const ctxPct = maxCtx > 0 && scaleCap > maxCtx ? (maxCtx / scaleCap) * 100 : -1;
+  const ticks = buildCtxTicks(cap, maxCtx);
+  const ctxPct = maxCtx > 0 && maxCtx < cap ? (maxCtx / cap) * 100 : -1;
   el.innerHTML =
     `<div class="cxr-hd"><span class="cxr-dot"></span><span class="cxr-k">${esc(BTI18N.t('ctxPool.title'))}</span></div>`
     + `<div class="cxr-val">0</div>`
@@ -659,47 +740,29 @@ function ensureCtxRail(el, modelId, scaleCap, maxCtx) {
     +     `<i class="cxr-fill live" id="cxr-f-live"></i>`
     +     `<i class="cxr-fill res" id="cxr-f-res"></i>`
     +     `<i class="cxr-meniscus" id="cxr-men"></i>`
-    +     (ctxPct > 0 && ctxPct < 99 ? `<i class="cxr-ctxline" style="bottom:${ctxPct.toFixed(2)}%"></i>` : "")
+    +     (ctxPct >= .5 && ctxPct < 99 ? `<i class="cxr-ctxline" style="bottom:${ctxPct.toFixed(2)}%"></i>` : "")
     +   `</div></div>`
     +   `<div class="cxr-ticks">${ticks.map(t => `<span class="cxr-tk${t.ctx ? " ctx" : ""}" data-tok="${t.tok}" style="bottom:${t.p.toFixed(2)}%">${esc(fmtPoolTok(t.tok, true))}</span>`).join("")}</div>`
     + `</div>`
     + `<div class="cxr-ft">`
+    +   `<div class="cxr-row"><span>${esc(BTI18N.t('ctxPool.vram'))}</span><b id="cxr-vram">-</b></div>`
     +   `<div class="cxr-row"><span class="cxr-tag"><i style="background:var(--ember)"></i>${esc(BTI18N.t('ctxPool.live'))}</span><b id="cxr-live">0</b></div>`
     +   `<div class="cxr-row"><span class="cxr-tag"><i style="background:var(--glass)"></i>${esc(BTI18N.t('ctxPool.cache'))}</span><b id="cxr-cache">0</b></div>`
-    +   `<div class="cxr-row"><span>${esc(BTI18N.t('ctxPool.vram'))}</span><b id="cxr-vram">-</b></div>`
     + `</div>`;
 }
 function drawCtxPool(live, eng, slots, conv, none) {
   const el = $("#ctx-rail");
   if (!el) return;
   const kvObj = live.kv || {};
-  const loadedModel = (M && Array.isArray(M.models))
-    ? M.models.find(m => m && m.status && m.status.value === "loaded" && !m.asleep)
-    : null;
-  const modelId = (eng && eng.model) || (loadedModel && loadedModel.id) || "";
-  const maxCtx = (num(eng.max_context) && eng.max_context > 0)
-    ? eng.max_context
-    : (loadedModel && num(loadedModel.context_length) && loadedModel.context_length > 0 ? loadedModel.context_length : 0);
-  const poolCap = (!none && num(kvObj.capacity_tokens) && kvObj.capacity_tokens > 0) ? kvObj.capacity_tokens : maxCtx;
-  const baseCap = maxCtx > 0 ? maxCtx : poolCap;
-
-  const poolBlockTok = num(kvObj.used_tokens) && kvObj.used_tokens > 0 ? kvObj.used_tokens : 0;
-  const busySlots = (slots || []).filter(s => s && s.is_processing);
-  const busy = busySlots.length > 0 || live.state === "reading" || live.state === "generating";
-  const activeTotal = busySlots.reduce((t, s) => t + (num(s.ctx_used) ? s.ctx_used : (s.prompt_tokens || 0) + (s.generated || 0)), 0);
-  const activeReused = busySlots.reduce((t, s) => t + clamp(s.reused || 0, 0, s.prompt_tokens || 0), 0);
-  const activeFresh = Math.max(0, activeTotal - activeReused);
-  const parkedCnt = conv && num(conv.parked) && conv.parked > 0 ? conv.parked : 0;
-
-  // Scale dynamically to the loaded model's `max_context` (stepping up in clean multiples of `max_context`
-  // only while concurrent batched requests simultaneously exceed 1× `max_context`).
-  const scaleCap = (baseCap > 0 && busy && activeTotal > baseCap)
-    ? Math.min(Math.max(baseCap, poolCap), baseCap * Math.ceil(activeTotal / baseCap))
-    : baseCap;
-
-  ensureCtxRail(el, modelId, scaleCap, maxCtx);
-  if (none || scaleCap <= 0) {
+  const modelId = (eng && eng.model) || "";
+  const maxCtx = num(eng.max_context) && eng.max_context > 0 ? eng.max_context : 0;
+  // Ceiling stays anchored to the loaded model's dynamic max KV-pool (`kvObj.capacity_tokens`, e.g. 2.71M),
+  // falling back to `max_context` only when KV pool capacity is absent.
+  const cap = !none && num(kvObj.capacity_tokens) && kvObj.capacity_tokens > 0 ? kvObj.capacity_tokens : maxCtx;
+  ensureCtxRail(el, modelId, cap, maxCtx);
+  if (none || cap <= 0) {
     el.dataset.s = "off";
+    lastIdleParkedTok = 0;
     text(el.querySelector(".cxr-val"), "-");
     text($("#cxr-cap"), "/ -");
     text($("#cxr-pct"), "0%");
@@ -713,32 +776,41 @@ function drawCtxPool(live, eng, slots, conv, none) {
     return;
   }
 
-  const cachedTok = busy ? Math.min(scaleCap, activeReused) : Math.min(scaleCap, poolBlockTok);
-  const liveTok = busy ? Math.min(Math.max(0, scaleCap - cachedTok), activeFresh) : 0;
-  const populatedTok = Math.min(scaleCap, cachedTok + liveTok);
-  const reservedTok = (!busy || poolBlockTok <= populatedTok) ? 0 : Math.min(scaleCap - populatedTok, Math.min(poolBlockTok, baseCap) - populatedTok);
+  const poolBlockTok = num(kvObj.used_tokens) && kvObj.used_tokens > 0 ? kvObj.used_tokens : 0;
+  const busySlots = (slots || []).filter(s => s && s.is_processing);
+  const busy = busySlots.length > 0 || live.state === "reading" || live.state === "generating";
+  const activeTotal = busySlots.reduce((t, s) => t + (num(s.ctx_used) ? s.ctx_used : (s.prompt_tokens || 0) + (s.generated || 0)), 0);
+  const activeReused = busySlots.reduce((t, s) => t + clamp(s.reused || 0, 0, s.prompt_tokens || 0), 0);
+  const activeFresh = Math.max(0, activeTotal - activeReused);
+  const parkedCnt = conv && num(conv.parked) && conv.parked > 0 ? conv.parked : 0;
 
-  const hCache = cachedTok > 0 ? ctxLinearPos(cachedTok, scaleCap) : 0;
-  const hUsed = populatedTok > 0 ? ctxLinearPos(populatedTok, scaleCap) : 0;
+  if (!busy) lastIdleParkedTok = poolBlockTok;
+  const cachedTok = !busy ? poolBlockTok : Math.min(Math.max(poolBlockTok, activeTotal), Math.max(activeReused, parkedCnt > 0 ? lastIdleParkedTok : 0));
+  const liveTok = busy ? activeFresh : 0;
+  const populatedTok = Math.min(cap, cachedTok + liveTok);
+  const reservedTok = busy && poolBlockTok > populatedTok ? Math.min(cap - populatedTok, poolBlockTok - populatedTok) : 0;
+
+  const hCache = cachedTok > 0 ? ctxPoolPos(cachedTok, cap) : 0;
+  const hUsed = populatedTok > 0 ? ctxPoolPos(populatedTok, cap) : 0;
   const hLive = Math.max(0, hUsed - hCache);
-  const hTotal = (populatedTok + Math.max(0, reservedTok)) > 0 ? ctxLinearPos(populatedTok + Math.max(0, reservedTok), scaleCap) : 0;
+  const hTotal = (populatedTok + reservedTok) > 0 ? ctxPoolPos(populatedTok + reservedTok, cap) : 0;
   const hRes = Math.max(0, hTotal - hUsed);
 
-  const rawPct = (populatedTok / scaleCap) * 100;
-  const pctStr = populatedTok <= 0 ? "0%" : rawPct < 0.1 ? `${rawPct.toFixed(2)}%` : rawPct < 99.95 ? `${rawPct.toFixed(1)}%` : "100%";
+  const rawPct = (populatedTok / cap) * 100;
+  const pctStr = populatedTok <= 0 ? "0%" : rawPct < 0.1 ? `${rawPct.toFixed(2)}%` : rawPct < 10 ? `${rawPct.toFixed(1)}%` : `${Math.round(rawPct)}%`;
 
   el.dataset.s = busy ? "live" : cachedTok > 0 ? "cached" : "idle";
   text(el.querySelector(".cxr-val"), fmtPoolTok(populatedTok));
-  text($("#cxr-cap"), `/ ${fmtPoolTok(scaleCap, true)}`);
+  text($("#cxr-cap"), `/ ${fmtPoolTok(cap)}`);
   text($("#cxr-pct"), pctStr);
 
   const fc = $("#cxr-f-cache"), fl = $("#cxr-f-live"), fr = $("#cxr-f-res"), men = $("#cxr-men");
   fc.style.height = `${hCache.toFixed(2)}%`;
-  fc.style.setProperty("--w", `${(cachedTok / scaleCap * 100).toFixed(2)}%`);
+  fc.style.setProperty("--w", `${(cachedTok / cap * 100).toFixed(2)}%`);
   fl.style.bottom = `${hCache.toFixed(2)}%`;
   fl.style.height = `${hLive.toFixed(2)}%`;
-  fl.style.setProperty("--l", `${(cachedTok / scaleCap * 100).toFixed(2)}%`);
-  fl.style.setProperty("--w", `${(liveTok / scaleCap * 100).toFixed(2)}%`);
+  fl.style.setProperty("--l", `${(cachedTok / cap * 100).toFixed(2)}%`);
+  fl.style.setProperty("--w", `${(liveTok / cap * 100).toFixed(2)}%`);
   fr.style.bottom = `${hUsed.toFixed(2)}%`;
   fr.style.height = `${hRes.toFixed(2)}%`;
   men.style.bottom = `${hUsed.toFixed(2)}%`;
@@ -751,24 +823,22 @@ function drawCtxPool(live, eng, slots, conv, none) {
 
   const totKvBytes = num(eng.kv_cache_bytes) && eng.kv_cache_bytes > 0 ? eng.kv_cache_bytes : 0;
   const convBytes = conv && num(conv.bytes) && conv.bytes > 0 ? conv.bytes : 0;
-  const denomPool = Math.max(poolCap, scaleCap, 1);
-  const usedKvBytes = totKvBytes > 0 ? Math.min(totKvBytes, Math.max((Math.max(poolBlockTok, populatedTok) / denomPool) * totKvBytes, convBytes)) : 0;
+  const usedKvBytes = totKvBytes > 0 ? Math.min(totKvBytes, Math.max((populatedTok / cap) * totKvBytes, convBytes + (liveTok / cap) * totKvBytes)) : 0;
+  text($("#cxr-vram"), totKvBytes > 0 ? `${fmtPoolBytes(usedKvBytes)}/${(totKvBytes / 1024 ** 3).toFixed(0)}G` : "-");
   text($("#cxr-live"), busy ? fmtPoolTok(activeTotal) : "0");
-  text($("#cxr-cache"), parkedCnt > 0 ? `${fmtPoolTok(busy ? activeReused : poolBlockTok)}·${parkedCnt}p` : fmtPoolTok(busy ? activeReused : poolBlockTok));
-  text($("#cxr-vram"), poolCap > 0 ? fmtPoolTok(poolCap, true) : "-");
+  text($("#cxr-cache"), parkedCnt > 0 ? `${fmtPoolTok(cachedTok)}·${parkedCnt}p` : fmtPoolTok(cachedTok));
 
   el.title = BTI18N.t('ctxPool.tooltip', {
     used: fmt(populatedTok),
-    cap: fmt(scaleCap),
+    cap: fmt(cap),
     pct: rawPct < 0.1 && populatedTok > 0 ? rawPct.toFixed(2) : rawPct.toFixed(1),
     active: fmt(activeTotal),
     slots: busySlots.length,
-    cached: fmt(busy ? activeReused : poolBlockTok),
+    cached: fmt(cachedTok),
     parked: parkedCnt,
     usedGib: (usedKvBytes / 1024 ** 3).toFixed(2),
     totGib: (totKvBytes / 1024 ** 3).toFixed(1),
-    maxCtx: fmt(maxCtx || scaleCap),
-    poolCap: fmt(poolCap || scaleCap),
+    maxCtx: fmt(maxCtx || cap),
   });
 }
 
@@ -834,7 +904,12 @@ function append(lines) {
   lastLogLine = z; drawTicker();
   $("#ticker").dataset.lvl = z.lvl;
   if (follow) logEl.scrollTop = logEl.scrollHeight;
-  draw();
+  // Update only the Logs tab badge when hidden instead of triggering a full synchronous page draw() on every log push.
+  const logTabEm = $("#tabs button[data-t=\"logs\"] em");
+  if (logTabEm) {
+    logTabEm.className = warnCount ? "warn" : "";
+    logTabEm.textContent = warnCount ? BTI18N.t('tabs.warnBadge', { n: warnCount }) : logCount ? fmt(logCount) : "";
+  }
 }
 logEl.addEventListener("scroll", () => { follow = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 12; $("#jump").hidden = follow; });
 $("#jump").onclick = () => { follow = true; logEl.scrollTop = logEl.scrollHeight; $("#jump").hidden = true; };

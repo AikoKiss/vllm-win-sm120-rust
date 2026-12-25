@@ -479,13 +479,13 @@ window.BASALT_LOCALES.en = {
   "ui.rateAgo": "{rate} tok/s · {ago} s ago",
   "ui.rateNow": "{rate} tok/s · now",
   "ui.seconds": "{n} s",
-  "ctxPool.ariaLabel": "Hosted model context usage",
-  "ctxPool.title": "CONTEXT",
-  "ctxPool.vram": "POOL",
+  "ctxPool.ariaLabel": "Hosted model context pool",
+  "ctxPool.title": "CTX POOL",
+  "ctxPool.vram": "KV",
   "ctxPool.live": "LIVE",
   "ctxPool.cache": "CACHE",
   "ctxPool.maxCtxBadge": "1× ctx",
-  "ctxPool.tooltip": "Model Context: {used} / {cap} tokens ({pct}%)\nLoaded model max context: {maxCtx} tok (linear ruler)\nActive in-flight: {active} tok ({slots} busy)\nCached prefixes: {cached} tok ({parked} parked)\nTotal KV pool capacity: {poolCap} tok ({usedGib} / {totGib} GiB VRAM)"
+  "ctxPool.tooltip": "Context Pool: {used} / {cap} tokens ({pct}%)\nActive in-flight: {active} tok ({slots} busy)\nCached prefixes: {cached} tok ({parked} parked)\nKV VRAM occupied: {usedGib} / {totGib} GiB\nPer-sequence max context: {maxCtx} tok (linear KV-pool scale)"
 },
   states: {
   "idle": "Idle",

@@ -423,6 +423,9 @@ const BTBar = (function () {
           d.live.state = curModel ? "idle" : "unloaded";
           d.live.tok_s = null;
           d.live.prefill_tok_s_mean = null;
+          if (d.experts_map && Array.isArray(d.experts_map.routed)) {
+            d.experts_map.routed.fill(0);
+          }
         } else if (typeof d.live.tok_s === "number" && Number.isFinite(d.live.tok_s)) {
           d.live.tok_s = Math.max(0, +(d.live.tok_s - scrubbedRate).toFixed(1));
         }
@@ -441,11 +444,42 @@ const BTBar = (function () {
     return d;
   }
 
-  // the one state stream for every view: the bar takes each state, then onState(data) hands it to the view on screen (null when
-  // the server is locked or offline). Opens it; the returned function opens it again, e.g. once a key is accepted.
+  // Coalesce high-QPS SSE state bursts into ~6.5 Hz (150 ms) rAF frames while flushing state/model transitions immediately.
   function follow(onState) {
-    const connect = stream(() => "api/state/stream", data => { sanitizeState(data); BTLock.hide(); update(data); if (onState) onState(data); },
-      s => { if (s === "locked" || s === "offline") { if (s === "locked") BTLock.show(!!key()); else BTLock.hide(); update(null, s === "locked"); if (onState) onState(null); } }, key);
+    let queued = null, timer = 0, raf = 0, lastCommit = 0, prevSig = "";
+    function commit() {
+      timer = 0; raf = 0;
+      const d = queued; queued = null;
+      if (!d) return;
+      lastCommit = performance.now();
+      prevSig = `${(d.engine && d.engine.model) || ""}|${(d.live && d.live.state) || ""}`;
+      BTLock.hide();
+      update(d);
+      if (onState) onState(d);
+    }
+    function schedule(d) {
+      sanitizeState(d);
+      queued = d;
+      const sig = `${(d.engine && d.engine.model) || ""}|${(d.live && d.live.state) || ""}`;
+      const wait = sig !== prevSig ? 0 : Math.max(0, 150 - (performance.now() - lastCommit));
+      if (wait === 0) {
+        if (timer) { clearTimeout(timer); timer = 0; }
+        if (!raf) raf = requestAnimationFrame(commit);
+      } else if (!timer && !raf) {
+        timer = setTimeout(() => { timer = 0; if (!raf) raf = requestAnimationFrame(commit); }, wait);
+      }
+    }
+    const connect = stream(() => "api/state/stream", schedule,
+      s => {
+        if (s === "locked" || s === "offline") {
+          if (timer) { clearTimeout(timer); timer = 0; }
+          if (raf) { cancelAnimationFrame(raf); raf = 0; }
+          queued = null; prevSig = "";
+          if (s === "locked") BTLock.show(!!key()); else BTLock.hide();
+          update(null, s === "locked");
+          if (onState) onState(null);
+        }
+      }, key);
     connect();
     return connect;
   }

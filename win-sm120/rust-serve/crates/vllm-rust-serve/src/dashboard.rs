@@ -604,8 +604,8 @@ impl AikoDashboard {
                 };
                 if notified {
                     let elapsed = last_push.elapsed();
-                    if elapsed < Duration::from_millis(80) {
-                        tokio::time::sleep(Duration::from_millis(80) - elapsed).await;
+                    if elapsed < Duration::from_millis(160) {
+                        tokio::time::sleep(Duration::from_millis(160) - elapsed).await;
                     }
                 }
                 last_push = Instant::now();

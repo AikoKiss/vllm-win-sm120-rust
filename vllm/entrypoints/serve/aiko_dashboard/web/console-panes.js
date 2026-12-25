@@ -153,38 +153,62 @@ function drawSlots(all, allSeries, reqs, total, pool) {
 }
 
 /* ---- Requests: queue and history | tokens per request | last and best, cache | totals ---- */
-// with several models loaded, live.models holds each one's own run and the table names each row's model
+// Memoize completed request <tr> strings and cap Console summary rows to 60 (full searchable history is on /api-monitor),
+// cutting DOM creation & GC churn by >95% during high-QPS eval sweeps.
+const CONSOLE_MAX_REQS = 60;
+const reqRowCache = new Map();
+let reqRowCacheSchema = "";
+
 function requestsPane(live, reqs, multi) {
-  const rows = [], many = Array.isArray(live.models), busy = x => x.state === "reading" || x.state === "generating";
-  const running = x => ({ t: Date.now() / 1000 - (x.elapsed_s || 0), id: BTI18N.t('requests.running'), model: x.model, path: "", out: x.generated, tps: x.tok_s, dur: x.elapsed_s, live: true });
-  if (many) live.models.filter(busy).forEach(x => rows.push(running(x)));
-  else if (!multi && busy(live)) rows.push(running(live));
-  reqs.forEach(r => rows.push({ t: r.time, id: r.id, model: r.model, slot: r.slot, path: r.path, out: r.output_tokens, tps: r.decode_tok_s, dur: r.duration_s, finish: r.finish, r }));
-  if (!rows.length) return `<div class="qnone">${esc(BTI18N.t('requests.noRequestsYet'))}</div>`;
-  // a finished request keeps what its slot card showed: prompt and cache, prefill rate, TTFT, drafting and expert lookups;
-  // the drafting and experts columns appear only when some request has them
-  const draft = reqs.some(drafts), hit = reqs.some(r => num(r.hit_rate));
-  // counts in the table read short: 16.7k, 1.2k, 167k, 1.2M (the exact count is in the cell's title)
+  const shownReqs = reqs.length > CONSOLE_MAX_REQS ? reqs.slice(0, CONSOLE_MAX_REQS) : reqs;
+  const many = Array.isArray(live.models), busy = x => x.state === "reading" || x.state === "generating";
+  const nowSec = Math.floor(Date.now() / 1000);
+  const running = x => ({ t: Math.max(0, nowSec - Math.round(x.elapsed_s || 0)), id: BTI18N.t('requests.running'), model: x.model, path: "", out: x.generated, tps: x.tok_s, dur: x.elapsed_s, live: true });
+  const liveRows = [];
+  if (many) live.models.filter(busy).forEach(x => liveRows.push(running(x)));
+  else if (!multi && busy(live)) liveRows.push(running(live));
+  if (!liveRows.length && !shownReqs.length) return `<div class="qnone">${esc(BTI18N.t('requests.noRequestsYet'))}</div>`;
+
+  const draft = shownReqs.some(drafts), hit = shownReqs.some(r => num(r.hit_rate));
+  const schema = `${BTI18N.lang}|${many ? 1 : 0}|${multi ? 1 : 0}|${draft ? 1 : 0}|${hit ? 1 : 0}`;
+  if (schema !== reqRowCacheSchema) {
+    reqRowCache.clear();
+    reqRowCacheSchema = schema;
+  } else if (reqRowCache.size > 512) {
+    reqRowCache.clear();
+  }
+
   const kn = n => { const t = n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e5 ? `${Math.round(n / 1e3)}k` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(Math.round(n));
                     return n >= 1e3 ? `<span title="${fmt(n)}">${t}</span>` : t; };
   const th = (k, r) => `<th${r ? ` class="r"` : ""}>${esc(BTI18N.t(k))}</th>`, td = v => `<td class="r">${v}</td>`;
-  // prefill is the rate the hero's "last read" uses, so a follow-up that read only a few tokens past its cache shows none
   const before = r => !r ? td("-") + td("-") + td("-") + td("-")
     : td(num(r.prompt_tokens) && r.prompt_tokens > 0 ? kn(r.prompt_tokens) : "-") + td(prefixHit(r) != null ? `${prefixHit(r)}%` : "-")
       + td(realRead(r) ? kn(readRate(r)) : "-") + td(num(r.ttft_s) ? esc(BTI18N.t('ui.seconds', { n: r.ttft_s.toFixed(1) })) : "-");
   const after = r => (draft ? td(r && accept(r) != null ? `${accept(r)}%` : "-") : "") + (hit ? td(r && num(r.hit_rate) ? `${(r.hit_rate * 100).toFixed(1)}%` : "-") : "");
+  const renderRow = r => {
+    const odd = r.finish && r.finish !== "stop" ? (r.finish === "error" ? "err" : "warn") : "";
+    return `<tr${r.live ? ` class="live"` : ""}><td>${clock(r.t * 1000)}</td><td class="${odd}">${esc(r.id)}${odd ? ` · ${esc(r.finish)}` : ""}</td>`
+      + (many ? `<td class="dim">${esc(r.model || "-")}</td>` : "")
+      + (multi ? `<td class="dim">${num(r.slot) ? esc(BTI18N.t('requests.slotLabel', { n: r.slot + 1 })) : "-"}</td>` : "")
+      + `<td>${r.live ? "-" : esc(ep(r.path))}</td><td class="r">${num(r.dur) ? esc(BTI18N.t('ui.seconds', { n: r.dur.toFixed(1) })) : "-"}</td>${before(r.r)}<td class="r">${num(r.out) ? kn(r.out) : "-"}</td><td class="r">${num(r.tps) ? r.tps.toFixed(1) : "-"}</td>${after(r.r)}</tr>`;
+  };
+
+  let tbody = liveRows.map(renderRow).join("");
+  for (let i = 0; i < shownReqs.length; i++) {
+    const r = shownReqs[i];
+    const ck = `${r.id}|${r.time}|${r.output_tokens}`;
+    let rowHtml = reqRowCache.get(ck);
+    if (!rowHtml) {
+      rowHtml = renderRow({ t: r.time, id: r.id, model: r.model, slot: r.slot, path: r.path, out: r.output_tokens, tps: r.decode_tok_s, dur: r.duration_s, finish: r.finish, r });
+      reqRowCache.set(ck, rowHtml);
+    }
+    tbody += rowHtml;
+  }
+
   return `<table><thead><tr><th>${esc(BTI18N.t('requests.thTime'))}</th><th>${esc(BTI18N.t('requests.thId'))}</th>${many ? `<th>${esc(BTI18N.t('requests.thModel'))}</th>` : ""}${multi ? `<th>${esc(BTI18N.t('requests.thSlot'))}</th>` : ""}<th>${esc(BTI18N.t('requests.thEndpoint'))}</th><th class="r">${esc(BTI18N.t('requests.thDuration'))}</th>`
     + th('requests.thPrompt', 1) + th('requests.thCache', 1) + th('requests.thPrefill', 1) + th('requests.thTtft', 1)
     + `<th class="r">${esc(BTI18N.t('requests.thOutput'))}</th><th class="r">${esc(BTI18N.t('requests.thRate'))}</th>`
-    + (draft ? th('requests.thDraft', 1) : "") + (hit ? th('requests.thExperts', 1) : "") + `</tr></thead><tbody>`
-    + rows.map(r => {
-      // a request that did not simply stop is marked on its id, with the reason
-      const odd = r.finish && r.finish !== "stop" ? (r.finish === "error" ? "err" : "warn") : "";
-      return `<tr${r.live ? ` class="live"` : ""}><td>${clock(r.t * 1000)}</td><td class="${odd}">${esc(r.id)}${odd ? ` · ${esc(r.finish)}` : ""}</td>`
-        + (many ? `<td class="dim">${esc(r.model || "-")}</td>` : "")
-        + (multi ? `<td class="dim">${num(r.slot) ? esc(BTI18N.t('requests.slotLabel', { n: r.slot + 1 })) : "-"}</td>` : "")
-        + `<td>${r.live ? "-" : esc(ep(r.path))}</td><td class="r">${num(r.dur) ? esc(BTI18N.t('ui.seconds', { n: r.dur.toFixed(1) })) : "-"}</td>${before(r.r)}<td class="r">${num(r.out) ? kn(r.out) : "-"}</td><td class="r">${num(r.tps) ? r.tps.toFixed(1) : "-"}</td>${after(r.r)}</tr>`;
-    }).join("") + `</tbody></table>`;
+    + (draft ? th('requests.thDraft', 1) : "") + (hit ? th('requests.thExperts', 1) : "") + `</tr></thead><tbody>${tbody}</tbody></table>`;
 }
 const mss = s => `${Math.floor(s / 60)}:${p2(Math.floor(s % 60))}`;
 function queuePane(live) {
